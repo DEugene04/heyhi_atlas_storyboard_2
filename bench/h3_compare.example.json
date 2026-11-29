@@ -1,0 +1,53 @@
+{
+  "compression": 90,
+  "variants": [
+    {
+      "name": "pruned_q4k_480p_s8",
+      "url": "http://127.0.0.1:8002",
+      "resolution": "480P",
+      "steps": 8
+    },
+    {
+      "name": "pruned_q4k_480p_s12",
+      "url": "http://127.0.0.1:8002",
+      "resolution": "480P",
+      "steps": 12
+    },
+    {
+      "name": "pruned_q4k_768p_s8",
+      "url": "http://127.0.0.1:8002",
+      "resolution": "768P",
+      "steps": 8
+    },
+
+    {
+      "name": "pruned_q8_480p_s8",
+      "url": "http://127.0.0.1:8003",
+      "resolution": "480P",
+      "steps": 8
+    },
+    {
+      "name": "full_q4km_480p_s8",
+      "url": "http://127.0.0.1:8004",
+      "resolution": "480P",
+      "steps": 8
+    },
+    {
+      "name": "full_q6k_480p_s8",
+      "url": "http://127.0.0.1:8005",
+      "resolution": "480P",
+      "steps": 8
+    }
+  ],
+  "cases": [
+    {
+      "name": "cartoon_1",
+      "prompt": "integrated_multimodal_description: [Shot 1] One continuous cartoon take that starts exactly on the first frame and ends exactly on the last frame, with the same cartoon art style, flat colors and character designs throughout. The camera holds a static wide shot of the building entrance and the street. Two men stand face to face, shaking hands warmly: one without a hat and one wearing a hat. The man without the hat, with a bright, friendly tenor voice at a moderate speaking rate (S1), says: <d>[English] It was a pleasure doing business with you.</d> The man with the hat, with a deep, warm baritone voice at a calm speaking rate (S2), replies: <d>[English] The pleasure was mine.</d> Then he smiles and raises his hat in a gesture of respect, and the other man smiles and nods. The man without the hat lets go of the handshake, steps back and walks into the building, out of sight. The man with the hat walks calmly to his car, an old, elegant, expensive black luxury car already parked perfectly in front of the entrance. He opens the car door and, speaking toward the inside of the car in a tired, low voice at a slower speaking rate, he (S2) says: <d>[English] Drive back home.</d> The driver stays out of sight inside the car and does not speak; the open door shows only the dark seat. After the line ends, his lips stay closed and he stands at the open car door, as in the last frame.\n\noverall_soundscape: Gentle street ambience with faint distant traffic, soft footsteps on pavement and a light car door sound.\n\nnon_diegetic_music: N/A",
+      "first_frame": "_storage/h3/model_compare/inputs/cartoon_1_start_v2.png",
+      "end_frame": "_storage/h3/model_compare/inputs/cartoon_1_end_v2.png",
+      "duration": 10,
+      "aspect_ratio": "16:9",
+      "seed": 1234
+    }
+  ]
+}
