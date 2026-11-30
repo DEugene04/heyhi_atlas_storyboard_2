@@ -120,3 +120,14 @@ def test_render_preview_uses_the_configured_server_not_sd_cli(client, tmp_path, 
     assert log.count("via http://gpu.invalid:8002") == 4 and "steps server default" in log
     assert "sd-cli" not in log and "Preview only" in log
     assert (tmp_path / pid / "prompts" / "scene01_a.txt").is_file()
+
+
+def test_capabilities_survive_an_unreadable_model_path(client, monkeypatch):
+    """Regression: a model folder this user cannot enter made .is_file() raise
+    PermissionError and crashed every project and defaults request."""
+    def denied(*a, **k):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(type(frame_slice.h3.DEFAULT_MODEL), "is_file", denied)
+    monkeypatch.setattr(frame_slice, "_h3_server_reachable", lambda: False)
+    caps = client.get("/frame-slice/defaults").json()["capabilities"]
+    assert caps["gpu_render"] is False

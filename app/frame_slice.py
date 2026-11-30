@@ -126,10 +126,16 @@ def _h3_server_reachable() -> bool:
         return False
 
 
+def _local_runner_usable() -> bool:
+    """The sd-cli fallback: runner and model must both be readable by this user.
+    os.access answers False for a missing or unreadable path instead of raising."""
+    return os.access(h3.DEFAULT_RUNNER, os.R_OK) and os.access(h3.DEFAULT_MODEL, os.R_OK)
+
+
 def _capabilities() -> dict:
     return {
         "image_api_key": _openai_key_configured(),
-        "gpu_render": _h3_server_reachable() or (h3.DEFAULT_RUNNER.is_file() and h3.DEFAULT_MODEL.is_file()),
+        "gpu_render": _h3_server_reachable() or _local_runner_usable(),
         "ffmpeg": shutil.which("ffmpeg") is not None,
     }
 
