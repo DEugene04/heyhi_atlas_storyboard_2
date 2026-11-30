@@ -1,0 +1,336 @@
+"""
+app/frame_slice.py — API + static UI for the three-frame ("frame slice") workflow.
+
+The workflow itself lives in bench/h3_three_frame_pipeline.py and is not
+reimplemented here: this module stores one project directory per storyboard,
+runs the script's own stages (validate / frames / render / assemble) as
+subprocesses and reports what is on disk. The script already refuses to spend
+anything without --execute, so every paid stage here takes `execute` and
+defaults to a free preview that returns the plan the script prints.
+
+    GET  /frame-slice/                          the UI
+    GET  /frame-slice/ui/{file}                 UI assets (allow-list)
+    GET  /frame-slice/defaults                  example storyboard + what this machine can run
+    POST /frame-slice/projects                  save a storyboard (validated by the script's loader)
+    GET  /frame-slice/projects                  list projects
+    GET  /frame-slice/projects/{id}             storyboard + per-scene frame/clip status
+    POST /frame-slice/projects/{id}/frames      stage 'frames'   (OpenAI image API, paid with execute)
+    POST /frame-slice/projects/{id}/render      stage 'render'   (MiniMax H3 FL2VA sd-server, with execute)
+    POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, optional voice + music upload)
+    GET  /frame-slice/files/{id}/{path}         generated PNG / WebM / MP4
+
+As everywhere in the API: 409 wrong order or busy, 422 bad input, 503 this
+machine is not set up for the stage (no key, no GPU runner, no ffmpeg).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+from pathlib import Path
+
+import requests
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from app.paths import REPO_ROOT
+from app.utils.io_utils import atomic_write_text
+from bench import h3_three_frame_pipeline as h3
+
+FS_ROOT = Path(
+    os.environ.get("ATLAS_FRAME_SLICE_ROOT", "_storage/h3_three_frame_runs")
+).resolve()
+UI_ROOT = REPO_ROOT / "web" / "frame_slice"
+EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_three_frame_example.json"
+
+_ID_RE = re.compile(r"^fs_[a-z0-9]{8}$")
+_UI_ASSETS = {"styles.css": "text/css", "app.js": "text/javascript"}
+_SERVABLE = {".png", ".webm", ".mp4", ".html", ".txt"}
+_AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a"}
+MAX_AUDIO_BYTES = 100 * 1024 * 1024
+# generous: the GPU stage is the slow one (two renders per scene)
+_TIMEOUT_S = {"frames": 30 * 60, "render": 6 * 3600, "assemble": 15 * 60}
+
+router = APIRouter(prefix="/frame-slice", tags=["Frame slice UI"])
+
+_running: dict[str, str] = {}      # project_id -> stage in flight (this process)
+_running_lock = threading.Lock()
+
+
+# ------------------------------------------------------------------ helpers
+def _project_dir(project_id: str, must_exist: bool = True) -> Path:
+    if not _ID_RE.match(project_id):
+        raise HTTPException(422, "invalid project id")
+    d = FS_ROOT / project_id
+    if must_exist and not (d / "manifest.json").is_file():
+        raise HTTPException(404, f"unknown project '{project_id}'")
+    return d
+
+
+def _manifest(d: Path) -> dict:
+    return h3.load_manifest(d / "manifest.json")
+
+
+def _exists(p: Path) -> bool:
+    return p.is_file() and p.stat().st_size > 0
+
+
+def _status(project_id: str, d: Path) -> dict:
+    data = _manifest(d)
+    scenes = []
+    for scene in data["scenes"]:
+        sid = scene["id"]
+        scenes.append({
+            "id": sid,
+            "frames": {p: _exists(h3.frame_path(d, sid, p)) for p in ("start", "middle", "end")},
+            "clips": {p: _exists(h3.clip_path(d, sid, p)) for p in ("a", "b")},
+        })
+    return {
+        "project_id": project_id,
+        "running": _running.get(project_id),
+        "scenes": scenes,
+        "frames_done": sum(all(s["frames"].values()) for s in scenes),
+        "clips_done": sum(all(s["clips"].values()) for s in scenes),
+        "final": _exists(d / "final" / "video.mp4"),
+        "has_voice": any((d / "inputs").glob("voice.*")),
+        "has_music": any((d / "inputs").glob("music.*")),
+    }
+
+
+def _openai_key_configured() -> bool:
+    if os.getenv("HEYHI_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY"):
+        return True
+    try:                       # the script also reads the repo-root .env
+        from dotenv import dotenv_values
+        env = dotenv_values(REPO_ROOT / ".env")
+    except ImportError:
+        return False
+    return bool(env.get("HEYHI_OPENAI_API_KEY") or env.get("OPENAI_API_KEY"))
+
+
+def _h3_server_reachable() -> bool:
+    """Any HTTP answer from the configured FL2VA sd-server counts as reachable."""
+    url = h3.server_url_from_env()
+    if not url:
+        return False
+    try:
+        requests.get(url, timeout=2, proxies={"http": None, "https": None})   # private network: no proxy
+        return True
+    except requests.RequestException:
+        return False
+
+
+def _capabilities() -> dict:
+    return {
+        "image_api_key": _openai_key_configured(),
+        "gpu_render": _h3_server_reachable() or (h3.DEFAULT_RUNNER.is_file() and h3.DEFAULT_MODEL.is_file()),
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+    }
+
+
+def _run_stage(project_id: str, d: Path, stage: str, args: list[str]) -> dict:
+    """Run one stage of the bench script. One stage per project at a time."""
+    with _running_lock:
+        if project_id in _running:
+            raise HTTPException(409, f"'{_running[project_id]}' is already running for this project")
+        _running[project_id] = stage
+    try:
+        cmd = [sys.executable, str(Path(h3.__file__)), stage,
+               "--manifest", str(d / "manifest.json"), "--output-dir", str(d), *args]
+        try:
+            proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True,
+                                  timeout=_TIMEOUT_S[stage])
+        except subprocess.TimeoutExpired:
+            raise HTTPException(502, f"{stage} timed out after {_TIMEOUT_S[stage] // 60} min")
+        if proc.returncode != 0:
+            raise HTTPException(422, (proc.stderr or proc.stdout).strip() or f"{stage} failed")
+        return {"stage": stage, "log": proc.stdout.strip()}
+    finally:
+        with _running_lock:
+            _running.pop(project_id, None)
+
+
+def _scene_args(scene: list[str]) -> list[str]:
+    return [f"--scene={sid}" for sid in scene]
+
+
+def _require(ok: bool, why: str) -> None:
+    if not ok:
+        raise HTTPException(503, why)
+
+
+# ------------------------------------------------------------------ models
+class ProjectIn(BaseModel):
+    style: str
+    scenes: list[dict] = Field(min_length=1)
+
+
+class FramesIn(BaseModel):
+    execute: bool = False
+    scene: list[str] = []
+    image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
+
+
+class RenderIn(BaseModel):
+    execute: bool = False
+    scene: list[str] = []
+    seconds: float = Field(default=5.0, ge=4, le=15)
+    steps: int | None = Field(default=None, ge=1, le=50)   # None: the server's own default
+    seed: int = 900
+
+
+# ------------------------------------------------------------------ UI
+@router.get("/", include_in_schema=False)
+def ui_index() -> FileResponse:
+    return FileResponse(UI_ROOT / "index.html", media_type="text/html")
+
+
+@router.get("/ui/{filename}", include_in_schema=False)
+def ui_asset(filename: str) -> FileResponse:
+    if filename not in _UI_ASSETS:
+        raise HTTPException(404, "unknown UI asset")
+    return FileResponse(UI_ROOT / filename, media_type=_UI_ASSETS[filename])
+
+
+# ------------------------------------------------------------------ API
+@router.get("/defaults")
+def defaults() -> dict:
+    return {
+        "example": json.loads(EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
+        "capabilities": _capabilities(),
+        "script_defaults": {"image_model": "gpt-image-2", "image_size": "1536x864",
+                            "seconds": 5.0, "steps": None, "clip_seconds": 5.0,
+                            "music_volume": 0.10},
+    }
+
+
+@router.post("/projects")
+def create_project(body: ProjectIn) -> dict:
+    project_id = f"fs_{uuid.uuid4().hex[:8]}"
+    d = _project_dir(project_id, must_exist=False)
+    d.mkdir(parents=True)
+    atomic_write_text(d / "manifest.json", json.dumps(body.model_dump(), indent=2, ensure_ascii=False))
+    try:
+        _manifest(d)                                  # the script's own validation
+    except ValueError as exc:
+        shutil.rmtree(d)
+        raise HTTPException(422, str(exc))
+    return {"project_id": project_id}
+
+
+@router.get("/projects")
+def list_projects() -> list[dict]:
+    if not FS_ROOT.is_dir():
+        return []
+    rows = []
+    for d in FS_ROOT.iterdir():
+        if _ID_RE.match(d.name) and (d / "manifest.json").is_file():
+            rows.append({"project_id": d.name, "scenes": len(json.loads(
+                (d / "manifest.json").read_text(encoding="utf-8"))["scenes"]),
+                "mtime": d.stat().st_mtime})
+    return sorted(rows, key=lambda r: r["mtime"], reverse=True)
+
+
+@router.get("/projects/{project_id}")
+def get_project(project_id: str) -> dict:
+    d = _project_dir(project_id)
+    return {"manifest": _manifest(d), "status": _status(project_id, d),
+            "capabilities": _capabilities()}
+
+
+@router.post("/projects/{project_id}/frames")
+def run_frames(project_id: str, body: FramesIn) -> dict:
+    d = _project_dir(project_id)
+    if body.execute:
+        _require(_capabilities()["image_api_key"],
+                 "no OpenAI key: set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY (environment or repo .env)")
+    out = _run_stage(project_id, d, "frames",
+                     [*_scene_args(body.scene), "--image-quality", body.image_quality,
+                      *(["--execute"] if body.execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
+@router.post("/projects/{project_id}/render")
+def run_render(project_id: str, body: RenderIn) -> dict:
+    d = _project_dir(project_id)
+    if body.execute:
+        _require(_capabilities()["gpu_render"],
+                 "no reachable MiniMax server: set MINIMAX_H3_FL2VA_URL (e.g. http://127.0.0.1:8002) or run on the GPU box")
+    out = _run_stage(project_id, d, "render",
+                     [*_scene_args(body.scene), "--seconds", str(body.seconds),
+                      *(["--steps", str(body.steps)] if body.steps else []),
+                      "--seed", str(body.seed), *(["--execute"] if body.execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
+def _save_audio(d: Path, kind: str, upload: UploadFile) -> Path:
+    suffix = Path(upload.filename or "").suffix.lower()
+    if suffix not in _AUDIO_SUFFIXES:
+        raise HTTPException(422, f"{kind}: only {', '.join(sorted(_AUDIO_SUFFIXES))} accepted")
+    folder = d / "inputs"
+    folder.mkdir(exist_ok=True)
+    for old in folder.glob(f"{kind}.*"):
+        old.unlink()
+    target = folder / f"{kind}{suffix}"
+    written = 0
+    with target.open("wb") as fh:
+        while chunk := upload.file.read(1 << 20):
+            written += len(chunk)
+            if written > MAX_AUDIO_BYTES:
+                fh.close()
+                target.unlink()
+                raise HTTPException(422, f"{kind}: file exceeds 100 MB")
+            fh.write(chunk)
+    return target
+
+
+@router.post("/projects/{project_id}/assemble")
+def run_assemble(
+    project_id: str,
+    execute: bool = Form(False),
+    replace: bool = Form(False),
+    seconds: float = Form(5.0),
+    clip_seconds: float = Form(5.0),
+    music_volume: float = Form(0.10),
+    voice: UploadFile | None = File(None),
+    music: UploadFile | None = File(None),
+) -> dict:
+    d = _project_dir(project_id)
+    if voice and voice.filename:
+        _save_audio(d, "voice", voice)
+    if music and music.filename:
+        _save_audio(d, "music", music)
+    args = ["--seconds", str(seconds), "--clip-seconds", str(clip_seconds),
+            "--music-volume", str(music_volume)]
+    for kind in ("voice", "music"):
+        saved = next((d / "inputs").glob(f"{kind}.*"), None) if (d / "inputs").is_dir() else None
+        if saved:
+            args += [f"--{kind}", str(saved)]
+    final = d / "final" / "video.mp4"
+    if execute:
+        _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
+        if replace and final.exists():
+            final.unlink()
+    out = _run_stage(project_id, d, "assemble", [*args, *(["--execute"] if execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
+@router.get("/files/{project_id}/{relative_path:path}")
+def project_file(project_id: str, relative_path: str) -> FileResponse:
+    d = _project_dir(project_id)
+    target = (d / relative_path).resolve()
+    try:
+        target.relative_to(d.resolve())
+    except ValueError:
+        raise HTTPException(400, "path escapes its directory")
+    if target.suffix.lower() not in _SERVABLE:
+        raise HTTPException(404, "file type not served")
+    if not target.is_file():
+        raise HTTPException(404, "file not found")
+    return FileResponse(target)

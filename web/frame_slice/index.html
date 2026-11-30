@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Atlas Frame slice</title>
+  <link rel="stylesheet" href="/studio/ui/styles.css">
+  <link rel="stylesheet" href="/frame-slice/ui/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Atlas home"><span class="brand-mark">A</span><span><strong>Atlas</strong><small>Frame slice · start / middle / end</small></span></a>
+    <div class="run-pill" id="runPill">No project selected</div>
+  </header>
+  <div class="shell">
+    <aside class="rail">
+      <p class="rail-label">Workflow</p>
+      <nav id="stepNav" aria-label="Frame slice steps"></nav>
+      <div class="cost-card" id="capCard"><span>This machine</span><ul id="capList"></ul></div>
+    </aside>
+    <main>
+      <div id="notice" class="notice hidden" role="status"></div>
+      <section class="stage" data-stage="1"><div id="stage1"></div></section>
+      <section class="stage" data-stage="2"><div id="stage2"></div></section>
+      <section class="stage" data-stage="3"><div id="stage3"></div></section>
+      <section class="stage" data-stage="4"><div id="stage4"></div></section>
+      <section class="stage" data-stage="5"><div id="stage5"></div></section>
+    </main>
+  </div>
+  <div id="busy" class="busy hidden" role="alertdialog" aria-live="assertive"><div class="busy-card"><div class="spinner"></div><h3 id="busyTitle"></h3><p id="busyText"></p></div></div>
+  <script src="/frame-slice/ui/app.js"></script>
+</body>
+</html>

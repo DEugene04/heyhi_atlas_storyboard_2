@@ -83,8 +83,8 @@ The example below uses the existing MiniMax server. Adjust the SSH host and serv
 
 ```powershell
 $run = "_storage/h3_three_frame_runs/h3_three_frame_example"
-$hostName = "daffa@100.104.69.66"
-$project = "/home/daffa/projects/minimax-h3"
+$hostName = "dave@100.104.69.66"
+$project = "/home/dave/projects/minimax-h3"
 ssh $hostName "mkdir -p $project/bench $project/inputs/three_frame_demo"
 scp bench/h3_three_frame_pipeline.py bench/run_h3_bf16.py bench/examples/h3_three_frame_example.json "${hostName}:$project/bench/"
 scp -r "$run/images" "${hostName}:$project/inputs/three_frame_demo/"
@@ -92,7 +92,17 @@ scp -r "$run/images" "${hostName}:$project/inputs/three_frame_demo/"
 
 On that server the default FL2VA model is `/srv/models/minimax/gguf/minimax_h3_fl2va_pruned-Q4_K.gguf`, and the default turbo LoRA is `/srv/models/minimax/turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors`. The runner expects its existing `sd-cli`, VAEs and text encoder under the paths in `bench/run_h3_bf16.py`. Two 48 GB GPUs are used as separate devices; their memory is not pooled into a single 96 GB device.
 
-## 4. Render on the GPU server
+## 4a. Render through the FL2VA sd-server (recommended)
+
+If an FL2VA `sd-server` is already running (for example port 8002), `render` sends each half-scene to it over HTTP through the Atlas H3 client, with the start frame as `init_image` and the end frame as `end_image`. No `sd-cli` or model paths are needed. Set `MINIMAX_H3_FL2VA_URL` in `.env` (or pass `--server-url`), then:
+
+```
+python bench/h3_three_frame_pipeline.py render --manifest bench/examples/h3_three_frame_example.json --execute
+```
+
+`--steps` defaults to the server's own setting (8 unless `ATLAS_H3_STEPS` says otherwise); pass 4 only if the server loads the turbo LoRA. The web UI at `/frame-slice/` uses this path. The local `sd-cli` route below is used only when no server URL is configured.
+
+## 4b. Render with the local sd-cli (GPU box only)
 
 Preview the commands first:
 

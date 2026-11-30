@@ -106,6 +106,7 @@ from app.libraries import CharacterEntry, load_audio_index, load_character_index
 from app.pipeline.patch_blueprint import patch_run, PatchError
 from app.pdf_review import router as pdf_review_router
 from app.studio_ui import landing_router, router as studio_router
+from app.frame_slice import router as frame_slice_router
 
 # storage root is env-overridable so tests/prod never share a tree
 STORAGE_ROOT = Path(
@@ -133,6 +134,9 @@ app.include_router(pdf_review_router)
 # Landing page (mode picker) at / and the default-API front-end at /studio/.
 app.include_router(landing_router)
 app.include_router(studio_router)
+
+# Three-frame (start/middle/end) H3 workflow: UI at /frame-slice/ over bench/h3_three_frame_pipeline.py.
+app.include_router(frame_slice_router)
 
 def _run_dir(run_id: str, must_exist: bool = True) -> Path:
     """Resolve a run_id to its directory. Shape check + containment check (never

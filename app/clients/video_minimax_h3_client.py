@@ -15,6 +15,7 @@ Tasks map onto the loaded checkpoint:
   reference images -> ref_images   (Ref2VA checkpoint, MINIMAX_H3_URL)
   reference video  -> ref_videos   (Ref2VA; first ATLAS_H3_REF_VIDEO_SECONDS at 24 fps)
   first frame      -> init_image   (FL2VA checkpoint, MINIMAX_H3_FL2VA_URL, defaults to MINIMAX_H3_URL)
+  first + last     -> init_image + end_image (same FL2VA task; the last frame needs a first frame)
   neither          -> text-to-video (MINIMAX_H3_URL)
 
 Env:
@@ -194,6 +195,7 @@ class MinimaxH3Client:
         *,
         reference_video: Path | str | None = None,
         first_frame: Path | str | None = None,
+        last_frame: Path | str | None = None,
         duration: int = 8,
         aspect_ratio: str = "16:9",
         resolution: str | None = None,
@@ -215,6 +217,8 @@ class MinimaxH3Client:
             raise MinimaxH3Error(f"at most {MAX_REFERENCE_IMAGES} reference images, got {len(image_paths)}")
         if first_frame and (image_paths or reference_video):
             raise MinimaxH3Error("first_frame and reference images/video are mutually exclusive")
+        if last_frame and not first_frame:
+            raise MinimaxH3Error("last_frame needs a first_frame")
 
         # A concrete seed (never -1) so every clip can be reproduced from its manifest.
         seed = random.randint(0, 2**31 - 1) if seed is None else int(seed)
@@ -229,6 +233,8 @@ class MinimaxH3Client:
         if first_frame:
             task, base = "first-frame-to-video", self.fl2va_url
             body["init_image"] = _encode_image(first_frame, max(width, height))
+            if last_frame:
+                body["end_image"] = _encode_image(last_frame, max(width, height))
         elif image_paths or reference_video:
             task, base = "reference-to-video", self.base_url
             if image_paths:
@@ -252,15 +258,17 @@ class MinimaxH3Client:
         result = record.get("result") or {}
         if not result.get("b64_json"):
             raise MinimaxH3Error(f"job {job['id']} completed with no video")
-        video = _webm_to_mp4(base64.b64decode(result["b64_json"]))
+        webm = base64.b64decode(result["b64_json"])
+        video = _webm_to_mp4(webm)
         # The submitted request without the (large) base64 images, for the manifest.
-        logged = {k: v for k, v in body.items() if k not in ("init_image", "ref_images", "ref_videos")}
+        logged = {k: v for k, v in body.items() if k not in ("init_image", "end_image", "ref_images", "ref_videos")}
         logged["reference_video_frames"] = len(body["ref_videos"][0]) if reference_video else 0
         logged["task"] = task
         logged["turbo"] = bool(lora)
         logged["reference_image_count"] = len(image_paths)
         return {
             "video_bytes": video,
+            "webm_bytes": webm,
             "job_id": job["id"],
             "task": task,
             "seed": seed,

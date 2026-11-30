@@ -66,6 +66,21 @@ def test_first_frame_uses_fl2va_server(monkeypatch, tmp_path):
     assert seen["base"] == "http://gpu:8002" and "init_image" in seen["body"]
 
 
+def test_last_frame_is_sent_as_end_image_and_needs_a_first_frame(monkeypatch, tmp_path):
+    from PIL import Image
+    a, b = tmp_path / "a.png", tmp_path / "b.png"
+    for p in (a, b):
+        Image.new("RGB", (64, 64)).save(p)
+    done = {"status": "completed", "result": {"b64_json": base64.b64encode(b"w").decode()}}
+    c, seen = _client(monkeypatch, [done])
+    out = c.generate("x", [], first_frame=a, last_frame=b, duration=4)
+    assert seen["base"] == "http://gpu:8002" and out["task"] == "first-frame-to-video"
+    assert "init_image" in seen["body"] and "end_image" in seen["body"]
+    assert "end_image" not in out["request"] and out["webm_bytes"] == b"w"
+    with pytest.raises(h3.MinimaxH3Error):
+        c.generate("x", [], last_frame=b, duration=4)
+
+
 def test_failed_job_raises(monkeypatch):
     c, _ = _client(monkeypatch, [{"status": "failed", "error": {"message": "oom"}}])
     with pytest.raises(h3.MinimaxH3Error, match="oom"):

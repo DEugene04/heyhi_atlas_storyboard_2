@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RUNNER = ROOT / "bench/run_h3_bf16.py"
 DEFAULT_MODEL = Path("/srv/models/minimax/gguf/minimax_h3_fl2va_pruned-Q4_K.gguf")
 DEFAULT_LORA = Path("/srv/models/minimax/turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")
+LOCAL_STEPS = 4   # sd-cli runs with the turbo LoRA; a normal sd-server defaults to 8
 ART_RULES = (
     "16:9 flat educational illustration. Keep the established composition, "
     "character identity, object count, line weight and palette. Make the described "
@@ -27,6 +28,23 @@ ART_RULES = (
     "quiet for subtitles. No words, letters, numbers, labels, logos, watermark, "
     "fake writing or captions."
 )
+
+
+def server_url_from_env() -> str | None:
+    """The FL2VA sd-server URL, from the environment or the repo .env."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+    return os.getenv("MINIMAX_H3_FL2VA_URL") or os.getenv("MINIMAX_H3_URL") or None
+
+
+def h3_client(server_url: str, steps: int | None):
+    """The Atlas MiniMax H3 client, pointed at one FL2VA server."""
+    sys.path.insert(0, str(ROOT))
+    from app.clients.video_minimax_h3_client import MinimaxH3Client
+    return MinimaxH3Client(base_url=server_url, fl2va_url=server_url, steps=steps)
 
 
 def load_manifest(path: Path) -> dict:
@@ -213,10 +231,16 @@ def video_prompt(data: dict, scene: dict, phase: str) -> str:
 
 
 def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path) -> None:
+    """Render two FL2VA clips per scene. With a server URL (--server-url or the
+    MINIMAX_H3_FL2VA_URL / MINIMAX_H3_URL env var) the clips come from the running
+    sd-server over HTTP; without one, the local sd-cli runner is used (GPU box only)."""
     if not 4 <= args.seconds <= 15:
         raise ValueError("--seconds must be between 4 and 15")
-    if not args.runner.is_file():
-        raise FileNotFoundError(f"MiniMax runner missing: {args.runner}")
+    server_url = args.server_url or server_url_from_env()
+    if server_url is None and not args.runner.is_file():
+        raise FileNotFoundError(
+            f"No MiniMax server configured (set MINIMAX_H3_FL2VA_URL) and runner missing: {args.runner}")
+    client = None
     for scene in scenes:
         sid = scene["id"]
         for phase, first, last in (("a", "start", "middle"), ("b", "middle", "end")):
@@ -227,15 +251,30 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
             start_image, end_image = frame_path(out, sid, first), frame_path(out, sid, last)
             if not start_image.is_file() or not end_image.is_file():
                 raise FileNotFoundError(f"Missing approved frames for {sid} {phase}")
+            prompt = video_prompt(data, scene, phase)
             prompt_file = out / "prompts" / f"{sid}_{phase}.txt"
             prompt_file.parent.mkdir(parents=True, exist_ok=True)
-            prompt_file.write_text(video_prompt(data, scene, phase), encoding="utf-8")
+            prompt_file.write_text(prompt, encoding="utf-8")
+            seed = args.seed + data["scenes"].index(scene) * 2 + (phase == "b")
+            if server_url:
+                print(f"{sid} {phase}: {start_image.name} -> {end_image.name} via {server_url} "
+                      f"({args.seconds:g}s, steps {args.steps or 'server default'}, seed {seed})")
+                if args.execute:
+                    if client is None:
+                        client = h3_client(server_url, args.steps)
+                    result = client.generate(
+                        prompt, [], first_frame=start_image, last_frame=end_image,
+                        duration=round(args.seconds), seed=seed)
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_bytes(result["webm_bytes"])
+                    print(f"Saved {output} ({result['generation_seconds']}s on the server)")
+                continue
             command = [
                 sys.executable, str(args.runner), "--mode", "fl2va",
                 "--diffusion-model", str(args.model), "--lora", str(args.lora),
                 "--first-frame", str(start_image), "--last-frame", str(end_image),
                 "--prompt-file", str(prompt_file), "--seconds", str(args.seconds),
-                "--steps", str(args.steps), "--seed", str(args.seed + data["scenes"].index(scene) * 2 + (phase == "b")),
+                "--steps", str(args.steps or LOCAL_STEPS), "--seed", str(seed),
                 "--backend", args.backend, "--max-vram", args.max_vram,
                 "--output", str(output),
             ]
@@ -243,8 +282,8 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
             if args.execute:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run(command + ["--run"], check=True)
-            else:
-                print("Preview only. Add --execute to run MiniMax on the GPU server.")
+    if not args.execute:
+        print("Preview only. Add --execute to render.")
 
 
 def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
@@ -319,7 +358,9 @@ def main() -> int:
     parser.add_argument("--backend", default="diffusion=cuda0,te=cuda1,vae=cuda0")
     parser.add_argument("--max-vram", default="cuda0=43,cuda1=39")
     parser.add_argument("--seconds", type=float, default=5.0, help="MiniMax duration per half-scene")
-    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--steps", type=int, default=None,
+                        help="Sampling steps (default: 4 for local sd-cli with the turbo LoRA, the server default otherwise)")
+    parser.add_argument("--server-url", help="MiniMax FL2VA sd-server base URL (default: MINIMAX_H3_FL2VA_URL)")
     parser.add_argument("--seed", type=int, default=900)
     parser.add_argument("--clip-seconds", type=float, default=5.0, help="Trim each rendered half-scene to this duration")
     parser.add_argument("--voice", type=Path, help="Optional full-video narration audio")
