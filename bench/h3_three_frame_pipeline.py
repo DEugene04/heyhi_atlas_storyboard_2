@@ -1,0 +1,350 @@
+"""Generate reviewable start/middle/end art, then render two H3 FL2VA clips per scene.
+
+See docs/h3-three-frame-pipeline.md. No paid API or GPU call happens without --execute.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from html import escape
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_RUNNER = ROOT / "bench/run_h3_bf16.py"
+DEFAULT_MODEL = Path("/srv/models/minimax/gguf/minimax_h3_fl2va_pruned-Q4_K.gguf")
+DEFAULT_LORA = Path("/srv/models/minimax/turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")
+ART_RULES = (
+    "16:9 flat educational illustration. Keep the established composition, "
+    "character identity, object count, line weight and palette. Make the described "
+    "action visibly different at thumbnail size. Leave the bottom 12 percent "
+    "quiet for subtitles. No words, letters, numbers, labels, logos, watermark, "
+    "fake writing or captions."
+)
+
+
+def load_manifest(path: Path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("scenes"), list) or not data["scenes"]:
+        raise ValueError("Manifest needs a nonempty 'scenes' list")
+    if not isinstance(data.get("style"), str) or not data["style"].strip():
+        raise ValueError("Manifest needs a nonempty 'style'")
+    seen = set()
+    for scene in data["scenes"]:
+        if not isinstance(scene, dict):
+            raise ValueError("Every scene must be an object")
+        sid = scene.get("id")
+        if not isinstance(sid, str) or not sid or not all(c.isalnum() or c in "_-" for c in sid):
+            raise ValueError(f"Invalid scene id: {sid!r}")
+        if sid in seen:
+            raise ValueError(f"Duplicate scene id: {sid}")
+        seen.add(sid)
+        for field in ("start", "middle", "end", "motion_a", "motion_b"):
+            if not isinstance(scene.get(field), str) or not scene[field].strip():
+                raise ValueError(f"Scene {sid} needs nonempty '{field}'")
+    return data
+
+
+def selected_scenes(data: dict, ids: list[str]) -> list[dict]:
+    scenes = data["scenes"]
+    unknown = set(ids) - {scene["id"] for scene in scenes}
+    if unknown:
+        raise ValueError(f"Unknown scene IDs: {', '.join(sorted(unknown))}")
+    return [scene for scene in scenes if not ids or scene["id"] in ids]
+
+
+def output_dir(args: argparse.Namespace) -> Path:
+    return args.output_dir or ROOT / "_storage/h3_three_frame_runs" / args.manifest.stem
+
+
+def frame_path(out: Path, sid: str, phase: str) -> Path:
+    return out / "images" / f"{sid}_{phase}.png"
+
+
+def clip_path(out: Path, sid: str, phase: str) -> Path:
+    return out / "clips" / f"{sid}_{phase}.webm"
+
+
+def image_prompt(data: dict, scene: dict, phase: str) -> str:
+    style = data["style"].strip()
+    description = scene[phase].strip()
+    if phase == "start":
+        return (
+            "Create the opening frame of a new educational animation scene. "
+            "If Image 1 is supplied, use it for STYLE ONLY; do not reuse its "
+            "subject, objects, characters or layout. "
+            f"Style: {style}\nScene: {description}\n{ART_RULES}"
+        )
+    if phase == "middle":
+        return (
+            "Image 1 is the approved opening frame and the edit target. "
+            f"Create its middle action state. Style: {style}\n"
+            f"Visible change: {description}\nMotion leading here: {scene['motion_a']}\n{ART_RULES}"
+        )
+    return (
+        "Image 1 is the approved middle frame and the edit target. "
+        "Image 2 is the opening frame for identity and layout continuity. "
+        f"Create the closing action state. Style: {style}\n"
+        f"Visible change: {description}\nMotion leading here: {scene['motion_b']}\n{ART_RULES}"
+    )
+
+
+def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path) -> None:
+    plans = []
+    for scene in scenes:
+        sid = scene["id"]
+        for phase in ("start", "middle", "end"):
+            target = frame_path(out, sid, phase)
+            if not target.exists():
+                plans.append((sid, phase, target))
+    if not plans:
+        print("All selected frames already exist; no image API calls needed.")
+        return
+    for sid, phase, target in plans:
+        print(f"Image plan: {sid} {phase} -> {target}")
+    if not args.execute:
+        print("Preview only. Add --execute to call the image API.")
+        return
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError("Install the OpenAI Python package: python -m pip install openai") from exc
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+    api_key = os.getenv("HEYHI_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("Set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY in the environment")
+    client = OpenAI(api_key=api_key)
+    style_reference = args.style_reference
+    if style_reference and not style_reference.is_file():
+        raise FileNotFoundError(style_reference)
+    for scene in scenes:
+        sid = scene["id"]
+        for phase in ("start", "middle", "end"):
+            target = frame_path(out, sid, phase)
+            if target.exists():
+                print(f"Keeping approved frame: {target}")
+                continue
+            prompt = image_prompt(data, scene, phase)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if phase == "start" and style_reference is None:
+                result = client.images.generate(
+                    model=args.image_model, prompt=prompt, size=args.image_size,
+                    quality=args.image_quality,
+                )
+            else:
+                references = (
+                    [style_reference] if phase == "start" else
+                    [frame_path(out, sid, "start")] if phase == "middle" else
+                    [frame_path(out, sid, "middle"), frame_path(out, sid, "start")]
+                )
+                if any(not ref.is_file() for ref in references):
+                    raise FileNotFoundError(f"Missing reference frame for {sid} {phase}: {references}")
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    files = [stack.enter_context(ref.open("rb")) for ref in references]
+                    result = client.images.edit(
+                        model=args.image_model, image=files, prompt=prompt,
+                        size=args.image_size, quality=args.image_quality,
+                    )
+            encoded = result.data[0].b64_json if result.data else None
+            if not encoded:
+                raise RuntimeError(f"Image API returned no image for {sid} {phase}")
+            target.write_bytes(base64.b64decode(encoded))
+            print(f"Saved {target}")
+
+
+def review_frames(data: dict, out: Path) -> None:
+    cards = []
+    for scene in data["scenes"]:
+        sid = scene["id"]
+        images = []
+        for phase in ("start", "middle", "end"):
+            path = frame_path(out, sid, phase)
+            src = f"images/{escape(path.name)}"
+            images.append(
+                f'<figure><a href="{src}"><img src="{src}" alt="{escape(sid)} {phase}"></a>'
+                f'<figcaption>{phase.title()}</figcaption></figure>'
+                if path.is_file() else f"<figure>Missing {phase}: {escape(path.name)}</figure>"
+            )
+        cards.append(
+            f'<section><h2>{escape(sid)} — {escape(scene.get("title", sid))}</h2>'
+            f'<div class="frames">{"".join(images)}</div>'
+            f'<p><b>First motion:</b> {escape(scene["motion_a"])}</p>'
+            f'<p><b>Second motion:</b> {escape(scene["motion_b"])}</p></section>'
+        )
+    html = (
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<title>H3 three-frame review</title><style>'
+        'body{font:16px Arial,sans-serif;background:#eee;margin:24px;color:#222}'
+        'section{background:white;margin:0 0 24px;padding:18px;border-radius:8px}'
+        '.frames{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}'
+        'figure{margin:0}img{width:100%;aspect-ratio:16/9;object-fit:contain;background:#fafafa}'
+        'figcaption{text-align:center;font-weight:bold;padding:8px}'
+        '</style><h1>Start → middle → end</h1>' + "".join(cards) + '</html>'
+    )
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "review.html"
+    target.write_text(html, encoding="utf-8")
+    print(target)
+
+
+def video_prompt(data: dict, scene: dict, phase: str) -> str:
+    motion = scene["motion_a" if phase == "a" else "motion_b"]
+    return (
+        "subject_definitions:\n<Picture 1> is the supplied opening frame. "
+        "<Picture 2> is the supplied closing frame.\n\nsummary:\n"
+        "One continuous animated educational illustration. "
+        f"Style: {data['style']} Visible action: {motion} "
+        "Move the scene's objects or characters clearly throughout the shot; do not "
+        "only pan or zoom a static image. Move smoothly from Picture 1 to Picture 2. "
+        "Preserve identities, layout and palette. No duplicate objects, invented text, "
+        "letters, numbers, captions, logos, flicker or sudden cuts."
+    )
+
+
+def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path) -> None:
+    if not 4 <= args.seconds <= 15:
+        raise ValueError("--seconds must be between 4 and 15")
+    if not args.runner.is_file():
+        raise FileNotFoundError(f"MiniMax runner missing: {args.runner}")
+    for scene in scenes:
+        sid = scene["id"]
+        for phase, first, last in (("a", "start", "middle"), ("b", "middle", "end")):
+            output = clip_path(out, sid, phase)
+            if output.is_file() and output.stat().st_size:
+                print(f"Keeping rendered clip: {output}")
+                continue
+            start_image, end_image = frame_path(out, sid, first), frame_path(out, sid, last)
+            if not start_image.is_file() or not end_image.is_file():
+                raise FileNotFoundError(f"Missing approved frames for {sid} {phase}")
+            prompt_file = out / "prompts" / f"{sid}_{phase}.txt"
+            prompt_file.parent.mkdir(parents=True, exist_ok=True)
+            prompt_file.write_text(video_prompt(data, scene, phase), encoding="utf-8")
+            command = [
+                sys.executable, str(args.runner), "--mode", "fl2va",
+                "--diffusion-model", str(args.model), "--lora", str(args.lora),
+                "--first-frame", str(start_image), "--last-frame", str(end_image),
+                "--prompt-file", str(prompt_file), "--seconds", str(args.seconds),
+                "--steps", str(args.steps), "--seed", str(args.seed + data["scenes"].index(scene) * 2 + (phase == "b")),
+                "--backend", args.backend, "--max-vram", args.max_vram,
+                "--output", str(output),
+            ]
+            print(shlex.join(command))
+            if args.execute:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(command + ["--run"], check=True)
+            else:
+                print("Preview only. Add --execute to run MiniMax on the GPU server.")
+
+
+def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
+    if not 0 < args.clip_seconds <= args.seconds:
+        raise ValueError("--clip-seconds must be positive and no longer than --seconds")
+    if not 0 <= args.music_volume <= 1:
+        raise ValueError("--music-volume must be between 0 and 1")
+    clips = [clip_path(out, scene["id"], phase)
+             for scene in data["scenes"] for phase in ("a", "b")]
+    missing = [path for path in clips if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing {len(missing)} clips; first: {missing[0]}")
+    output = out / "final" / "video.mp4"
+    if output.exists():
+        raise FileExistsError(f"Output exists; move it before reassembling: {output}")
+    inputs = [item for path in clips for item in ("-i", str(path))]
+    total_seconds = args.clip_seconds * len(clips)
+    filters = [f"[{i}:v]trim=duration={args.clip_seconds},setpts=PTS-STARTPTS,"
+               f"fps=24,scale=1280:720:flags=lanczos,format=yuv420p[v{i}]"
+               for i in range(len(clips))]
+    filters.append("".join(f"[v{i}]" for i in range(len(clips))) +
+                   f"concat=n={len(clips)}:v=1:a=0[vout]")
+    command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs]
+    voice = args.voice
+    music = args.music
+    if voice and not voice.is_file():
+        raise FileNotFoundError(voice)
+    if music and not music.is_file():
+        raise FileNotFoundError(music)
+    if music and not voice:
+        raise ValueError("Music requires --voice so the final audio has a defined length")
+    if voice:
+        command += ["-i", str(voice)]
+        voice_idx = len(clips)
+        if music:
+            command += ["-stream_loop", "-1", "-t", str(total_seconds), "-i", str(music)]
+            filters.append(f"[{voice_idx}:a]aresample=48000,volume=1[voice]")
+            filters.append(f"[{voice_idx+1}:a]aresample=48000,volume={args.music_volume}[music]")
+            filters.append("[voice][music]amix=inputs=2:duration=first:normalize=0,apad[aout]")
+        else:
+            filters.append(f"[{voice_idx}:a]apad[aout]")
+    command += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
+    if voice:
+        command += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+    else:
+        command += ["-an"]
+    command += ["-c:v", "libx264", "-crf", "19", "-preset", "medium",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-t", str(total_seconds), str(output)]
+    print(shlex.join(command))
+    if not args.execute:
+        print("Preview only. Add --execute to assemble the video.")
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(command, check=True)
+    print(output)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("validate", "frames", "review", "render", "assemble"))
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--scene", action="append", default=[], help="Process only this scene ID; repeatable")
+    parser.add_argument("--execute", action="store_true", help="Perform paid image/GPU work or write final video")
+    parser.add_argument("--image-model", default="gpt-image-2")
+    parser.add_argument("--image-size", default="1536x864")
+    parser.add_argument("--image-quality", choices=("low", "medium", "high"), default="medium")
+    parser.add_argument("--style-reference", type=Path)
+    parser.add_argument("--runner", type=Path, default=DEFAULT_RUNNER)
+    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument("--lora", type=Path, default=DEFAULT_LORA)
+    parser.add_argument("--backend", default="diffusion=cuda0,te=cuda1,vae=cuda0")
+    parser.add_argument("--max-vram", default="cuda0=43,cuda1=39")
+    parser.add_argument("--seconds", type=float, default=5.0, help="MiniMax duration per half-scene")
+    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=900)
+    parser.add_argument("--clip-seconds", type=float, default=5.0, help="Trim each rendered half-scene to this duration")
+    parser.add_argument("--voice", type=Path, help="Optional full-video narration audio")
+    parser.add_argument("--music", type=Path, help="Optional looping music audio")
+    parser.add_argument("--music-volume", type=float, default=0.10)
+    args = parser.parse_args()
+    try:
+        data = load_manifest(args.manifest)
+        scenes = selected_scenes(data, args.scene)
+        out = output_dir(args)
+        if args.stage == "validate":
+            print(f"Valid manifest: {len(data['scenes'])} scenes; selected {len(scenes)}; output {out}")
+        elif args.stage == "frames":
+            generate_frames(args, data, scenes, out)
+        elif args.stage == "review":
+            review_frames(data, out)
+        elif args.stage == "render":
+            render_video(args, data, scenes, out)
+        else:
+            assemble_video(args, data, out)
+        return 0
+    except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

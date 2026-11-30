@@ -1,0 +1,23 @@
+{
+  "style": "Original flat 2D educational animation, warm off-white paper, charcoal outlines, restrained amber and teal accents, simple friendly shapes, ample whitespace. Keep the same characters and object designs within each scene.",
+  "scenes": [
+    {
+      "id": "scene01",
+      "title": "Find an unmet need",
+      "start": "Wide mint-tinted workbench. A learner reaches toward a simple device that is missing one obvious component. A researcher stands beside the bench holding a magnifying glass at waist height. Two people only. Clear empty gap in the device; no writing or charts.",
+      "middle": "The learner tries to use the device, pauses, and points directly at the empty slot. The researcher has raised the magnifying glass halfway toward the gap. Keep the same two people, workbench, device and camera angle; the empty slot is still visible.",
+      "end": "The researcher now holds the magnifying glass over the empty slot. A restrained amber halo identifies the need. The learner watches. Keep the same people and device; do not fill the gap or invent a product.",
+      "motion_a": "The learner reaches, attempts the task, then points at the missing device component while the researcher raises the magnifying glass.",
+      "motion_b": "The researcher moves the magnifying glass onto the missing component and an amber discovery halo appears around the gap."
+    },
+    {
+      "id": "scene02",
+      "title": "Track the portfolio",
+      "start": "Cool blue slide with a large clean portfolio board. Exactly three horizontal project lanes, each with a simple pictogram card and a short teal progress bar. One lane has an amber blocker icon. No people, letters, numbers or software UI text.",
+      "middle": "On the same board, the first two pictogram cards have moved halfway along their lanes. Their teal progress bars are longer. The third card remains beside its amber blocker. Preserve exactly three lanes and the same icons.",
+      "end": "On the same board, the first card reaches the far end, the second card advances partway, and the blocked third card remains stopped. The different progress bar lengths are clear. Preserve the board layout, three lanes and icon meanings.",
+      "motion_a": "The first two cards travel along their project lanes and their bars grow while the blocked third lane stays still.",
+      "motion_b": "The first card completes its route, the second advances partway, and the amber blocker on the third lane becomes prominent."
+    }
+  ]
+}

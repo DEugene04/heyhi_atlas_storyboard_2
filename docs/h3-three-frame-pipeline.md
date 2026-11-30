@@ -1,0 +1,146 @@
+# Three-frame storyboard → MiniMax H3 video
+
+This is a reusable **start → middle → end** workflow for educational scenes. It is a new variant of the case 1 animated-explainer workflow. The previously generated case 1 video used **start/end pairs**; this script adds a middle frame and splits each scene into two MiniMax FL2VA renders. It does not claim that H3 accepts three keyframes in one request.
+
+## What the script does
+
+1. Read a JSON storyboard. Each scene has text descriptions for its start, middle and end frames plus two motion descriptions.
+2. Generate the start frame with GPT Image 2. Generate the middle as an edit of the start. Generate the end as an edit of the middle with the start also supplied for continuity. A supplied style image can guide the first frame.
+3. Write `review.html` with all three frames and the intended motions. **Inspect it and replace any bad frame before GPU rendering.**
+4. Run MiniMax H3 FL2VA twice per scene: start→middle and middle→end. The middle PNG is the exact shared boundary input for the two renders.
+5. Trim each rendered half to a chosen length and join the clips. Optionally add an existing narration track and low-volume music.
+
+The only images passed to MiniMax are the two boundary frames for each half. The prompt describes the motion between them. Image generation and video generation can still change details or introduce artifacts; review the actual rendered clips as well as the keyframes.
+
+## Files to commit
+
+- `bench/h3_three_frame_pipeline.py` — orchestration script.
+- `bench/examples/h3_three_frame_example.json` — two-scene example to edit or copy.
+- `bench/run_h3_bf16.py` — existing MiniMax `sd-cli` wrapper used by the orchestration script. This file is currently untracked in this workspace, so include it explicitly in your branch.
+- `docs/h3-three-frame-pipeline.md` — this guide.
+
+Generated PNG, WebM, HTML and MP4 files default to `_storage/h3_three_frame_runs/<manifest-name>/`, which `.gitignore` excludes. Never commit `.env` or API keys. Commit your own storyboard JSON under `bench/examples/` or another tracked location.
+
+## 1. Prepare a storyboard
+
+From the repository root, copy [`bench/examples/h3_three_frame_example.json`](../bench/examples/h3_three_frame_example.json) and edit its `style` and `scenes` fields. Keep each scene ID unique and limited to letters, digits, `_` and `-`.
+
+For each scene, specify:
+
+| Field | Purpose |
+| --- | --- |
+| `start` | Composition and object positions at the beginning. |
+| `middle` | A visibly different action state halfway through. |
+| `end` | A visibly different finishing state. |
+| `motion_a` | What moves from start to middle. |
+| `motion_b` | What moves from middle to end. |
+| `title` | Review-gallery heading only; H3 is prompted to avoid rendering text. |
+
+Describe object counts, layout, and what must remain unchanged. For charts, describe changes in bars or lines without invented numbers. A **single scene defaults to two 5-second renders**, so six scenes produce about one minute after trimming. The two-scene example produces about 20 seconds. More scenes and frames mean more image calls and GPU time.
+
+Validate without spending credits:
+
+```powershell
+python bench/h3_three_frame_pipeline.py validate --manifest bench/examples/h3_three_frame_example.json
+```
+
+## 2. Generate and review frames on your local machine
+
+Install the image-stage dependencies in your Python environment:
+
+```powershell
+python -m pip install openai python-dotenv
+```
+
+Set `HEYHI_OPENAI_API_KEY` or `OPENAI_API_KEY` in your environment, or put it in the repo-root `.env` (already ignored by Git). The script loads `.env` if `python-dotenv` is installed. Do not paste the key into the storyboard.
+
+Preview the image-call plan first:
+
+```powershell
+python bench/h3_three_frame_pipeline.py frames --manifest bench/examples/h3_three_frame_example.json
+```
+
+Generate images with an explicit paid-call flag:
+
+```powershell
+python bench/h3_three_frame_pipeline.py frames --manifest bench/examples/h3_three_frame_example.json --execute
+```
+
+Optional: add `--style-reference path/to/approved_style.png` to guide each **start** frame. The middle and end frames use the scene's previous images for continuity. The default model is `gpt-image-2` at `1536x864`, medium quality. Override with `--image-model`, `--image-size`, or `--image-quality` as needed. [OpenAI's image API guide](https://developers.openai.com/api/docs/guides/image-generation) documents these settings.
+
+Create and open the gallery:
+
+```powershell
+python bench/h3_three_frame_pipeline.py review --manifest bench/examples/h3_three_frame_example.json
+Start-Process _storage/h3_three_frame_runs/h3_three_frame_example/review.html
+```
+
+Generated images are kept on reruns. To fix a frame, replace its PNG manually in the `images/` directory. To regenerate a middle frame, delete its middle **and end** PNGs, then rerun `frames --scene scene01 --execute`. To regenerate a start frame, delete all three PNGs for that scene first. This prevents a later frame from silently referring to an obsolete earlier frame.
+
+## 3. Copy approved frames and scripts to the GPU server
+
+The example below uses the existing MiniMax server. Adjust the SSH host and server paths for your own installation. Run these PowerShell commands from the repository root:
+
+```powershell
+$run = "_storage/h3_three_frame_runs/h3_three_frame_example"
+$hostName = "daffa@100.104.69.66"
+$project = "/home/daffa/projects/minimax-h3"
+ssh $hostName "mkdir -p $project/bench $project/inputs/three_frame_demo"
+scp bench/h3_three_frame_pipeline.py bench/run_h3_bf16.py bench/examples/h3_three_frame_example.json "${hostName}:$project/bench/"
+scp -r "$run/images" "${hostName}:$project/inputs/three_frame_demo/"
+```
+
+On that server the default FL2VA model is `/srv/models/minimax/gguf/minimax_h3_fl2va_pruned-Q4_K.gguf`, and the default turbo LoRA is `/srv/models/minimax/turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors`. The runner expects its existing `sd-cli`, VAEs and text encoder under the paths in `bench/run_h3_bf16.py`. Two 48 GB GPUs are used as separate devices; their memory is not pooled into a single 96 GB device.
+
+## 4. Render on the GPU server
+
+Preview the commands first:
+
+```powershell
+ssh $hostName "cd $project && .venv/bin/python bench/h3_three_frame_pipeline.py render --manifest bench/h3_three_frame_example.json --output-dir inputs/three_frame_demo"
+```
+
+Render **one scene** as a quality check:
+
+```powershell
+ssh $hostName "cd $project && .venv/bin/python bench/h3_three_frame_pipeline.py render --manifest bench/h3_three_frame_example.json --output-dir inputs/three_frame_demo --scene scene01 --execute"
+```
+
+Copy those two WebM clips back and inspect their first, middle and last frames before spending GPU time on the rest. When satisfied, run all scenes; completed clips are skipped:
+
+```powershell
+ssh $hostName "cd $project && .venv/bin/python bench/h3_three_frame_pipeline.py render --manifest bench/h3_three_frame_example.json --output-dir inputs/three_frame_demo --execute"
+scp -r "${hostName}:$project/inputs/three_frame_demo/clips" "$run/"
+```
+
+For a different GPU placement, use `--backend` and `--max-vram`. The defaults mirror the working FL2VA Q4 setup from the earlier case 1 render. `--seconds` defaults to 5 per half-scene and `--steps` to 4. GPU calls only happen with `--execute`. If a rendered clip looks wrong, remove **only that WebM** on the server and rerun the same scene. Keep the approved PNGs.
+
+## 5. Assemble locally
+
+Install FFmpeg so `ffmpeg` is available in the terminal. Preview assembly:
+
+```powershell
+python bench/h3_three_frame_pipeline.py assemble --manifest bench/examples/h3_three_frame_example.json
+```
+
+Write `_storage/h3_three_frame_runs/h3_three_frame_example/final/video.mp4`:
+
+```powershell
+python bench/h3_three_frame_pipeline.py assemble --manifest bench/examples/h3_three_frame_example.json --execute
+```
+
+To add an existing full-length narration and background music in postproduction:
+
+```powershell
+python bench/h3_three_frame_pipeline.py assemble --manifest bench/examples/h3_three_frame_example.json --voice path/to/narration.mp3 --music path/to/music.mp3 --music-volume 0.10 --execute
+```
+
+The assembly step drops MiniMax-generated audio and uses the supplied narration. It trims each half-scene to `--clip-seconds 5` by default and makes simple cuts at the shared middle frame. If the narration or music changes after an assembly, move the existing `final/video.mp4` aside before rerunning; the script protects an existing final file. Add exact titles and subtitles in a later edit, as in the case 1 demo, so the video model never has to render readable text.
+
+## Practical checks
+
+- Review all start, middle and end images at full size; the action must be visible between each pair.
+- Inspect several frames **inside each WebM**, especially charts, hands and character faces. Good keyframes alone do not prove smooth or faithful motion.
+- Keep every approved image at the same 16:9 resolution. Regenerate or crop mismatched images before rendering.
+- Verify the final video with `ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1 final/video.mp4` and play it with audio.
+- Use a fresh output directory for a new branch or experiment so prior benchmarks are preserved.
