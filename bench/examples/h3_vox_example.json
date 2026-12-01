@@ -1,0 +1,167 @@
+{
+  "style": "Vox-style flat editorial mixed-media collage animation. Warm cream paper base with subtle grain, ink-black thick slightly imperfect outlines, flat solid fills with no gradients and no 3D shading, limited palette of Vox yellow, signal red, deep teal, sky blue and blush pink. Cutout paper characters with a thin cream border, halftone dot shadows, torn-paper edges, hand-drawn doodle accents (arrows, circles, underlines, stars). Simple stylized faces. No photorealism, no readable text, letters or logos anywhere in the frame; use icons and shapes instead. Keep the same character and prop designs in every frame.",
+  "sheet": {
+    "palette": "Vox-style flat editorial collage. Cream paper #F4EDE0, ink black #14110F, Vox yellow #FFD500, signal red #E8412C, deep teal #0F6E73, sky blue #8CC4E0, blush pink #F2A99B. Flat fills, subtle paper grain, halftone dot shadows, torn-paper cutout edges, thick ink outlines.",
+    "characters": [
+      "Mia, the learner: a young woman with dark curly hair in a red hoodie with a lanyard badge, flat brown skin tone, dot eyes and a small expressive mouth, cutout paper style with a thin cream border",
+      "Brain mascot: a friendly pink flat brain with two dot eyes and tiny arms, thick ink outline, cutout paper style with a thin cream border",
+      "Coach: a middle-aged man with round glasses, gray cardigan over a yellow shirt, short gray hair and a trimmed beard, cutout paper style with a thin cream border"
+    ],
+    "props": [
+      "a stack of flashcards with red and teal corners",
+      "a wall calendar with a few circled days",
+      "a round alarm clock in yellow",
+      "a hand-drawn curve chart on an axis, red line",
+      "a three-compartment flashcard box",
+      "a test paper with check marks",
+      "a pile of open textbooks with torn edges",
+      "a yellow light bulb drawn with halftone dots",
+      "a speech bubble, cream fill with a thick black outline",
+      "a mug with a simple steam squiggle"
+    ],
+    "backgrounds": [
+      "warm cream paper with faint halftone dots in the corners",
+      "solid Vox yellow with a soft paper texture",
+      "deep teal with a light halftone fade at the edges",
+      "soft sky blue with torn cream paper strips along the bottom",
+      "blush pink with scattered hand-drawn doodle shapes"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "scene1_shot1",
+      "title": "S1: The late-night cram",
+      "start": "Solid Vox yellow background. Wide shot. Mia sits at a plain desk with a tall pile of open textbooks, a small yellow alarm clock showing late hour, a steaming mug. She rests her cheek on her hand, tired. Brain mascot floats small at the top right looking sleepy.",
+      "middle": "Same yellow background, desk, books and clock. Mia is now writing quickly with a pencil, eyes wide, the clock hand has moved forward, steam rises from the mug.",
+      "end": "Same scene. Mia leans back with arms stretched overhead, a big yawn, the pile of books is slightly shorter, the brain mascot dozes with a small z doodle.",
+      "motion_a": "Mia lifts her head, grabs a pencil and starts writing fast while the clock hand ticks forward.",
+      "motion_b": "Mia finishes, leans back, stretches and yawns while the brain mascot nods off."
+    },
+    {
+      "id": "scene1_shot2",
+      "title": "S1: The notes fade",
+      "start": "Same solid Vox yellow background. Close medium shot of a sheet of notes covered in simple black scribble lines and doodles, held up by Mia's hands at the bottom of the frame. Brain mascot at the right looking at it.",
+      "middle": "Same background and notes. Half of the scribble lines have faded to pale gray dots, small ink drops float upward off the paper, the brain mascot looks worried.",
+      "end": "Same scene. The notes are almost blank with only a few faint lines left, the brain mascot has a red question-mark doodle above its head, Mia's hands hold the nearly empty sheet.",
+      "motion_a": "The scribbles on the sheet fade into floating ink dots drifting upward.",
+      "motion_b": "The last lines vanish, the sheet goes nearly blank and a red question mark pops above the brain mascot."
+    },
+    {
+      "id": "scene1_shot3",
+      "title": "S1: Blank on the test",
+      "start": "Sky blue background with torn cream strips at the bottom. Mia at a small exam desk, holding a pencil over a test paper with empty answer lines, a wall clock above her. Frustrated look.",
+      "middle": "Same background and desk. Mia scratches her head with her free hand, the clock hand moves forward, the test paper is still mostly empty.",
+      "end": "Same scene. Mia puts her head down on the desk beside the test paper, the pencil rests next to it, a small red question mark floats above.",
+      "motion_a": "Mia stares at the blank test, then scratches her head as the clock hand moves.",
+      "motion_b": "Mia slowly lowers her head onto the desk and a red question mark floats up."
+    },
+    {
+      "id": "scene2_shot1",
+      "title": "S2: A chart appears",
+      "start": "Cream paper background with faint halftone dots. A large empty chart axis drawn in black, a small yellow dot at the top left of the axis. Brain mascot stands at the right edge pointing at the axis.",
+      "middle": "Same background and axis. A red curve has started to fall from the yellow dot, curving down steeply, the brain mascot looks at it with wide eyes.",
+      "end": "Same scene. The red curve has dropped far down and flattened near the bottom, the brain mascot holds both hands to its cheeks.",
+      "motion_a": "A red curve draws itself from the yellow dot, falling steeply across the axis.",
+      "motion_b": "The curve flattens near the bottom while the brain mascot gasps."
+    },
+    {
+      "id": "scene2_shot2",
+      "title": "S2: Memories leak out",
+      "start": "Cream paper background. Brain mascot at center, large, holding a small bunch of yellow light-bulb idea bubbles like balloons by strings.",
+      "middle": "Same background and mascot. Several balloons have slipped free and float upward, strings trailing, the brain mascot reaches after them.",
+      "end": "Same scene. Only one balloon is left in the mascot's hand, the others are small yellow dots high above, the mascot looks down at the single balloon.",
+      "motion_a": "Balloons slip loose from the brain's hand and float upward as it reaches for them.",
+      "motion_b": "Most balloons drift out of frame leaving a single one in the mascot's hand."
+    },
+    {
+      "id": "scene2_shot3",
+      "title": "S2: The first day drop",
+      "start": "Deep teal background with a light halftone fade at the edges. The chart axis in cream ink with the red curve already drawn, a yellow calendar icon at the bottom left with one circled day.",
+      "middle": "Same teal background and chart. A yellow circle highlights the steepest part of the curve, a hand-drawn red arrow points at it from the top right.",
+      "end": "Same scene. The highlighted circle pulses, a small number-free burst of lines surrounds it, the calendar's first day is crossed out with a red X.",
+      "motion_a": "A yellow circle draws itself around the steepest part of the curve and a red arrow points to it.",
+      "motion_b": "The circle pulses with burst lines and the first calendar day is crossed out."
+    },
+    {
+      "id": "scene3_shot1",
+      "title": "S3: The flashcard idea",
+      "start": "Blush pink background with scattered doodle shapes. The Coach stands at the right holding a small stack of flashcards, Mia stands at the left looking curious.",
+      "middle": "Same pink background and characters. The Coach holds one flashcard up, face toward Mia, who leans in with a hand on her chin.",
+      "end": "Same scene. Mia holds the flashcard herself with a big smile, the Coach gives a thumbs-up, a small yellow bulb doodle appears above Mia.",
+      "motion_a": "The Coach lifts a flashcard toward Mia, who leans in curiously.",
+      "motion_b": "Mia takes the card with a smile while the Coach gives a thumbs-up and a bulb appears."
+    },
+    {
+      "id": "scene3_shot2",
+      "title": "S3: Review on a schedule",
+      "start": "Solid Vox yellow background. A large wall calendar in the middle with a grid of plain squares, no numbers, the first square circled in red. Mia stands beside it holding a marker.",
+      "middle": "Same yellow background and calendar. A third square further along is circled in red, Mia is drawing a dotted red arc from the first circle to it.",
+      "end": "Same scene. Three red circles with dotted arcs between them, each gap wider than the last, Mia steps back with the marker raised in satisfaction.",
+      "motion_a": "Mia circles a later square and draws a dotted arc from the first circle.",
+      "motion_b": "A third circle appears farther along and Mia steps back, marker raised."
+    },
+    {
+      "id": "scene3_shot3",
+      "title": "S3: The curve resets",
+      "start": "Deep teal background. The chart axis in cream ink with the red falling curve, now with a small yellow flashcard icon at the bottom of the curve. Brain mascot at the left, looking up.",
+      "middle": "Same teal background. The curve springs back up from the flashcard icon in a new green-teal line, falling more gently afterwards, brain mascot smiling.",
+      "end": "Same scene. Three bouncing curves, each starting higher and falling more gently than the one before, the brain mascot celebrates with arms raised.",
+      "motion_a": "The curve springs back up from the flashcard icon and starts a gentler descent.",
+      "motion_b": "Two more bounces draw in, each higher and flatter, while the brain mascot cheers."
+    },
+    {
+      "id": "scene4_shot1",
+      "title": "S4: Make the cards",
+      "start": "Cream paper background with faint halftone dots. Mia at a plain table with blank index cards, a pencil, a mug. Overhead-ish medium shot, relaxed posture.",
+      "middle": "Same background and table. Mia holds up one finished card with a simple drawn icon of a light bulb, a few finished cards are stacked beside her.",
+      "end": "Same scene. A neat stack of finished cards sits at the center of the table, Mia holds the pencil up with a proud smile.",
+      "motion_a": "Mia draws on a blank card and holds it up to show the finished icon.",
+      "motion_b": "She adds it to a neat stack and raises the pencil proudly."
+    },
+    {
+      "id": "scene4_shot2",
+      "title": "S4: Sort into boxes",
+      "start": "Sky blue background with torn cream strips along the bottom. A three-compartment flashcard box on a table, labeled with simple icons (one dot, two dots, three dots) instead of text. Mia holds a card above the first compartment.",
+      "middle": "Same background and box. Mia moves a card from the first compartment toward the second, a small yellow checkmark doodle appears.",
+      "end": "Same scene. The card now sits in the third compartment, a few cards remain in the first, Mia gives a small fist pump.",
+      "motion_a": "Mia lifts a card out of the first compartment and carries it toward the second.",
+      "motion_b": "The card drops into the third compartment and Mia gives a small fist pump."
+    },
+    {
+      "id": "scene4_shot3",
+      "title": "S4: Just ten minutes",
+      "start": "Solid Vox yellow background. A large round alarm clock at the center with a red wedge showing a short slice of time. Mia stands beside it with a flashcard in her hand.",
+      "middle": "Same yellow background and clock. The red wedge sweeps part way around, Mia studies the card with focus, lips moving silently.",
+      "end": "Same scene. The wedge completes, a small star burst appears on the clock, Mia lowers the card with a satisfied smile.",
+      "motion_a": "The red wedge on the clock sweeps forward as Mia studies her card.",
+      "motion_b": "The wedge completes with a star burst and Mia lowers the card, smiling."
+    },
+    {
+      "id": "scene5_shot1",
+      "title": "S5: Calm before the exam",
+      "start": "Sky blue background. Mia sits relaxed at a small desk with a mug, a neat stack of flashcards, one hand behind her head, a blank test paper in front of her.",
+      "middle": "Same blue background. Mia sits up, picks up the pencil and starts writing steadily, the brain mascot sits on the desk corner giving a thumbs-up.",
+      "end": "Same scene. The test paper is filled with simple answer lines, Mia lifts the paper slightly with a confident grin, brain mascot cheers.",
+      "motion_a": "Mia sits up, picks up the pencil and begins writing steadily.",
+      "motion_b": "She finishes and lifts the filled paper with a grin while the brain mascot cheers."
+    },
+    {
+      "id": "scene5_shot2",
+      "title": "S5: The score",
+      "start": "Blush pink background with doodle shapes. A large test paper centered, answer lines filled in black, a red pencil hovering at the top.",
+      "middle": "Same pink background. Several large red check marks have been drawn down the paper, small yellow stars pop around it.",
+      "end": "Same scene. A big circled star sits at the top corner of the paper, confetti shapes in yellow, red and teal fall around it.",
+      "motion_a": "The red pencil draws check marks down the paper while small stars pop.",
+      "motion_b": "A big star is circled in the corner and confetti falls around the paper."
+    },
+    {
+      "id": "scene5_shot3",
+      "title": "S5: Share the trick",
+      "start": "Cream paper background with faint halftone dots. Mia and the Coach stand side by side, Mia holding a flashcard, the brain mascot between them on the floor. Wide shot.",
+      "middle": "Same cream background and characters. Mia hands the flashcard toward the viewer, the Coach nods and the brain mascot waves.",
+      "end": "Same scene. A big yellow light bulb drawn with halftone dots pops above the three of them, they all look up at it and smile.",
+      "motion_a": "Mia holds the flashcard out toward the camera while the Coach nods and the brain waves.",
+      "motion_b": "A big yellow bulb pops above them and all three look up and smile."
+    }
+  ]
+}

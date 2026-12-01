@@ -50,6 +50,7 @@ FS_ROOT = Path(
 UI_ROOT = REPO_ROOT / "web" / "frame_slice"
 EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_three_frame_example.json"
 SHEET_EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_sheet_example.json"
+VOX_EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_vox_example.json"
 
 _ID_RE = re.compile(r"^fs_[a-z0-9]{8}$")
 _UI_ASSETS = {"styles.css": "text/css", "app.js": "text/javascript"}
@@ -230,6 +231,7 @@ def defaults() -> dict:
     return {
         "example": json.loads(EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "sheet_example": json.loads(SHEET_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
+        "vox_example": json.loads(VOX_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "capabilities": _capabilities(),
         "script_defaults": {"image_model": "gpt-image-2", "image_size": "1536x864",
                             "seconds": 5.0, "steps": None, "clip_seconds": 5.0,
