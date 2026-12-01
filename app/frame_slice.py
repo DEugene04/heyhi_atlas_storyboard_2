@@ -14,6 +14,7 @@ defaults to a free preview that returns the plan the script prints.
     POST /frame-slice/projects                  save a storyboard (validated by the script's loader)
     GET  /frame-slice/projects                  list projects
     GET  /frame-slice/projects/{id}             storyboard + per-scene frame/clip status
+    POST /frame-slice/projects/{id}/sheet       stage 'sheet'    (optional style/asset reference page)
     POST /frame-slice/projects/{id}/frames      stage 'frames'   (OpenAI image API, paid with execute)
     POST /frame-slice/projects/{id}/render      stage 'render'   (MiniMax H3 FL2VA sd-server, with execute)
     POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, optional voice + music upload)
@@ -48,6 +49,7 @@ FS_ROOT = Path(
 ).resolve()
 UI_ROOT = REPO_ROOT / "web" / "frame_slice"
 EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_three_frame_example.json"
+SHEET_EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_sheet_example.json"
 
 _ID_RE = re.compile(r"^fs_[a-z0-9]{8}$")
 _UI_ASSETS = {"styles.css": "text/css", "app.js": "text/javascript"}
@@ -55,7 +57,7 @@ _SERVABLE = {".png", ".webm", ".mp4", ".html", ".txt"}
 _AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 # generous: the GPU stage is the slow one (two renders per scene)
-_TIMEOUT_S = {"frames": 30 * 60, "render": 6 * 3600, "assemble": 15 * 60}
+_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 6 * 3600, "assemble": 15 * 60}
 
 router = APIRouter(prefix="/frame-slice", tags=["Frame slice UI"])
 
@@ -94,6 +96,7 @@ def _status(project_id: str, d: Path) -> dict:
     return {
         "project_id": project_id,
         "running": _running.get(project_id),
+        "sheet": {"configured": "sheet" in data, "exists": _exists(h3.sheet_path(d))},
         "scenes": scenes,
         "frames_done": sum(all(s["frames"].values()) for s in scenes),
         "clips_done": sum(all(s["clips"].values()) for s in scenes),
@@ -175,12 +178,20 @@ def _require(ok: bool, why: str) -> None:
 class ProjectIn(BaseModel):
     style: str
     scenes: list[dict] = Field(min_length=1)
+    sheet: dict | None = None        # optional style/asset reference page, see the pipeline guide
+
+
+class SheetIn(BaseModel):
+    execute: bool = False
+    replace: bool = False            # delete the current sheet first (only before any frame exists)
+    image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
 
 
 class FramesIn(BaseModel):
     execute: bool = False
     scene: list[str] = []
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
+    workers: int = Field(default=4, ge=1, le=8)    # scenes generated at the same time
 
 
 class RenderIn(BaseModel):
@@ -209,6 +220,7 @@ def ui_asset(filename: str) -> FileResponse:
 def defaults() -> dict:
     return {
         "example": json.loads(EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
+        "sheet_example": json.loads(SHEET_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "capabilities": _capabilities(),
         "script_defaults": {"image_model": "gpt-image-2", "image_size": "1536x864",
                             "seconds": 5.0, "steps": None, "clip_seconds": 5.0,
@@ -221,7 +233,7 @@ def create_project(body: ProjectIn) -> dict:
     project_id = f"fs_{uuid.uuid4().hex[:8]}"
     d = _project_dir(project_id, must_exist=False)
     d.mkdir(parents=True)
-    atomic_write_text(d / "manifest.json", json.dumps(body.model_dump(), indent=2, ensure_ascii=False))
+    atomic_write_text(d / "manifest.json", json.dumps(body.model_dump(exclude_none=True), indent=2, ensure_ascii=False))
     try:
         _manifest(d)                                  # the script's own validation
     except ValueError as exc:
@@ -250,6 +262,25 @@ def get_project(project_id: str) -> dict:
             "capabilities": _capabilities()}
 
 
+@router.post("/projects/{project_id}/sheet")
+def run_sheet(project_id: str, body: SheetIn) -> dict:
+    """Stage 'sheet': the one reference page every start frame is generated from.
+    Review it (GET .../files/{id}/images/style_sheet.png) before running frames."""
+    d = _project_dir(project_id)
+    if "sheet" not in _manifest(d):
+        raise HTTPException(409, "this storyboard has no 'sheet' section")
+    if body.execute:
+        _require(_capabilities()["image_api_key"],
+                 "no OpenAI key: set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY (environment or repo .env)")
+        if body.replace and _exists(h3.sheet_path(d)):
+            if any(f for s in _status(project_id, d)["scenes"] for f in s["frames"].values() if f):
+                raise HTTPException(409, "frames already exist from this sheet; delete them before replacing it")
+            h3.sheet_path(d).unlink()
+    out = _run_stage(project_id, d, "sheet", ["--image-quality", body.image_quality,
+                                              *(["--execute"] if body.execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
 @router.post("/projects/{project_id}/frames")
 def run_frames(project_id: str, body: FramesIn) -> dict:
     d = _project_dir(project_id)
@@ -258,7 +289,7 @@ def run_frames(project_id: str, body: FramesIn) -> dict:
                  "no OpenAI key: set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY (environment or repo .env)")
     out = _run_stage(project_id, d, "frames",
                      [*_scene_args(body.scene), "--image-quality", body.image_quality,
-                      *(["--execute"] if body.execute else [])])
+                      "--workers", str(body.workers), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 
 

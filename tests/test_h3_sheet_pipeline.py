@@ -1,0 +1,146 @@
+"""
+Style-sheet workflow of bench/h3_three_frame_pipeline.py, with a fake image client:
+no network, no key, no credits. Pins the dependency graph that makes parallel
+generation safe (sheet -> start, start -> middle, middle+start -> end) and the review gate.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+from bench import h3_three_frame_pipeline as h3
+
+EXAMPLE = Path(h3.__file__).parent / "examples" / "h3_sheet_example.json"
+PNG = base64.b64encode(b"png").decode()
+
+
+class FakeImages:
+    def __init__(self, fail_on=None):
+        self.calls, self.lock, self.fail_on = [], threading.Lock(), fail_on
+        self.live = self.peak = 0
+
+    def _run(self, kind, prompt, names):
+        with self.lock:
+            self.live += 1
+            self.peak = max(self.peak, self.live)
+        time.sleep(0.02)
+        with self.lock:
+            self.live -= 1
+            self.calls.append((kind, prompt, names))
+        if self.fail_on and self.fail_on in prompt:
+            raise RuntimeError("boom")
+        return type("R", (), {"data": [type("D", (), {"b64_json": PNG})()]})()
+
+    def generate(self, **kw):
+        return self._run("generate", kw["prompt"], [])
+
+    def edit(self, **kw):
+        return self._run("edit", kw["prompt"], [Path(f.name).name for f in kw["image"]])
+
+
+class FakeClient:
+    def __init__(self, **kw):
+        self.images = FakeImages(**kw)
+
+
+def _args(**kw):
+    base = dict(execute=True, image_model="m", image_size="s", image_quality="medium",
+                style_reference=None, workers=4)
+    return Namespace(**{**base, **kw})
+
+
+@pytest.fixture
+def data():
+    return h3.load_manifest(EXAMPLE)
+
+
+def test_example_manifest_is_valid(data):
+    assert "sheet" in data and len(data["scenes"]) == 3
+
+
+@pytest.mark.parametrize("sheet", [[], {}, {"palette": 3}, {"characters": "a"}, {"props": [""]}])
+def test_bad_sheet_is_rejected(tmp_path, data, sheet):
+    data["sheet"] = sheet
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        h3.load_manifest(path)
+
+
+def test_sheet_prompt_carries_palette_items_and_no_text_rule(data):
+    prompt = h3.sheet_prompt(data)
+    assert "#2F7F86" in prompt and "teal cube mascot" in prompt and "magnifying glass" in prompt
+    assert "No words" in prompt
+
+
+def test_sheet_stage_is_text_to_image_and_kept_on_rerun(tmp_path, data):
+    client = FakeClient()
+    h3.generate_sheet(_args(), data, tmp_path, client)
+    assert client.images.calls[0][0] == "generate" and h3.sheet_path(tmp_path).is_file()
+    h3.generate_sheet(_args(), data, tmp_path, client)
+    assert len(client.images.calls) == 1
+
+
+def test_frames_are_gated_on_the_sheet(tmp_path, data):
+    with pytest.raises(FileNotFoundError, match="sheet"):
+        h3.generate_frames(_args(), data, data["scenes"], tmp_path, FakeClient())
+
+
+def test_frames_preview_does_not_call_the_api(tmp_path, data, capsys):
+    client = FakeClient()
+    h3.generate_frames(_args(execute=False), data, data["scenes"], tmp_path, client)
+    assert not client.images.calls and "Style sheet missing" in capsys.readouterr().out
+
+
+def test_reference_graph_and_parallel_scenes(tmp_path, data):
+    h3.sheet_path(tmp_path).parent.mkdir(parents=True)
+    h3.sheet_path(tmp_path).write_bytes(b"sheet")
+    client = FakeClient()
+    h3.generate_frames(_args(workers=3), data, data["scenes"], tmp_path, client)
+    calls = client.images.calls
+    assert len(calls) == 9 and client.images.peak > 1            # scenes overlap in time
+    assert all(kind == "edit" for kind, _, _ in calls)           # every frame is an edit now
+    by_name = {}
+    for _, _, names in calls:
+        by_name.setdefault(tuple(names), 0)
+        by_name[tuple(names)] += 1
+    assert by_name[("style_sheet.png",)] == 3                    # each start references only the sheet
+    for sid in ("scene01", "scene02", "scene03"):
+        assert by_name[(f"{sid}_start.png",)] == 1
+        assert by_name[(f"{sid}_middle.png", f"{sid}_start.png")] == 1
+    assert all(h3.frame_path(tmp_path, s["id"], p).is_file()
+               for s in data["scenes"] for p in ("start", "middle", "end"))
+    start_prompt = next(p for _, p, n in calls if n == ["style_sheet.png"])
+    assert "Do NOT copy the page's grid" in start_prompt
+
+
+def test_one_failed_scene_keeps_the_others(tmp_path, data):
+    h3.sheet_path(tmp_path).parent.mkdir(parents=True)
+    h3.sheet_path(tmp_path).write_bytes(b"sheet")
+    broken = data["scenes"][1]["start"][:40]
+    with pytest.raises(RuntimeError, match="scene02"):
+        h3.generate_frames(_args(), data, data["scenes"], tmp_path, FakeClient(fail_on=broken))
+    assert h3.frame_path(tmp_path, "scene01", "end").is_file()
+    assert h3.frame_path(tmp_path, "scene03", "end").is_file()
+    assert not h3.frame_path(tmp_path, "scene02", "start").exists()
+
+
+def test_style_reference_conflicts_with_a_sheet(tmp_path, data):
+    ref = tmp_path / "ref.png"
+    ref.write_bytes(b"x")
+    with pytest.raises(ValueError, match="sheet"):
+        h3.generate_frames(_args(style_reference=ref), data, data["scenes"], tmp_path, FakeClient())
+
+
+def test_no_sheet_keeps_the_old_behaviour(tmp_path):
+    data = h3.load_manifest(Path(h3.__file__).parent / "examples" / "h3_three_frame_example.json")
+    client = FakeClient()
+    h3.generate_frames(_args(), data, data["scenes"], tmp_path, client)
+    kinds = [k for k, _, _ in client.images.calls]
+    assert kinds.count("generate") == 2 and kinds.count("edit") == 4

@@ -131,3 +131,45 @@ def test_capabilities_survive_an_unreadable_model_path(client, monkeypatch):
     monkeypatch.setattr(frame_slice, "_h3_server_reachable", lambda: False)
     caps = client.get("/frame-slice/defaults").json()["capabilities"]
     assert caps["gpu_render"] is False
+
+
+def _sheet_manifest():
+    return json.loads(frame_slice.SHEET_EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
+
+
+def test_sheet_project_status_and_preview(client, tmp_path):
+    r = client.post("/frame-slice/projects", json=_sheet_manifest())
+    assert r.status_code == 200, r.text
+    pid = r.json()["project_id"]
+    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["sheet"] == {"configured": True, "exists": False}
+    log = client.post(f"/frame-slice/projects/{pid}/sheet", json={}).json()["log"]
+    assert "style sheet" in log and "Preview only" in log
+    images = tmp_path / pid / "images"
+    images.mkdir()
+    (images / "style_sheet.png").write_bytes(b"png")
+    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["sheet"]["exists"]
+    assert client.get(f"/frame-slice/files/{pid}/images/style_sheet.png").status_code == 200
+
+
+def test_plain_project_has_no_sheet_stage(client):
+    pid = _create(client)
+    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["sheet"]["configured"] is False
+    assert client.post(f"/frame-slice/projects/{pid}/sheet", json={}).status_code == 409
+
+
+def test_invalid_sheet_is_a_422(client):
+    bad = _sheet_manifest()
+    bad["sheet"] = {"props": [""]}
+    assert client.post("/frame-slice/projects", json=bad).status_code == 422
+
+
+def test_sheet_cannot_be_replaced_once_frames_exist(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities",
+                        lambda: {"image_api_key": True, "gpu_render": False, "ffmpeg": False})
+    pid = client.post("/frame-slice/projects", json=_sheet_manifest()).json()["project_id"]
+    images = tmp_path / pid / "images"
+    images.mkdir()
+    (images / "style_sheet.png").write_bytes(b"png")
+    (images / "scene01_start.png").write_bytes(b"png")
+    r = client.post(f"/frame-slice/projects/{pid}/sheet", json={"execute": True, "replace": True})
+    assert r.status_code == 409 and (images / "style_sheet.png").exists()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import shlex
@@ -47,12 +48,32 @@ def h3_client(server_url: str, steps: int | None):
     return MinimaxH3Client(base_url=server_url, fl2va_url=server_url, steps=steps)
 
 
+SHEET_LISTS = ("characters", "props", "backgrounds")
+
+
+def validate_sheet(sheet: object) -> None:
+    """The optional style sheet: palette text plus lists of characters, props and
+    background tints/settings. At least one must be filled in."""
+    if not isinstance(sheet, dict):
+        raise ValueError("'sheet' must be an object")
+    if sheet.get("palette") is not None and not isinstance(sheet["palette"], str):
+        raise ValueError("sheet.palette must be a string")
+    for field in SHEET_LISTS:
+        items = sheet.get(field, [])
+        if not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items):
+            raise ValueError(f"sheet.{field} must be a list of nonempty strings")
+    if not (sheet.get("palette") or "").strip() and not any(sheet.get(f) for f in SHEET_LISTS):
+        raise ValueError("sheet needs a palette or at least one character, prop or background")
+
+
 def load_manifest(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("scenes"), list) or not data["scenes"]:
         raise ValueError("Manifest needs a nonempty 'scenes' list")
     if not isinstance(data.get("style"), str) or not data["style"].strip():
         raise ValueError("Manifest needs a nonempty 'style'")
+    if "sheet" in data:
+        validate_sheet(data["sheet"])
     seen = set()
     for scene in data["scenes"]:
         if not isinstance(scene, dict):
@@ -85,13 +106,51 @@ def frame_path(out: Path, sid: str, phase: str) -> Path:
     return out / "images" / f"{sid}_{phase}.png"
 
 
+def sheet_path(out: Path) -> Path:
+    return out / "images" / "style_sheet.png"
+
+
 def clip_path(out: Path, sid: str, phase: str) -> Path:
     return out / "clips" / f"{sid}_{phase}.webm"
+
+
+SHEET_RULES = (
+    "This is a reference page for an illustrator, not a scene. Lay out the items in a "
+    "clean grid on a plain background with generous spacing, each item drawn large and "
+    "complete, nothing overlapping. Draw every item in exactly the same illustration "
+    "style, line weight and palette. No words, letters, numbers, labels, logos or "
+    "watermark anywhere on the page."
+)
+
+
+def sheet_prompt(data: dict) -> str:
+    sheet = data["sheet"]
+    parts = [f"Create a 16:9 style and asset reference page for an animated educational video. "
+             f"Style: {data['style'].strip()}"]
+    if (sheet.get("palette") or "").strip():
+        parts.append("Palette: show the colors as a row of plain color swatches with no text. "
+                     f"{sheet['palette'].strip()}")
+    for field, title in (("characters", "Recurring characters, each drawn large in a neutral pose"),
+                         ("props", "Props and objects the video may reuse, drawn separately"),
+                         ("backgrounds", "Background tints or settings, as small separate panels")):
+        if sheet.get(field):
+            parts.append(f"{title}: " + "; ".join(i.strip() for i in sheet[field]) + ".")
+    parts.append(SHEET_RULES)
+    return "\n".join(parts)
 
 
 def image_prompt(data: dict, scene: dict, phase: str) -> str:
     style = data["style"].strip()
     description = scene[phase].strip()
+    if phase == "start" and "sheet" in data:
+        return (
+            "Create the opening frame of a new educational animation scene. "
+            "Image 1 is the project's style and asset reference page. Use its color "
+            "palette, illustration style, line weight, character designs and props so "
+            "this frame belongs to the same set. Reuse only the items the scene needs. "
+            "Do NOT copy the page's grid, swatches or arrangement. "
+            f"Style: {style}\nScene: {description}\n{ART_RULES}"
+        )
     if phase == "start":
         return (
             "Create the opening frame of a new educational animation scene. "
@@ -113,22 +172,7 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
     )
 
 
-def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path) -> None:
-    plans = []
-    for scene in scenes:
-        sid = scene["id"]
-        for phase in ("start", "middle", "end"):
-            target = frame_path(out, sid, phase)
-            if not target.exists():
-                plans.append((sid, phase, target))
-    if not plans:
-        print("All selected frames already exist; no image API calls needed.")
-        return
-    for sid, phase, target in plans:
-        print(f"Image plan: {sid} {phase} -> {target}")
-    if not args.execute:
-        print("Preview only. Add --execute to call the image API.")
-        return
+def make_image_client():
     try:
         from openai import OpenAI
     except ImportError as exc:
@@ -141,48 +185,116 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
     api_key = os.getenv("HEYHI_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise ValueError("Set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY in the environment")
-    client = OpenAI(api_key=api_key)
-    style_reference = args.style_reference
-    if style_reference and not style_reference.is_file():
-        raise FileNotFoundError(style_reference)
+    return OpenAI(api_key=api_key)
+
+
+def call_image_api(client, args: argparse.Namespace, prompt: str, references: list[Path], target: Path) -> None:
+    """One image call: text-to-image without references, an edit with them. Saves `target`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not references:
+        result = client.images.generate(
+            model=args.image_model, prompt=prompt, size=args.image_size, quality=args.image_quality)
+    else:
+        missing = [ref for ref in references if not ref.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Missing reference image for {target.name}: {missing}")
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            files = [stack.enter_context(ref.open("rb")) for ref in references]
+            result = client.images.edit(
+                model=args.image_model, image=files, prompt=prompt,
+                size=args.image_size, quality=args.image_quality)
+    encoded = result.data[0].b64_json if result.data else None
+    if not encoded:
+        raise RuntimeError(f"Image API returned no image for {target.name}")
+    target.write_bytes(base64.b64decode(encoded))
+    print(f"Saved {target}")
+
+
+def generate_sheet(args: argparse.Namespace, data: dict, out: Path, client=None) -> None:
+    """Stage 1 of the sheet workflow: one reference page (palette, characters, props)
+    that every scene's start frame is then generated from. Review it before `frames`."""
+    if "sheet" not in data:
+        raise ValueError("Manifest has no 'sheet' section")
+    target = sheet_path(out)
+    if target.exists():
+        print(f"Keeping approved style sheet: {target}")
+        return
+    print(f"Image plan: style sheet -> {target}")
+    if not args.execute:
+        print("Preview only. Add --execute to call the image API.")
+        return
+    call_image_api(client or make_image_client(), args, sheet_prompt(data), [], target)
+
+
+def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: dict, out: Path) -> None:
+    """One scene's frames. They form a chain (middle edits start, end edits middle)
+    so a scene is sequential inside; different scenes do not depend on each other."""
+    sid = scene["id"]
+    for phase in ("start", "middle", "end"):
+        target = frame_path(out, sid, phase)
+        if target.exists():
+            print(f"Keeping approved frame: {target}")
+            continue
+        references = (
+            ([sheet_path(out)] if "sheet" in data else [args.style_reference] if args.style_reference else [])
+            if phase == "start" else
+            [frame_path(out, sid, "start")] if phase == "middle" else
+            [frame_path(out, sid, "middle"), frame_path(out, sid, "start")]
+        )
+        call_image_api(client, args, image_prompt(data, scene, phase), references, target)
+
+
+def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, client=None) -> None:
+    sheet = "sheet" in data
+    if sheet and args.style_reference:
+        raise ValueError("--style-reference cannot be combined with a manifest 'sheet'")
+    if args.style_reference and not args.style_reference.is_file():
+        raise FileNotFoundError(args.style_reference)
+    pending = []
     for scene in scenes:
-        sid = scene["id"]
-        for phase in ("start", "middle", "end"):
-            target = frame_path(out, sid, phase)
-            if target.exists():
-                print(f"Keeping approved frame: {target}")
-                continue
-            prompt = image_prompt(data, scene, phase)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if phase == "start" and style_reference is None:
-                result = client.images.generate(
-                    model=args.image_model, prompt=prompt, size=args.image_size,
-                    quality=args.image_quality,
-                )
-            else:
-                references = (
-                    [style_reference] if phase == "start" else
-                    [frame_path(out, sid, "start")] if phase == "middle" else
-                    [frame_path(out, sid, "middle"), frame_path(out, sid, "start")]
-                )
-                if any(not ref.is_file() for ref in references):
-                    raise FileNotFoundError(f"Missing reference frame for {sid} {phase}: {references}")
-                from contextlib import ExitStack
-                with ExitStack() as stack:
-                    files = [stack.enter_context(ref.open("rb")) for ref in references]
-                    result = client.images.edit(
-                        model=args.image_model, image=files, prompt=prompt,
-                        size=args.image_size, quality=args.image_quality,
-                    )
-            encoded = result.data[0].b64_json if result.data else None
-            if not encoded:
-                raise RuntimeError(f"Image API returned no image for {sid} {phase}")
-            target.write_bytes(base64.b64decode(encoded))
-            print(f"Saved {target}")
+        missing = [p for p in ("start", "middle", "end") if not frame_path(out, scene["id"], p).exists()]
+        for phase in missing:
+            print(f"Image plan: {scene['id']} {phase} -> {frame_path(out, scene['id'], phase)}")
+        if missing:
+            pending.append(scene)
+    if not pending:
+        print("All selected frames already exist; no image API calls needed.")
+        return
+    if sheet and not sheet_path(out).is_file():
+        message = f"Style sheet missing: run the 'sheet' stage and approve {sheet_path(out)} first"
+        if args.execute:
+            raise FileNotFoundError(message)
+        print(f"Note: {message}.")
+    if not args.execute:
+        print("Preview only. Add --execute to call the image API.")
+        return
+    client = client or make_image_client()
+    workers = max(1, min(args.workers, len(pending)))
+    print(f"Generating {len(pending)} scene(s), {workers} at a time")
+    failures: list[tuple[str, Exception]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(generate_scene_frames, client, args, data, scene, out): scene["id"]
+                   for scene in pending}
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:          # keep the other scenes' paid frames
+                failures.append((futures[future], exc))
+    if failures:
+        detail = "; ".join(f"{sid}: {exc}" for sid, exc in sorted(failures, key=lambda f: f[0]))
+        raise RuntimeError(f"{len(failures)} scene(s) failed (finished frames were kept; rerun to resume): {detail}")
 
 
 def review_frames(data: dict, out: Path) -> None:
     cards = []
+    if "sheet" in data:
+        sheet = sheet_path(out)
+        cards.append(
+            '<section><h2>Style sheet</h2>' + (
+                f'<a href="images/{escape(sheet.name)}"><img src="images/{escape(sheet.name)}" '
+                'alt="style sheet" style="width:100%"></a>' if sheet.is_file()
+                else '<p>Not generated yet: run the sheet stage.</p>') + '</section>')
     for scene in data["scenes"]:
         sid = scene["id"]
         images = []
@@ -343,7 +455,7 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("validate", "frames", "review", "render", "assemble"))
+    parser.add_argument("stage", choices=("validate", "sheet", "frames", "review", "render", "assemble"))
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--scene", action="append", default=[], help="Process only this scene ID; repeatable")
@@ -352,6 +464,8 @@ def main() -> int:
     parser.add_argument("--image-size", default="1536x864")
     parser.add_argument("--image-quality", choices=("low", "medium", "high"), default="medium")
     parser.add_argument("--style-reference", type=Path)
+    parser.add_argument("--workers", type=int, default=4,
+                        help="Scenes whose frames are generated at the same time (each scene stays sequential)")
     parser.add_argument("--runner", type=Path, default=DEFAULT_RUNNER)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--lora", type=Path, default=DEFAULT_LORA)
@@ -373,6 +487,8 @@ def main() -> int:
         out = output_dir(args)
         if args.stage == "validate":
             print(f"Valid manifest: {len(data['scenes'])} scenes; selected {len(scenes)}; output {out}")
+        elif args.stage == "sheet":
+            generate_sheet(args, data, out)
         elif args.stage == "frames":
             generate_frames(args, data, scenes, out)
         elif args.stage == "review":

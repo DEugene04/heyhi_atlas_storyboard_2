@@ -152,7 +152,9 @@ function stage1() {
       h("div", { class: "field" }, h("label", {}, "Style (applied to every frame and clip)"),
         h("textarea", { rows: 3, oninput: e => { d.style = e.target.value; } }, d.style)),
       h("div", { class: "actions", style: "margin-top:12px" },
-        h("button", { class: "button", onclick: () => { state.draft = JSON.parse(JSON.stringify(state.defaults.example)); renderAll(); } }, "Reset to example"))),
+        h("button", { class: "button", onclick: () => { state.draft = JSON.parse(JSON.stringify(state.defaults.example)); renderAll(); } }, "Load example"),
+        h("button", { class: "button", onclick: () => { state.draft = JSON.parse(JSON.stringify(state.defaults.sheet_example)); renderAll(); } }, "Load example with style sheet"))),
+    sheetEditor(d),
     ...d.scenes.map((sc, i) => h("div", { class: "scene-edit" },
       h("header", {}, h("h4", {}, `Scene ${i + 1}`),
         h("button", { class: "button small danger", disabled: d.scenes.length < 2, onclick: () => { d.scenes.splice(i, 1); renderAll(); } }, "Remove")),
@@ -166,6 +168,21 @@ function stage1() {
       h("button", { class: "button", onclick: () => { d.scenes.push({ id: `scene${String(d.scenes.length + 1).padStart(2, "0")}`, title: "", start: "", middle: "", end: "", motion_a: "", motion_b: "" }); renderAll(); } }, "+ Add scene"),
       h("span", { class: "muted" }, "Free: saves and validates the storyboard."),
       h("button", { class: "button primary", disabled: state.working, onclick: saveProject }, "Save storyboard →")));
+}
+const lines = v => v.split("\n").map(x => x.trim()).filter(Boolean);
+function sheetEditor(d) {
+  const on = !!d.sheet;
+  const listField = (k, label, span) => h("div", { class: `field${span ? " span-2" : ""}` }, h("label", {}, label),
+    h("textarea", { rows: 4, oninput: e => { d.sheet[k] = lines(e.target.value); } }, (d.sheet[k] || []).join("\n")));
+  return h("div", { class: "panel" }, h("h3", {}, "Style sheet (optional)"),
+    h("label", { class: "muted" }, h("input", { type: "checkbox", checked: on, style: "width:auto;margin-right:8px",
+      onchange: e => { d.sheet = e.target.checked ? { palette: "", characters: [], props: [], backgrounds: [] } : undefined; renderAll(); } }),
+      "Generate one reference page first (palette, characters, props) and build every start frame from it, so scenes share a look and can be generated in parallel."),
+    on && h("div", { class: "form-grid", style: "margin-top:12px" },
+      h("div", { class: "field span-2" }, h("label", {}, "Palette (colors and background tints, as text)"),
+        h("textarea", { rows: 2, oninput: e => { d.sheet.palette = e.target.value; } }, d.sheet.palette || "")),
+      listField("characters", "Characters (one per line)", false), listField("props", "Props (one per line)", false),
+      listField("backgrounds", "Backgrounds or tints (one per line)", true)));
 }
 function saveProject() {
   return run("Saving", "Validating storyboard…", async () => {
@@ -190,24 +207,49 @@ function stage2() {
   const doFrames = async execute => {
     if (execute && !await confirmAction(`Generate ${missing} missing frame(s) with the OpenAI image API?\nThis spends credits. Existing frames are kept.`, "Generate")) return;
     return run(execute ? "Generating frames" : "Planning frames", "Each frame is one image call; start → middle → end run in order…", async () => {
-      const out = await post(`/projects/${state.id}/frames`, { execute, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value });
+      const out = await post(`/projects/${state.id}/frames`, { execute, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value) });
       state.log = out.log; state.bust = Date.now();
     });
   };
+  const sh = state.status.sheet;
+  const sheetGate = sh.configured && !sh.exists;
+  const anyFrame = state.status.scenes.some(sc => Object.values(sc.frames).some(Boolean));
+  const doSheet = async (execute, replace = false) => {
+    if (execute && !await confirmAction(replace ? "Replace the style sheet with a new one?\nThis is one paid image call." : "Generate the style sheet with the OpenAI image API?\nThis is one paid image call.", "Generate")) return;
+    return run(execute ? "Generating style sheet" : "Planning style sheet", "One image call…", async () => {
+      const out = await post(`/projects/${state.id}/sheet`, { execute, replace, image_quality: $("#shQuality").value });
+      state.log = out.log; state.bust = Date.now();
+    });
+  };
+  const sheetPanel = !sh.configured ? null : h("div", { class: "panel" }, h("h3", {}, "Style sheet"),
+    h("p", { class: "muted" }, "One reference page with the palette, characters and props. Review it: every scene's start frame is generated from it, so fix the sheet before generating frames."),
+    sh.exists ? h("a", { href: media("images/style_sheet.png"), target: "_blank" }, h("img", { src: media("images/style_sheet.png"), alt: "style sheet", style: "width:100%;border-radius:12px;border:1px solid var(--line)" }))
+      : h("div", { class: "empty-state" }, "Not generated yet"),
+    h("div", { class: "approval-bar" },
+      h("div", { class: "field", style: "max-width:160px" }, h("label", {}, "Quality"),
+        h("select", { id: "shQuality" }, ...["high", "medium", "low"].map(q => h("option", { value: q }, q)))),
+      h("div", { class: "actions" },
+        h("button", { class: "button secondary", disabled: state.working, onclick: () => doSheet(false) }, "Preview plan"),
+        !sh.exists && h("button", { class: "button primary", disabled: state.working || !state.caps.image_api_key, onclick: () => doSheet(true) }, "Generate sheet (paid)"),
+        sh.exists && h("button", { class: "button danger", disabled: state.working || anyFrame || !state.caps.image_api_key,
+          title: anyFrame ? "Frames already exist from this sheet" : "", onclick: () => doSheet(true, true) }, "Replace sheet (paid)"))));
   root.replaceChildren(
-    head(2, "Frames", "Start → middle → end per scene. The middle is an edit of the start; the end is an edit of the middle. Review every frame before spending GPU time."),
+    head(2, "Frames", "Start → middle → end per scene. The middle is an edit of the start; the end is an edit of the middle. With a style sheet, every start frame is generated from it, and scenes run in parallel. Review every frame before spending GPU time."),
+    sheetPanel,
     h("div", { class: "panel" }, h("div", { class: "metric-row" },
       h("div", {}, h("span", {}, "Scenes with all 3 frames"), h("strong", {}, `${state.status.frames_done} / ${state.status.scenes.length}`)),
       h("div", {}, h("span", {}, "Frames still missing"), h("strong", {}, missing))),
       h("div", { class: "form-grid" },
         h("div", { class: "field" }, h("label", {}, "Scene"), sceneSelect("fsScene")),
         h("div", { class: "field" }, h("label", {}, "Image quality"),
-          h("select", { id: "fsQuality" }, ...["medium", "low", "high"].map(q => h("option", { value: q }, q))))),
+          h("select", { id: "fsQuality" }, ...["medium", "low", "high"].map(q => h("option", { value: q }, q)))),
+        h("div", { class: "field" }, h("label", {}, "Scenes at the same time (1–8)"),
+          h("input", { id: "fsWorkers", type: "number", min: 1, max: 8, value: 4 }))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free. Generating calls gpt-image-2 once per missing frame."),
         h("div", { class: "actions" },
           h("button", { class: "button secondary", disabled: state.working, onclick: () => doFrames(false) }, "Preview plan"),
-          h("button", { class: "button primary", disabled: state.working || !missing || !state.caps.image_api_key, onclick: () => doFrames(true) },
-            state.caps.image_api_key ? "Generate missing frames (paid)" : "No image API key"))), logBox()),
+          h("button", { class: "button primary", disabled: state.working || !missing || !state.caps.image_api_key || sheetGate, onclick: () => doFrames(true) },
+            !state.caps.image_api_key ? "No image API key" : sheetGate ? "Generate the style sheet first" : "Generate missing frames (paid)"))), logBox()),
     ...state.manifest.scenes.map((sc, i) => h("div", { class: "panel" },
       h("h3", {}, `${sc.id} — ${sc.title || ""}`),
       h("div", { class: "frames3" }, ...["start", "middle", "end"].map(p => h("figure", {},

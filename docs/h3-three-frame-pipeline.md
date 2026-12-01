@@ -77,6 +77,16 @@ Start-Process _storage/h3_three_frame_runs/h3_three_frame_example/review.html
 
 Generated images are kept on reruns. To fix a frame, replace its PNG manually in the `images/` directory. To regenerate a middle frame, delete its middle **and end** PNGs, then rerun `frames --scene scene01 --execute`. To regenerate a start frame, delete all three PNGs for that scene first. This prevents a later frame from silently referring to an obsolete earlier frame.
 
+## Optional: style sheet and parallel frames
+
+Scenes are independent, so to give them one shared look without chaining them, add a `sheet` section to the storyboard (see [`bench/examples/h3_sheet_example.json`](../bench/examples/h3_sheet_example.json)): a `palette` text plus lists of `characters`, `props` and `backgrounds`.
+
+1. `sheet --execute` generates one reference page, `images/style_sheet.png` (palette swatches, characters, props, no text). Review it in the gallery; to redo it, delete the PNG and rerun.
+2. `frames --execute` refuses to run until the sheet exists. Every scene's **start** frame is then an image edit that references the sheet (palette, line weight, characters and props are reused; its layout must not be). Middle and end frames chain from the start as before.
+3. Scenes are generated concurrently (`--workers`, default 4); the three frames inside a scene stay sequential. If a scene fails, the other scenes' frames are kept and a rerun resumes.
+
+Dependency graph: `sheet -> every start -> every middle -> every end`, so the wall time is four image calls deep instead of three per scene. `--style-reference` cannot be combined with a sheet. A storyboard without `sheet` behaves exactly as before.
+
 ## 3. Copy approved frames and scripts to the GPU server
 
 The example below uses the existing MiniMax server. Adjust the SSH host and server paths for your own installation. Run these PowerShell commands from the repository root:
