@@ -207,6 +207,7 @@ class RenderIn(BaseModel):
     seconds: float = Field(default=5.0, ge=4, le=15)
     steps: int | None = Field(default=None, ge=1, le=50)   # None: the server's own default
     replace: bool = False            # delete the selected scenes' existing clips first
+    resolution: str | None = Field(default=None, pattern=r"^\d{3,4}[Pp]$")   # None: ATLAS_H3_RESOLUTION, else 480P
     seed: int = 900
 
 
@@ -372,6 +373,7 @@ def run_render(project_id: str, body: RenderIn) -> dict:
     out = _run_stage(project_id, d, "render",
                      [*_scene_args(body.scene), "--seconds", str(body.seconds),
                       *(["--steps", str(body.steps)] if body.steps else []),
+                      *(["--resolution", body.resolution] if body.resolution else []),
                       "--seed", str(body.seed), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 

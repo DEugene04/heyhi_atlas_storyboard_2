@@ -195,3 +195,11 @@ def test_turbo_default_comes_from_env(monkeypatch):
     assert h3.MinimaxH3Client(base_url="http://gpu:8001").turbo is True
     monkeypatch.setenv("ATLAS_H3_TURBO_LORA_REF2V", "custom.safetensors")
     assert h3.MinimaxH3Client(base_url="http://gpu:8001").turbo_loras["reference-to-video"] == "custom.safetensors"
+
+
+def test_on_status_reports_every_poll(monkeypatch):
+    done = {"status": "completed", "result": {"b64_json": base64.b64encode(b"w").decode()}}
+    c, _ = _client(monkeypatch, [{"status": "queued"}, {"status": "generating"}, done])
+    seen = []
+    c.generate("x", [], duration=4, on_status=lambda status, elapsed: seen.append(status))
+    assert seen == ["queued", "generating", "completed"]

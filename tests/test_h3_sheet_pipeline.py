@@ -183,3 +183,33 @@ def test_custom_video_prompt_replaces_the_template(tmp_path):
                               "video_prompt_a": " Do this. ", "video_prompt_b": "Then that."}], style="")
     scene = data["scenes"][0]
     assert h3.video_prompt(data, scene, "a") == "Do this."
+
+
+# ------------------------------------------------------------- render progress
+def test_progress_line_estimates_the_time_left():
+    line = h3.progress_line(3, 15, 840)
+    assert "3/15" in line and "elapsed 14m 00s" in line and "about 56m 00s left" in line and "4m 40s per clip" in line
+
+
+def test_render_prints_a_counter_and_progress_per_clip(tmp_path, capsys, monkeypatch):
+    data = _write(tmp_path, [{"id": f"p{i}", "shape": "pair", "upload": ["start", "end"],
+                              "video_prompt_a": "go"} for i in (1, 2)])
+    out = tmp_path / "out"
+    for sc in data["scenes"]:
+        for phase in ("start", "end"):
+            h3.frame_path(out, sc["id"], phase).parent.mkdir(parents=True, exist_ok=True)
+            h3.frame_path(out, sc["id"], phase).write_bytes(b"x")
+
+    class FakeVideo:
+        def generate(self, prompt, refs, **kw):
+            kw["on_status"]("generating", 31.0)          # a poll mid-render
+            return {"webm_bytes": b"webm", "generation_seconds": 60}
+
+    monkeypatch.setattr(h3, "h3_client", lambda *a, **k: FakeVideo())
+    args = Namespace(execute=True, seconds=5, server_url="http://gpu.invalid:8002", runner=Path("/none"),
+                     steps=12, resolution="768P", seed=900)
+    h3.render_video(args, data, data["scenes"], out)
+    text = capsys.readouterr().out
+    assert "[1/2] p1 a" in text and "[2/2] p2 a" in text
+    assert "Progress 1/2 clips" in text and "Progress 2/2 clips" in text
+    assert "... generating, 0m 31s so far" in text

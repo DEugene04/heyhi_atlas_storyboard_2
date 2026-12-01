@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import time
 from html import escape
 
 
@@ -41,11 +42,11 @@ def server_url_from_env() -> str | None:
     return os.getenv("MINIMAX_H3_FL2VA_URL") or os.getenv("MINIMAX_H3_URL") or None
 
 
-def h3_client(server_url: str, steps: int | None):
+def h3_client(server_url: str, steps: int | None, resolution: str | None = None):
     """The Atlas MiniMax H3 client, pointed at one FL2VA server."""
     sys.path.insert(0, str(ROOT))
     from app.clients.video_minimax_h3_client import MinimaxH3Client
-    return MinimaxH3Client(base_url=server_url, fl2va_url=server_url, steps=steps)
+    return MinimaxH3Client(base_url=server_url, fl2va_url=server_url, steps=steps, resolution=resolution)
 
 
 SHEET_LISTS = ("characters", "props", "backgrounds")
@@ -415,6 +416,33 @@ def video_prompt(data: dict, scene: dict, phase: str) -> str:
     )
 
 
+def _rendered(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(round(seconds))
+    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m {seconds % 60:02d}s"
+
+
+def progress_line(done: int, total: int, elapsed: float) -> str:
+    """e.g. 'Progress 3/15 clips | elapsed 14m 02s | about 56m 08s left (4m 41s per clip)'."""
+    per_clip = elapsed / done
+    return (f"Progress {done}/{total} clips | elapsed {_duration(elapsed)} | "
+            f"about {_duration(per_clip * (total - done))} left ({_duration(per_clip)} per clip)")
+
+
+def _status_printer(every_s: float = 30.0):
+    """A client callback that prints the job status at most once per `every_s` seconds."""
+    last = [-every_s]
+
+    def report(status: str, elapsed: float) -> None:
+        if elapsed - last[0] >= every_s:
+            last[0] = elapsed
+            print(f"    ... {status}, {_duration(elapsed)} so far", flush=True)
+    return report
+
+
 def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path) -> None:
     """Render two FL2VA clips per scene. With a server URL (--server-url or the
     MINIMAX_H3_FL2VA_URL / MINIMAX_H3_URL env var) the clips come from the running
@@ -426,11 +454,14 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
         raise FileNotFoundError(
             f"No MiniMax server configured (set MINIMAX_H3_FL2VA_URL) and runner missing: {args.runner}")
     client = None
+    total = sum(1 for scene in scenes for phase, _, _ in scene_halves(scene)
+                if not _rendered(clip_path(out, scene["id"], phase)))
+    done, began = 0, time.monotonic()
     for scene in scenes:
         sid = scene["id"]
         for phase, first, last in scene_halves(scene):
             output = clip_path(out, sid, phase)
-            if output.is_file() and output.stat().st_size:
+            if _rendered(output):
                 print(f"Keeping rendered clip: {output}")
                 continue
             start_image, end_image = frame_path(out, sid, first), frame_path(out, sid, last)
@@ -442,17 +473,20 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
             prompt_file.write_text(prompt, encoding="utf-8")
             seed = args.seed + data["scenes"].index(scene) * 2 + (phase == "b")
             if server_url:
-                print(f"{sid} {phase}: {start_image.name} -> {end_image.name} via {server_url} "
-                      f"({args.seconds:g}s, steps {args.steps or 'server default'}, seed {seed})")
+                print(f"[{done + 1}/{total}] {sid} {phase}: {start_image.name} -> {end_image.name} via {server_url} "
+                      f"({args.seconds:g}s, {args.resolution or 'default'} resolution, "
+                      f"steps {args.steps or 'server default'}, seed {seed})")
                 if args.execute:
                     if client is None:
-                        client = h3_client(server_url, args.steps)
+                        client = h3_client(server_url, args.steps, args.resolution)
                     result = client.generate(
                         prompt, [], first_frame=start_image, last_frame=end_image,
-                        duration=round(args.seconds), seed=seed)
+                        duration=round(args.seconds), seed=seed, on_status=_status_printer())
                     output.parent.mkdir(parents=True, exist_ok=True)
                     output.write_bytes(result["webm_bytes"])
+                    done += 1
                     print(f"Saved {output} ({result['generation_seconds']}s on the server)")
+                    print(progress_line(done, total, time.monotonic() - began), flush=True)
                 continue
             command = [
                 sys.executable, str(args.runner), "--mode", "fl2va",
@@ -463,10 +497,12 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
                 "--backend", args.backend, "--max-vram", args.max_vram,
                 "--output", str(output),
             ]
-            print(shlex.join(command))
+            print(f"[{done + 1}/{total}] {shlex.join(command)}")
             if args.execute:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run(command + ["--run"], check=True)
+                done += 1
+                print(progress_line(done, total, time.monotonic() - began), flush=True)
     if not args.execute:
         print("Preview only. Add --execute to render.")
 
@@ -547,6 +583,7 @@ def main() -> int:
     parser.add_argument("--seconds", type=float, default=5.0, help="MiniMax duration per half-scene")
     parser.add_argument("--steps", type=int, default=None,
                         help="Sampling steps (default: 4 for local sd-cli with the turbo LoRA, the server default otherwise)")
+    parser.add_argument("--resolution", help="Short side for server renders, e.g. 480P or 768P (default: ATLAS_H3_RESOLUTION, else 480P)")
     parser.add_argument("--server-url", help="MiniMax FL2VA sd-server base URL (default: MINIMAX_H3_FL2VA_URL)")
     parser.add_argument("--seed", type=int, default=900)
     parser.add_argument("--clip-seconds", type=float, default=5.0, help="Trim each rendered half-scene to this duration")

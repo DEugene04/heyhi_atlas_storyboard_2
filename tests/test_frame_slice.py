@@ -270,3 +270,13 @@ def test_render_replace_deletes_clips_only_when_executing(client, tmp_path, monk
     clip.write_bytes(b"old")
     client.post(f"/frame-slice/projects/{pid}/render", json={"replace": True})       # preview
     assert clip.exists()
+
+
+def test_render_resolution_reaches_the_script(client, monkeypatch):
+    monkeypatch.setenv("MINIMAX_H3_FL2VA_URL", "http://gpu.invalid:8002")
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    for phase in ("start", "end"):
+        client.post(f"/frame-slice/projects/{pid}/frames/shot01/{phase}", files={"file": ("a.png", _png())})
+    log = client.post(f"/frame-slice/projects/{pid}/render", json={"resolution": "768P", "steps": 12}).json()["log"]
+    assert "768P resolution, steps 12" in log
+    assert client.post(f"/frame-slice/projects/{pid}/render", json={"resolution": "big"}).status_code == 422

@@ -45,7 +45,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -201,8 +201,9 @@ class MinimaxH3Client:
         resolution: str | None = None,
         seed: int | None = None,
         turbo: bool | None = None,
+        on_status: Callable[[str, float], None] | None = None,
     ) -> dict[str, Any]:
-        """Run one H3 job end to end.
+        """Run one H3 job end to end. `on_status(status, elapsed_s)` is called after every poll.
 
         First-frame (image-to-video) when `first_frame` is given, reference-to-video
         when there are reference images, text-to-video otherwise. The clip carries a
@@ -254,7 +255,7 @@ class MinimaxH3Client:
 
         started = time.monotonic()
         job = self._submit(base, body)
-        record = self._wait(base, job)
+        record = self._wait(base, job, on_status)
         result = record.get("result") or {}
         if not result.get("b64_json"):
             raise MinimaxH3Error(f"job {job['id']} completed with no video")
@@ -299,12 +300,15 @@ class MinimaxH3Client:
                 time.sleep(min(2 * (attempt + 1), 8))
         raise AssertionError("unreachable")
 
-    def _wait(self, base: str, job: dict[str, Any]) -> dict[str, Any]:
-        deadline = time.monotonic() + self.timeout_s
+    def _wait(self, base: str, job: dict[str, Any], on_status=None) -> dict[str, Any]:
+        began = time.monotonic()
+        deadline = began + self.timeout_s
         url = base + job["poll_url"]
         while True:
             rec = self._poll(url)
             status = rec.get("status")
+            if on_status:
+                on_status(str(status), time.monotonic() - began)
             if status == "completed":
                 return rec
             if status not in _ACTIVE:

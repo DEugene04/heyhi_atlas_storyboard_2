@@ -86,7 +86,31 @@ async function run(title, text, fn) {
 }
 const media = rel => `/frame-slice/files/${state.id}/${rel}?t=${state.bust}`;
 
-// ------------------------------------------------------------------ state
+// Live progress while a long stage blocks the request: poll the project status
+// (it is derived from the files on disk) and show done/total with a time estimate.
+const fmtDur = sec => { sec = Math.round(sec); return sec >= 3600 ? `${Math.floor(sec / 3600)}h ${String(Math.floor(sec % 3600 / 60)).padStart(2, "0")}m` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`; };
+async function trackProgress(kind, label) {
+  const count = st => {
+    const items = st.scenes.flatMap(sc => Object.values(sc[kind]));
+    return { done: items.filter(Boolean).length, total: items.length };
+  };
+  const began = Date.now();
+  let base = null;
+  const tick = async () => {
+    try {
+      const { status } = await api(`/projects/${state.id}`);
+      const c = count(status);
+      base ??= c.done;
+      const fresh = c.done - base, elapsed = (Date.now() - began) / 1000;
+      const eta = fresh > 0 ? ` · about ${fmtDur(elapsed / fresh * (c.total - c.done))} left` : "";
+      $("#busyText").textContent = `${c.done} of ${c.total} ${label} · elapsed ${fmtDur(elapsed)}${eta}`;
+    } catch { /* keep the last text */ }
+  };
+  await tick();
+  const timer = setInterval(tick, 5000);
+  return () => clearInterval(timer);
+}
+
 async function refresh() {
   if (state.id) {
     try {
@@ -258,8 +282,11 @@ function stage2() {
   const doFrames = async execute => {
     if (execute && !await confirmAction(`Generate ${missing} missing frame(s) with the OpenAI image API?\nThis spends credits. Existing frames are kept.`, "Generate")) return;
     return run(execute ? "Generating frames" : "Planning frames", "Each frame is one image call; start → middle → end run in order…", async () => {
+      const stop = execute ? await trackProgress("frames", "frames ready") : () => {};
+      try {
       const out = await post(`/projects/${state.id}/frames`, { execute, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value) });
       state.log = out.log; state.bust = Date.now();
+      } finally { stop(); }
     });
   };
   const sh = state.status.sheet;
@@ -336,9 +363,12 @@ function stage3() {
   const doRender = async execute => {
     if (execute && !await confirmAction("Render with MiniMax H3 on the GPU box?\nOne render per clip; finished clips are kept and skipped unless you ticked replace.", "Render")) return;
     return run(execute ? "Rendering clips" : "Planning render", execute ? "This is the slow step: minutes per clip." : "Building the command list…", async () => {
+      const stop = execute ? await trackProgress("clips", "clips rendered") : () => {};
+      try {
       const out = await post(`/projects/${state.id}/render`, { execute, scene: sceneArg("#rScene"),
-        replace: $("#rReplace").checked, seconds: Number($("#rSeconds").value), steps: $("#rSteps").value ? Number($("#rSteps").value) : null, seed: Number($("#rSeed").value) });
+        replace: $("#rReplace").checked, resolution: $("#rRes").value || null, seconds: Number($("#rSeconds").value), steps: $("#rSteps").value ? Number($("#rSteps").value) : null, seed: Number($("#rSeed").value) });
       state.log = out.log; state.bust = Date.now();
+      } finally { stop(); }
     });
   };
   root.replaceChildren(
@@ -350,6 +380,8 @@ function stage3() {
       h("div", { class: "form-grid" },
         h("div", { class: "field" }, h("label", {}, "Scene"), sceneSelect("rScene")),
         h("div", { class: "field" }, h("label", {}, "Seconds per half-scene (4–15)"), h("input", { id: "rSeconds", type: "number", min: 4, max: 15, step: 0.5, value: 5 })),
+        h("div", { class: "field" }, h("label", {}, "Resolution"),
+          h("select", { id: "rRes" }, h("option", { value: "" }, "Default (480P)"), h("option", { value: "480P" }, "480P"), h("option", { value: "768P" }, "768P"))),
         h("div", { class: "field" }, h("label", {}, "Steps (blank = server default)"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, placeholder: "server default" })),
         h("div", { class: "field" }, h("label", {}, "Seed"), h("input", { id: "rSeed", type: "number", value: 900 })),
         h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "rReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
