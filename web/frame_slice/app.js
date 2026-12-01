@@ -15,7 +15,7 @@ const FIELDS = [["title", "Title (review label only)", 1], ["start", "Start fram
   ["end", "End frame", 3], ["motion_a", "Motion: start → middle", 2], ["motion_b", "Motion: middle → end", 2]];
 
 const state = { id: null, manifest: null, status: null, caps: null, defaults: null,
-  draft: null, step: 1, working: false, bust: Date.now(), log: "" };
+  draft: null, draftFor: null, step: 1, working: false, bust: Date.now(), log: "" };
 
 // ------------------------------------------------------------------ helpers
 function h(tag, attrs = {}, ...kids) {
@@ -49,6 +49,7 @@ async function api(path, options = {}) {
   if (!res.ok) throw new ApiError(res.status, data ? (data.detail ?? data) : res.statusText);
   return data;
 }
+const send = (method, path, body) => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 function notice(message, error = false) {
@@ -91,6 +92,7 @@ async function refresh() {
     try {
       const p = await api(`/projects/${state.id}`);
       state.manifest = p.manifest; state.status = p.status; state.caps = p.capabilities;
+      if (state.draftFor !== state.id) { state.draft = JSON.parse(JSON.stringify(p.manifest)); state.draftFor = state.id; }
     } catch (e) { notice(e.message, true); setProject(null); return; }
   }
   renderAll();
@@ -144,30 +146,77 @@ function stage1() {
       ...rows.map(r => h("option", { value: r.project_id, selected: r.project_id === state.id }, `${r.project_id} · ${r.scenes} scene(s)`)));
   }).catch(() => {});
   root.replaceChildren(
-    head(1, "Storyboard", "Everything here is hand-written: the global style and, per scene, the three frame descriptions and two motions. Nothing generates it yet — that is the future Director layer."),
+    head(1, "Storyboard", "Hand-written for now (the Director layer will fill this in). Describe each scene to have its frames generated, or bring your own frames and video prompts and skip straight to rendering."),
     h("div", { class: "panel" }, h("div", { class: "field" }, h("label", {}, "Open a saved project"),
       h("div", { class: "input-action" }, picker,
         h("button", { class: "button secondary", onclick: () => picker.value && setProject(picker.value) }, "Open")))),
     h("div", { class: "panel" }, h("h3", {}, "New storyboard"),
-      h("div", { class: "field" }, h("label", {}, "Style (applied to every frame and clip)"),
+      h("div", { class: "field" }, h("label", {}, "Style (applied to generated frames and template prompts; may stay empty if every frame and video prompt is yours)"),
         h("textarea", { rows: 3, oninput: e => { d.style = e.target.value; } }, d.style)),
       h("div", { class: "actions", style: "margin-top:12px" },
-        h("button", { class: "button", onclick: () => { state.draft = JSON.parse(JSON.stringify(state.defaults.example)); renderAll(); } }, "Load example"),
-        h("button", { class: "button", onclick: () => { state.draft = JSON.parse(JSON.stringify(state.defaults.sheet_example)); renderAll(); } }, "Load example with style sheet"))),
+        h("button", { class: "button", onclick: () => { state.draft = JSON.parse(JSON.stringify(state.defaults.example)); state.draftFor = "example"; renderAll(); } }, "Load example"),
+        h("button", { class: "button", onclick: () => { state.draft = JSON.parse(JSON.stringify(state.defaults.sheet_example)); state.draftFor = "example"; renderAll(); } }, "Load example with style sheet"))),
     sheetEditor(d),
-    ...d.scenes.map((sc, i) => h("div", { class: "scene-edit" },
-      h("header", {}, h("h4", {}, `Scene ${i + 1}`),
-        h("button", { class: "button small danger", disabled: d.scenes.length < 2, onclick: () => { d.scenes.splice(i, 1); renderAll(); } }, "Remove")),
-      h("div", { class: "form-grid" },
-        h("div", { class: "field" }, h("label", {}, "Scene id (letters, digits, _ -)"),
-          h("input", { value: sc.id, oninput: e => { sc.id = e.target.value.trim(); } })),
-        ...FIELDS.map(([k, label, rows]) => h("div", { class: `field${rows > 1 ? " span-2" : ""}` }, h("label", {}, label),
-          rows > 1 ? h("textarea", { rows, oninput: e => { sc[k] = e.target.value; } }, sc[k] || "")
-            : h("input", { value: sc[k] || "", oninput: e => { sc[k] = e.target.value; } })))))),
+    ...d.scenes.map((sc, i) => sceneEditor(d, sc, i)),
     h("div", { class: "approval-bar" },
-      h("button", { class: "button", onclick: () => { d.scenes.push({ id: `scene${String(d.scenes.length + 1).padStart(2, "0")}`, title: "", start: "", middle: "", end: "", motion_a: "", motion_b: "" }); renderAll(); } }, "+ Add scene"),
-      h("span", { class: "muted" }, "Free: saves and validates the storyboard."),
-      h("button", { class: "button primary", disabled: state.working, onclick: saveProject }, "Save storyboard →")));
+      h("div", { class: "actions" },
+        h("button", { class: "button", onclick: () => { d.scenes.push({ id: nextSceneId(d), title: "", start: "", middle: "", end: "", motion_a: "", motion_b: "" }); renderAll(); } }, "+ Add scene"),
+        h("button", { class: "button", onclick: () => { d.scenes.push({ id: nextSceneId(d, "shot"), shape: "pair", upload: ["start", "end"], video_prompt_a: "" }); renderAll(); } }, "+ Add shot from my own start and end frames")),
+      h("div", { class: "actions" },
+        state.id && h("button", { class: "button secondary", disabled: state.working, onclick: updateProject }, `Update project ${state.id}`),
+        h("button", { class: "button primary", disabled: state.working, onclick: saveProject }, "Save as new project →"))));
+}
+const nextSceneId = (d, prefix = "scene") => {
+  let n = d.scenes.length + 1;
+  while (d.scenes.some(sc => sc.id === `${prefix}${String(n).padStart(2, "0")}`)) n++;
+  return `${prefix}${String(n).padStart(2, "0")}`;
+};
+const PHASE_LABEL = { start: "Start frame", middle: "Middle frame", end: "End frame" };
+function sceneEditor(d, sc, i) {
+  const pair = sc.shape === "pair";
+  const frames = pair ? ["start", "end"] : ["start", "middle", "end"];
+  const up = sc.upload || [];
+  const field = (k, label, rows) => h("div", { class: `field${rows > 1 ? " span-2" : ""}` }, h("label", {}, label),
+    rows > 1 ? h("textarea", { rows, oninput: e => { sc[k] = e.target.value; } }, sc[k] || "")
+      : h("input", { value: sc[k] || "", oninput: e => { sc[k] = e.target.value; } }));
+  return h("div", { class: "scene-edit" },
+    h("header", {}, h("h4", {}, `${pair ? "Shot" : "Scene"} ${i + 1}`),
+      h("button", { class: "button small danger", disabled: d.scenes.length < 2, onclick: () => { d.scenes.splice(i, 1); renderAll(); } }, "Remove")),
+    h("div", { class: "form-grid" },
+      h("div", { class: "field" }, h("label", {}, "Id (letters, digits, _ -)"), h("input", { value: sc.id, oninput: e => { sc.id = e.target.value.trim(); } })),
+      field("title", "Title (review label only)", 1),
+      h("div", { class: "field span-2" },
+        h("label", { class: "muted" }, h("input", { type: "checkbox", checked: pair, style: "width:auto;margin-right:8px",
+          onchange: e => { if (e.target.checked) { sc.shape = "pair"; sc.upload = ["start", "end"]; } else { delete sc.shape; } renderAll(); } }),
+          "Only a start and an end frame (one clip). For animating frames you already have."),
+        h("div", { class: "actions", style: "margin-top:8px" }, h("span", { class: "muted" }, "Frames I will upload myself:"),
+          ...frames.map(p => h("label", { class: "muted" }, h("input", { type: "checkbox", checked: up.includes(p), disabled: pair,
+            style: "width:auto;margin:0 6px 0 10px", onchange: e => { sc.upload = frames.filter(f => f === p ? e.target.checked : up.includes(f)); renderAll(); } }), PHASE_LABEL[p])))),
+      ...frames.filter(p => !up.includes(p)).map(p => field(p, `${PHASE_LABEL[p]} description (generated)`, 3)),
+      ...(pair ? [] : [field("motion_a", "Motion: start → middle (used to generate frames, and the video prompt unless you write your own)", 2),
+                       field("motion_b", "Motion: middle → end", 2)]),
+      field("video_prompt_a", pair ? "Video prompt: start → end (required, sent to the model exactly as written)" : "Own video prompt, start → middle (optional, sent exactly as written)", 3),
+      ...(pair ? [] : [field("video_prompt_b", "Own video prompt, middle → end (optional)", 3)])));
+}
+function cleanDraft() {
+  const d = JSON.parse(JSON.stringify(state.draft));
+  d.scenes.forEach(sc => {
+    for (const k of ["video_prompt_a", "video_prompt_b"]) if (!(sc[k] || "").trim()) delete sc[k];
+    if (!sc.upload || !sc.upload.length) delete sc.upload;
+    if (sc.shape === "pair") for (const k of ["middle", "motion_a", "motion_b", "video_prompt_b"]) delete sc[k];
+    else delete sc.shape;
+    for (const k of ["title", "start", "middle", "end", "motion_a", "motion_b"]) if (sc[k] === "") delete sc[k];
+  });
+  d.style = (d.style || "").trim();
+  return d;
+}
+async function updateProject() {
+  if (!await confirmAction(`Replace the storyboard of ${state.id}?\nFrames and clips already on disk are kept (matched by scene id); clips are not re-rendered unless you tick “replace” when rendering.`, "Update")) return;
+  return run("Updating", "Validating storyboard…", async () => {
+    const out = await send("PUT", `/projects/${state.id}`, cleanDraft());
+    state.draft = JSON.parse(JSON.stringify(out.manifest)); state.draftFor = state.id;
+    notice("Project updated.");
+  });
 }
 const lines = v => v.split("\n").map(x => x.trim()).filter(Boolean);
 function sheetEditor(d) {
@@ -186,7 +235,8 @@ function sheetEditor(d) {
 }
 function saveProject() {
   return run("Saving", "Validating storyboard…", async () => {
-    const out = await post("/projects", state.draft);
+    const out = await post("/projects", cleanDraft());
+    state.draftFor = null;
     setProject(out.project_id);
     notice(`Project ${out.project_id} saved.`);
   });
@@ -203,7 +253,8 @@ const sceneArg = id => { const v = $(id)?.value; return v ? [v] : []; };
 function stage2() {
   const root = $("#stage2");
   if (!state.id || !state.manifest) { root.replaceChildren(head(2, "Frames", ""), needProject()); return; }
-  const missing = state.status.scenes.reduce((n, s) => n + Object.values(s.frames).filter(v => !v).length, 0);
+  const missing = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && !s.upload.includes(p)).length, 0);
+  const awaiting = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && s.upload.includes(p)).length, 0);
   const doFrames = async execute => {
     if (execute && !await confirmAction(`Generate ${missing} missing frame(s) with the OpenAI image API?\nThis spends credits. Existing frames are kept.`, "Generate")) return;
     return run(execute ? "Generating frames" : "Planning frames", "Each frame is one image call; start → middle → end run in order…", async () => {
@@ -212,7 +263,7 @@ function stage2() {
     });
   };
   const sh = state.status.sheet;
-  const sheetGate = sh.configured && !sh.exists;
+  const sheetGate = sh.configured && !sh.exists && state.status.scenes.some(sc => !sc.upload.includes("start") && !sc.frames.start);
   const anyFrame = state.status.scenes.some(sc => Object.values(sc.frames).some(Boolean));
   const doSheet = async (execute, replace = false) => {
     if (execute && !await confirmAction(replace ? "Replace the style sheet with a new one?\nThis is one paid image call." : "Generate the style sheet with the OpenAI image API?\nThis is one paid image call.", "Generate")) return;
@@ -238,7 +289,8 @@ function stage2() {
     sheetPanel,
     h("div", { class: "panel" }, h("div", { class: "metric-row" },
       h("div", {}, h("span", {}, "Scenes with all 3 frames"), h("strong", {}, `${state.status.frames_done} / ${state.status.scenes.length}`)),
-      h("div", {}, h("span", {}, "Frames still missing"), h("strong", {}, missing))),
+      h("div", {}, h("span", {}, "Frames still to generate"), h("strong", {}, missing)),
+      h("div", {}, h("span", {}, "Waiting for your uploads"), h("strong", {}, awaiting))),
       h("div", { class: "form-grid" },
         h("div", { class: "field" }, h("label", {}, "Scene"), sceneSelect("fsScene")),
         h("div", { class: "field" }, h("label", {}, "Image quality"),
@@ -250,13 +302,30 @@ function stage2() {
           h("button", { class: "button secondary", disabled: state.working, onclick: () => doFrames(false) }, "Preview plan"),
           h("button", { class: "button primary", disabled: state.working || !missing || !state.caps.image_api_key || sheetGate, onclick: () => doFrames(true) },
             !state.caps.image_api_key ? "No image API key" : sheetGate ? "Generate the style sheet first" : "Generate missing frames (paid)"))), logBox()),
-    ...state.manifest.scenes.map((sc, i) => h("div", { class: "panel" },
-      h("h3", {}, `${sc.id} — ${sc.title || ""}`),
-      h("div", { class: "frames3" }, ...["start", "middle", "end"].map(p => h("figure", {},
-        state.status.scenes[i].frames[p] ? h("a", { href: media(`images/${sc.id}_${p}.png`), target: "_blank" }, h("img", { src: media(`images/${sc.id}_${p}.png`), alt: `${sc.id} ${p}` }))
-          : h("div", { class: "missing" }, "Not generated"), h("figcaption", {}, p[0].toUpperCase() + p.slice(1))))),
-      h("p", { class: "motion" }, h("b", {}, "First motion: "), sc.motion_a),
-      h("p", { class: "motion" }, h("b", {}, "Second motion: "), sc.motion_b))));
+    ...state.manifest.scenes.map((sc, i) => {
+      const st = state.status.scenes[i];
+      const phases = Object.keys(st.frames);
+      return h("div", { class: "panel" },
+        h("h3", {}, `${sc.id} — ${sc.title || ""}`),
+        h("div", { class: "frames3", style: `grid-template-columns:repeat(${phases.length},1fr)` }, ...phases.map(p => h("figure", {},
+          st.frames[p] ? h("a", { href: media(`images/${sc.id}_${p}.png`), target: "_blank" }, h("img", { src: media(`images/${sc.id}_${p}.png`), alt: `${sc.id} ${p}` }))
+            : h("div", { class: "missing" }, st.upload.includes(p) ? "Waiting for your upload" : "Not generated"),
+          h("figcaption", { class: "fig-cap" }, h("span", {}, PHASE_LABEL[p], st.upload.includes(p) ? " · yours" : ""),
+            h("label", { class: `button small${state.working ? " disabled" : ""}` }, st.frames[p] ? "Replace" : "Upload",
+              h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", style: "display:none", disabled: state.working,
+                onchange: e => e.target.files[0] && uploadFrame(sc.id, p, e.target.files[0]) })))))),
+        ...Object.keys(st.clips).map(k => h("p", { class: "motion" }, h("b", {}, `Video prompt ${k.toUpperCase()}: `),
+          sc[`video_prompt_${k}`] || `(template) ${sc[k === "a" ? "motion_a" : "motion_b"]}`)));
+    }));
+}
+function uploadFrame(sid, phase, file) {
+  return run("Uploading", `${sid} ${phase}…`, async () => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const out = await api(`/projects/${state.id}/frames/${sid}/${phase}`, { method: "POST", body: fd });
+    state.bust = Date.now();
+    notice(`Saved ${out.saved} (${out.size[0]}x${out.size[1]}).`);
+  });
 }
 
 // ------------------------------------------------------------------ step 3: render
@@ -265,10 +334,10 @@ function stage3() {
   if (!state.id || !state.manifest) { root.replaceChildren(head(3, "Render", ""), needProject()); return; }
   const ready = state.status.scenes.every(s => Object.values(s.frames).every(Boolean));
   const doRender = async execute => {
-    if (execute && !await confirmAction("Render with MiniMax H3 on the GPU box?\nTwo renders per scene; finished clips are kept and skipped.", "Render")) return;
+    if (execute && !await confirmAction("Render with MiniMax H3 on the GPU box?\nOne render per clip; finished clips are kept and skipped unless you ticked replace.", "Render")) return;
     return run(execute ? "Rendering clips" : "Planning render", execute ? "This is the slow step: minutes per clip." : "Building the command list…", async () => {
       const out = await post(`/projects/${state.id}/render`, { execute, scene: sceneArg("#rScene"),
-        seconds: Number($("#rSeconds").value), steps: $("#rSteps").value ? Number($("#rSteps").value) : null, seed: Number($("#rSeed").value) });
+        replace: $("#rReplace").checked, seconds: Number($("#rSeconds").value), steps: $("#rSteps").value ? Number($("#rSteps").value) : null, seed: Number($("#rSeed").value) });
       state.log = out.log; state.bust = Date.now();
     });
   };
@@ -282,13 +351,15 @@ function stage3() {
         h("div", { class: "field" }, h("label", {}, "Scene"), sceneSelect("rScene")),
         h("div", { class: "field" }, h("label", {}, "Seconds per half-scene (4–15)"), h("input", { id: "rSeconds", type: "number", min: 4, max: 15, step: 0.5, value: 5 })),
         h("div", { class: "field" }, h("label", {}, "Steps (blank = server default)"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, placeholder: "server default" })),
-        h("div", { class: "field" }, h("label", {}, "Seed"), h("input", { id: "rSeed", type: "number", value: 900 }))),
+        h("div", { class: "field" }, h("label", {}, "Seed"), h("input", { id: "rSeed", type: "number", value: 900 })),
+        h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "rReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
+          "Replace existing clips of the selected scenes (use this to re-render after changing a prompt; applies only when you render, not on preview)"))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview prints the exact GPU commands. Rendering spends GPU time, not credits."),
         h("div", { class: "actions" },
           h("button", { class: "button secondary", disabled: state.working || !ready, onclick: () => doRender(false) }, "Preview commands"),
           h("button", { class: "button primary", disabled: state.working || !ready || !state.caps.gpu_render, onclick: () => doRender(true) }, "Render on GPU"))), logBox()),
     ...state.manifest.scenes.map((sc, i) => h("div", { class: "panel" }, h("h3", {}, sc.id),
-      h("div", { class: "clips2" }, ...["a", "b"].map(p => state.status.scenes[i].clips[p]
+      h("div", { class: "clips2" }, ...Object.keys(state.status.scenes[i].clips).map(p => state.status.scenes[i].clips[p]
         ? h("video", { controls: true, preload: "metadata", src: media(`clips/${sc.id}_${p}.webm`) })
         : h("div", { class: "missing frames3", style: "display:block" }, h("div", { class: "missing" }, `Clip ${p.toUpperCase()} not rendered`)))))));
 }
@@ -338,7 +409,7 @@ function stage5() {
       h("li", {}, h("b", {}, "Storyboard authoring: "), "scene descriptions, motions and style are typed by hand. A Director step (Gemini) should produce this JSON from the source text and config."),
       h("li", {}, h("b", {}, "User config: "), "no language, audience, depth, objective or source upload; the script has no notion of them."),
       h("li", {}, h("b", {}, "Characters and voices: "), "no character library or voice selection; narration and music are files you bring."),
-      h("li", {}, h("b", {}, "Frame fixes: "), "a bad frame has to be replaced or deleted by hand on disk (the script keeps existing PNGs). No regenerate button, no style-reference upload."),
+      h("li", {}, h("b", {}, "Frame fixes: "), "a bad frame can be replaced by uploading your own image, but there is no “regenerate this one frame” button and no style-reference upload."),
       h("li", {}, h("b", {}, "GPU render: "), "renders go to the FL2VA sd-server through the Atlas H3 client (the old local sd-cli path remains in the script as a fallback). Not yet shared with the Studio scene pipeline."),
       h("li", {}, h("b", {}, "Long jobs: "), "requests block until a stage ends, with no per-frame or per-clip progress; refresh shows results but not “still running” beyond the busy lock."),
       h("li", {}, h("b", {}, "Cost tracking: "), "image calls are not written to the Atlas cost log."),

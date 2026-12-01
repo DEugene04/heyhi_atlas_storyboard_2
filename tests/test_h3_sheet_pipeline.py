@@ -144,3 +144,42 @@ def test_no_sheet_keeps_the_old_behaviour(tmp_path):
     h3.generate_frames(_args(), data, data["scenes"], tmp_path, client)
     kinds = [k for k, _, _ in client.images.calls]
     assert kinds.count("generate") == 2 and kinds.count("edit") == 4
+
+
+def _write(tmp_path, scenes, **extra):
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps({"scenes": scenes, **extra}))
+    return h3.load_manifest(path)
+
+
+def test_uploaded_frames_are_kept_and_missing_ones_are_reported(tmp_path):
+    out = tmp_path / "out"
+    data = _write(tmp_path, [{"id": "p1", "shape": "pair", "upload": ["start", "end"],
+                              "video_prompt_a": "walk"}])
+    client = FakeClient()
+    with pytest.raises(FileNotFoundError, match="p1 start, p1 end"):
+        h3.generate_frames(_args(), data, data["scenes"], out, client)
+    for phase in ("start", "end"):
+        h3.frame_path(out, "p1", phase).parent.mkdir(parents=True, exist_ok=True)
+        h3.frame_path(out, "p1", phase).write_bytes(b"x")
+    h3.generate_frames(_args(), data, data["scenes"], out, client)
+    assert not client.images.calls
+
+
+def test_partly_uploaded_scene_generates_only_what_is_missing(tmp_path):
+    out = tmp_path / "out"
+    data = _write(tmp_path, [{"id": "s1", "upload": ["start"], "middle": "m", "end": "e",
+                              "motion_a": "a", "motion_b": "b"}], style="flat")
+    h3.frame_path(out, "s1", "start").parent.mkdir(parents=True)
+    h3.frame_path(out, "s1", "start").write_bytes(b"mine")
+    client = FakeClient()
+    h3.generate_frames(_args(), data, data["scenes"], out, client)
+    assert [n for _, _, n in client.images.calls] == [["s1_start.png"], ["s1_middle.png", "s1_start.png"]]
+    assert h3.frame_path(out, "s1", "start").read_bytes() == b"mine"
+
+
+def test_custom_video_prompt_replaces_the_template(tmp_path):
+    data = _write(tmp_path, [{"id": "s1", "upload": ["start", "middle", "end"],
+                              "video_prompt_a": " Do this. ", "video_prompt_b": "Then that."}], style="")
+    scene = data["scenes"][0]
+    assert h3.video_prompt(data, scene, "a") == "Do this."

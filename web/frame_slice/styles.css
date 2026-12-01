@@ -14,3 +14,9 @@ pre.log{background:#101614;color:#cfe8dc;border-radius:12px;padding:14px;overflo
 .gap-list{margin:0;padding-left:18px;line-height:1.7}.gap-list b{color:var(--red)}
 .callout{background:var(--amber);border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:.92rem}
 @media(max-width:860px){.frames3,.clips2{grid-template-columns:1fr}}
+.fig-cap{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.button.small.disabled{opacity:.5;pointer-events:none}
+label.button{cursor:pointer;display:inline-block}
+.fig-cap{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.button.small.disabled{opacity:.5;pointer-events:none}
+label.button{cursor:pointer;display:inline-block}

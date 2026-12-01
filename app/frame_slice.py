@@ -90,8 +90,10 @@ def _status(project_id: str, d: Path) -> dict:
         sid = scene["id"]
         scenes.append({
             "id": sid,
-            "frames": {p: _exists(h3.frame_path(d, sid, p)) for p in ("start", "middle", "end")},
-            "clips": {p: _exists(h3.clip_path(d, sid, p)) for p in ("a", "b")},
+            "shape": scene.get("shape"),
+            "upload": h3.uploaded(scene),
+            "frames": {p: _exists(h3.frame_path(d, sid, p)) for p in h3.scene_frames(scene)},
+            "clips": {p: _exists(h3.clip_path(d, sid, p)) for p, _, _ in h3.scene_halves(scene)},
         })
     return {
         "project_id": project_id,
@@ -165,6 +167,11 @@ def _run_stage(project_id: str, d: Path, stage: str, args: list[str]) -> dict:
             _running.pop(project_id, None)
 
 
+def _valid_scenes(data: dict, ids: list[str]) -> bool:
+    """False for unknown ids, so the script reports them with its own message."""
+    return set(ids) <= {sc["id"] for sc in data["scenes"]}
+
+
 def _scene_args(scene: list[str]) -> list[str]:
     return [f"--scene={sid}" for sid in scene]
 
@@ -176,7 +183,7 @@ def _require(ok: bool, why: str) -> None:
 
 # ------------------------------------------------------------------ models
 class ProjectIn(BaseModel):
-    style: str
+    style: str = ""
     scenes: list[dict] = Field(min_length=1)
     sheet: dict | None = None        # optional style/asset reference page, see the pipeline guide
 
@@ -199,6 +206,7 @@ class RenderIn(BaseModel):
     scene: list[str] = []
     seconds: float = Field(default=5.0, ge=4, le=15)
     steps: int | None = Field(default=None, ge=1, le=50)   # None: the server's own default
+    replace: bool = False            # delete the selected scenes' existing clips first
     seed: int = 900
 
 
@@ -228,18 +236,75 @@ def defaults() -> dict:
     }
 
 
+def _write_manifest(d: Path, body: ProjectIn) -> None:
+    """Validate with the script's own loader, then replace manifest.json atomically."""
+    candidate = d / "manifest.candidate.json"
+    candidate.write_text(json.dumps(body.model_dump(exclude_none=True), indent=2, ensure_ascii=False),
+                         encoding="utf-8")
+    try:
+        h3.load_manifest(candidate)
+    except ValueError as exc:
+        candidate.unlink()
+        raise HTTPException(422, str(exc))
+    os.replace(candidate, d / "manifest.json")
+
+
 @router.post("/projects")
 def create_project(body: ProjectIn) -> dict:
     project_id = f"fs_{uuid.uuid4().hex[:8]}"
     d = _project_dir(project_id, must_exist=False)
     d.mkdir(parents=True)
-    atomic_write_text(d / "manifest.json", json.dumps(body.model_dump(exclude_none=True), indent=2, ensure_ascii=False))
     try:
-        _manifest(d)                                  # the script's own validation
-    except ValueError as exc:
+        _write_manifest(d, body)
+    except HTTPException:
         shutil.rmtree(d)
-        raise HTTPException(422, str(exc))
+        raise
     return {"project_id": project_id}
+
+
+@router.put("/projects/{project_id}")
+def update_project(project_id: str, body: ProjectIn) -> dict:
+    """Replace the storyboard of an existing project (prompts, descriptions, uploads list).
+    Frames and clips on disk are kept; they are matched by scene id."""
+    d = _project_dir(project_id)
+    if project_id in _running:
+        raise HTTPException(409, f"'{_running[project_id]}' is running for this project")
+    _write_manifest(d, body)
+    return {"manifest": _manifest(d), "status": _status(project_id, d)}
+
+
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+MAX_IMAGE_BYTES = 25 * 1024 * 1024
+
+
+@router.post("/projects/{project_id}/frames/{scene_id}/{phase}")
+def upload_frame(project_id: str, scene_id: str, phase: str, file: UploadFile = File(...)) -> dict:
+    """Use your own image for one frame (start, middle or end) instead of generating it.
+    Stored as the same PNG the pipeline would have generated, so every later stage works unchanged."""
+    d = _project_dir(project_id)
+    scene = next((sc for sc in _manifest(d)["scenes"] if sc["id"] == scene_id), None)
+    if scene is None:
+        raise HTTPException(404, f"unknown scene '{scene_id}'")
+    if phase not in h3.scene_frames(scene):
+        raise HTTPException(422, f"scene '{scene_id}' has no '{phase}' frame")
+    if project_id in _running:
+        raise HTTPException(409, f"'{_running[project_id]}' is running for this project")
+    if Path(file.filename or "").suffix.lower() not in _IMAGE_SUFFIXES:
+        raise HTTPException(422, f"only {', '.join(sorted(_IMAGE_SUFFIXES))} images are accepted")
+    raw = file.file.read(MAX_IMAGE_BYTES + 1)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise HTTPException(422, "image exceeds 25 MB")
+    from PIL import Image, UnidentifiedImageError
+    import io
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(422, "not a readable image")
+    target = h3.frame_path(d, scene_id, phase)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rgb.save(target, format="PNG")
+    return {"saved": f"images/{target.name}", "size": list(rgb.size), "status": _status(project_id, d)}
 
 
 @router.get("/projects")
@@ -299,6 +364,11 @@ def run_render(project_id: str, body: RenderIn) -> dict:
     if body.execute:
         _require(_capabilities()["gpu_render"],
                  "no reachable MiniMax server: set MINIMAX_H3_FL2VA_URL (e.g. http://127.0.0.1:8002) or run on the GPU box")
+    if body.replace and body.execute:         # a preview never deletes anything
+        data = _manifest(d)
+        for scene in h3.selected_scenes(data, body.scene) if _valid_scenes(data, body.scene) else []:
+            for phase, _, _ in h3.scene_halves(scene):
+                h3.clip_path(d, scene["id"], phase).unlink(missing_ok=True)
     out = _run_stage(project_id, d, "render",
                      [*_scene_args(body.scene), "--seconds", str(body.seconds),
                       *(["--steps", str(body.steps)] if body.steps else []),

@@ -51,6 +51,64 @@ def h3_client(server_url: str, steps: int | None):
 SHEET_LISTS = ("characters", "props", "backgrounds")
 
 
+PHASES = ("start", "middle", "end")
+
+
+def scene_frames(scene: dict) -> tuple[str, ...]:
+    """Frames a scene has: start/middle/end, or just start/end for a 'pair' shot."""
+    return ("start", "end") if scene.get("shape") == "pair" else PHASES
+
+
+def scene_halves(scene: dict) -> list[tuple[str, str, str]]:
+    """(clip phase, first frame, last frame) per render. A normal scene is two renders
+    that share the middle frame; a 'pair' shot is one render from start to end."""
+    if scene.get("shape") == "pair":
+        return [("a", "start", "end")]
+    return [("a", "start", "middle"), ("b", "middle", "end")]
+
+
+def uploaded(scene: dict) -> list[str]:
+    return scene.get("upload", [])
+
+
+def generated_frames(scene: dict) -> list[str]:
+    return [p for p in scene_frames(scene) if p not in uploaded(scene)]
+
+
+def uses_style(scene: dict) -> bool:
+    """Whether the global style text reaches a prompt for this scene."""
+    return bool(generated_frames(scene)) or any(
+        not scene.get(f"video_prompt_{phase}") for phase, _, _ in scene_halves(scene))
+
+
+def validate_scene(scene: dict) -> None:
+    sid = scene["id"]
+    shape = scene.get("shape")
+    if shape not in (None, "pair"):
+        raise ValueError(f"Scene {sid}: 'shape' can only be 'pair'")
+    frames = scene_frames(scene)
+    up = scene.get("upload", [])
+    if not isinstance(up, list) or any(p not in frames for p in up) or len(set(up)) != len(up):
+        raise ValueError(f"Scene {sid}: 'upload' must list some of {list(frames)}")
+    if shape == "pair" and not {"start", "end"} <= set(up):
+        raise ValueError(f"Scene {sid}: a start/end pair is for your own frames; list both in 'upload'")
+    for phase, _, _ in scene_halves(scene):
+        custom = scene.get(f"video_prompt_{phase}")
+        if custom is not None and (not isinstance(custom, str) or not custom.strip()):
+            raise ValueError(f"Scene {sid}: 'video_prompt_{phase}' must be a nonempty string")
+    if shape == "pair" and not scene.get("video_prompt_a"):
+        raise ValueError(f"Scene {sid} needs 'video_prompt_a': the prompt that animates start to end")
+    needed = list(generated_frames(scene))
+    if shape != "pair":
+        if "middle" not in up or not scene.get("video_prompt_a"):
+            needed.append("motion_a")
+        if "end" not in up or not scene.get("video_prompt_b"):
+            needed.append("motion_b")
+    for field in needed:
+        if not isinstance(scene.get(field), str) or not scene[field].strip():
+            raise ValueError(f"Scene {sid} needs nonempty '{field}'")
+
+
 def validate_sheet(sheet: object) -> None:
     """The optional style sheet: palette text plus lists of characters, props and
     background tints/settings. At least one must be filled in."""
@@ -70,8 +128,8 @@ def load_manifest(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("scenes"), list) or not data["scenes"]:
         raise ValueError("Manifest needs a nonempty 'scenes' list")
-    if not isinstance(data.get("style"), str) or not data["style"].strip():
-        raise ValueError("Manifest needs a nonempty 'style'")
+    if not isinstance(data.get("style", ""), str):
+        raise ValueError("'style' must be a string")
     if "sheet" in data:
         validate_sheet(data["sheet"])
     seen = set()
@@ -84,9 +142,10 @@ def load_manifest(path: Path) -> dict:
         if sid in seen:
             raise ValueError(f"Duplicate scene id: {sid}")
         seen.add(sid)
-        for field in ("start", "middle", "end", "motion_a", "motion_b"):
-            if not isinstance(scene.get(field), str) or not scene[field].strip():
-                raise ValueError(f"Scene {sid} needs nonempty '{field}'")
+        validate_scene(scene)
+    if any(uses_style(scene) for scene in data["scenes"]) and not data.get("style", "").strip():
+        raise ValueError("Manifest needs a nonempty 'style' unless every frame and every video prompt is your own")
+    data.setdefault("style", "")
     return data
 
 
@@ -231,11 +290,13 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
     """One scene's frames. They form a chain (middle edits start, end edits middle)
     so a scene is sequential inside; different scenes do not depend on each other."""
     sid = scene["id"]
-    for phase in ("start", "middle", "end"):
+    for phase in scene_frames(scene):
         target = frame_path(out, sid, phase)
         if target.exists():
             print(f"Keeping approved frame: {target}")
             continue
+        if phase in uploaded(scene):
+            raise FileNotFoundError(f"{sid} {phase} is marked as yours but is missing: upload it to {target}")
         references = (
             ([sheet_path(out)] if "sheet" in data else [args.style_reference] if args.style_reference else [])
             if phase == "start" else
@@ -251,17 +312,26 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
         raise ValueError("--style-reference cannot be combined with a manifest 'sheet'")
     if args.style_reference and not args.style_reference.is_file():
         raise FileNotFoundError(args.style_reference)
-    pending = []
+    pending, awaiting = [], []
     for scene in scenes:
-        missing = [p for p in ("start", "middle", "end") if not frame_path(out, scene["id"], p).exists()]
+        sid = scene["id"]
+        missing = [p for p in scene_frames(scene) if not frame_path(out, sid, p).exists()]
         for phase in missing:
-            print(f"Image plan: {scene['id']} {phase} -> {frame_path(out, scene['id'], phase)}")
-        if missing:
+            if phase in uploaded(scene):
+                awaiting.append(f"{sid} {phase}")
+                print(f"Waiting for your upload: {sid} {phase} -> {frame_path(out, sid, phase)}")
+            else:
+                print(f"Image plan: {sid} {phase} -> {frame_path(out, sid, phase)}")
+        if any(p not in uploaded(scene) for p in missing):
             pending.append(scene)
+    if awaiting and args.execute:
+        raise FileNotFoundError(f"Frames you said you would provide are missing: {', '.join(awaiting)}")
     if not pending:
         print("All selected frames already exist; no image API calls needed.")
         return
-    if sheet and not sheet_path(out).is_file():
+    needs_sheet = sheet and any(
+        "start" not in uploaded(sc) and not frame_path(out, sc["id"], "start").exists() for sc in pending)
+    if needs_sheet and not sheet_path(out).is_file():
         message = f"Style sheet missing: run the 'sheet' stage and approve {sheet_path(out)} first"
         if args.execute:
             raise FileNotFoundError(message)
@@ -298,7 +368,7 @@ def review_frames(data: dict, out: Path) -> None:
     for scene in data["scenes"]:
         sid = scene["id"]
         images = []
-        for phase in ("start", "middle", "end"):
+        for phase in scene_frames(scene):
             path = frame_path(out, sid, phase)
             src = f"images/{escape(path.name)}"
             images.append(
@@ -309,15 +379,15 @@ def review_frames(data: dict, out: Path) -> None:
         cards.append(
             f'<section><h2>{escape(sid)} — {escape(scene.get("title", sid))}</h2>'
             f'<div class="frames">{"".join(images)}</div>'
-            f'<p><b>First motion:</b> {escape(scene["motion_a"])}</p>'
-            f'<p><b>Second motion:</b> {escape(scene["motion_b"])}</p></section>'
+            + "".join(f'<p><b>Video prompt {phase.upper()}:</b> {escape(video_prompt(data, scene, phase))}</p>'
+                      for phase, _, _ in scene_halves(scene)) + '</section>'
         )
     html = (
         '<!doctype html><html lang="en"><meta charset="utf-8">'
         '<title>H3 three-frame review</title><style>'
         'body{font:16px Arial,sans-serif;background:#eee;margin:24px;color:#222}'
         'section{background:white;margin:0 0 24px;padding:18px;border-radius:8px}'
-        '.frames{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}'
+        '.frames{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}'
         'figure{margin:0}img{width:100%;aspect-ratio:16/9;object-fit:contain;background:#fafafa}'
         'figcaption{text-align:center;font-weight:bold;padding:8px}'
         '</style><h1>Start → middle → end</h1>' + "".join(cards) + '</html>'
@@ -329,6 +399,9 @@ def review_frames(data: dict, out: Path) -> None:
 
 
 def video_prompt(data: dict, scene: dict, phase: str) -> str:
+    custom = scene.get(f"video_prompt_{phase}")
+    if custom:
+        return custom.strip()          # your own prompt, sent exactly as written
     motion = scene["motion_a" if phase == "a" else "motion_b"]
     return (
         "subject_definitions:\n<Picture 1> is the supplied opening frame. "
@@ -355,7 +428,7 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
     client = None
     for scene in scenes:
         sid = scene["id"]
-        for phase, first, last in (("a", "start", "middle"), ("b", "middle", "end")):
+        for phase, first, last in scene_halves(scene):
             output = clip_path(out, sid, phase)
             if output.is_file() and output.stat().st_size:
                 print(f"Keeping rendered clip: {output}")
@@ -404,7 +477,7 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     if not 0 <= args.music_volume <= 1:
         raise ValueError("--music-volume must be between 0 and 1")
     clips = [clip_path(out, scene["id"], phase)
-             for scene in data["scenes"] for phase in ("a", "b")]
+             for scene in data["scenes"] for phase, _, _ in scene_halves(scene)]
     missing = [path for path in clips if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"Missing {len(missing)} clips; first: {missing[0]}")

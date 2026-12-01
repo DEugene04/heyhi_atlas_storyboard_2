@@ -87,6 +87,24 @@ Scenes are independent, so to give them one shared look without chaining them, a
 
 Dependency graph: `sheet -> every start -> every middle -> every end`, so the wall time is four image calls deep instead of three per scene. `--style-reference` cannot be combined with a sheet. A storyboard without `sheet` behaves exactly as before.
 
+## Optional: start from frames and prompts you already have
+
+You do not have to start at the image stage. Per scene you can supply your own frames and your own video prompts and go straight to `render`:
+
+- `"shape": "pair"` makes a **shot** with only a start and an end frame and one clip (start → end). It needs `"upload": ["start", "end"]` and `"video_prompt_a"`.
+- `"upload": ["start", ...]` on a normal scene lists the frames you provide (`start`, `middle`, `end`). The `frames` stage keeps them and only generates the others; a frame you listed but did not place is reported, never generated.
+- `"video_prompt_a"` / `"video_prompt_b"` replace the template video prompt and are sent to the model exactly as written. Without them the template is used (it needs `motion_a` / `motion_b`).
+- `style` may be empty when every frame and every video prompt is yours.
+
+Frames are plain PNGs in `images/<scene>_<start|middle|end>.png`; the web UI converts any image you upload into that file. A minimal storyboard:
+
+```json
+{"scenes": [{"id": "shot01", "shape": "pair", "upload": ["start", "end"],
+             "video_prompt_a": "The mascot walks to the right while the lightbulb lights up."}]}
+```
+
+In the UI (step 1) use "+ Add shot from my own start and end frames", save, upload the two images in step 2, then render in step 3. To try a different prompt, edit it, choose "Update project", and render with "replace existing clips" ticked.
+
 ## 3. Copy approved frames and scripts to the GPU server
 
 The example below uses the existing MiniMax server. Adjust the SSH host and server paths for your own installation. Run these PowerShell commands from the repository root:

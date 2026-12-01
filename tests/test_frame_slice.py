@@ -173,3 +173,100 @@ def test_sheet_cannot_be_replaced_once_frames_exist(client, tmp_path, monkeypatc
     (images / "scene01_start.png").write_bytes(b"png")
     r = client.post(f"/frame-slice/projects/{pid}/sheet", json={"execute": True, "replace": True})
     assert r.status_code == 409 and (images / "style_sheet.png").exists()
+
+
+# ------------------------------------------------------------- your own frames
+def _pair_manifest(**scene):
+    return {"scenes": [{"id": "shot01", "shape": "pair", "upload": ["start", "end"],
+                        "video_prompt_a": "The mascot walks right.", **scene}]}
+
+
+def _png(color=(10, 120, 130), size=(64, 36)):
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_pair_project_needs_no_style_and_has_one_clip(client):
+    r = client.post("/frame-slice/projects", json=_pair_manifest())
+    assert r.status_code == 200, r.text
+    st = client.get(f"/frame-slice/projects/{r.json()['project_id']}").json()["status"]
+    assert list(st["scenes"][0]["frames"]) == ["start", "end"] and list(st["scenes"][0]["clips"]) == ["a"]
+
+
+@pytest.mark.parametrize("scene", [
+    {"upload": ["start"]},                       # a pair is for your own frames: both required
+    {"video_prompt_a": ""},                      # blank custom prompt
+    {"upload": ["start", "middle", "end"]},      # a pair has no middle
+])
+def test_bad_pair_is_rejected(client, scene):
+    assert client.post("/frame-slice/projects", json=_pair_manifest(**scene)).status_code == 422
+
+
+def test_style_is_required_when_the_template_prompt_is_used(client):
+    body = {"scenes": [{"id": "s1", "start": "a", "middle": "b", "end": "c",
+                        "motion_a": "x", "motion_b": "y"}]}
+    assert client.post("/frame-slice/projects", json=body).status_code == 422
+
+
+def test_uploaded_frames_unlock_a_generated_scene_without_descriptions(client):
+    body = {"scenes": [{"id": "s1", "upload": ["start", "middle", "end"],
+                        "video_prompt_a": "A", "video_prompt_b": "B"}]}
+    assert client.post("/frame-slice/projects", json=body).status_code == 200
+
+
+def test_upload_frame_converts_to_png_and_checks_scene_and_type(client, tmp_path):
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    url = f"/frame-slice/projects/{pid}/frames"
+    ok = client.post(f"{url}/shot01/start", files={"file": ("a.jpg", _png(), "image/jpeg")})
+    assert ok.status_code == 200 and ok.json()["status"]["scenes"][0]["frames"]["start"]
+    assert (tmp_path / pid / "images" / "shot01_start.png").read_bytes()[:4] == b"\x89PNG"
+    assert client.post(f"{url}/shot01/middle", files={"file": ("a.png", _png())}).status_code == 422
+    assert client.post(f"{url}/nope/start", files={"file": ("a.png", _png())}).status_code == 404
+    assert client.post(f"{url}/shot01/end", files={"file": ("a.txt", b"x")}).status_code == 422
+    assert client.post(f"{url}/shot01/end", files={"file": ("a.png", b"not an image")}).status_code == 422
+
+
+def test_render_preview_for_a_pair_uses_the_users_prompt_verbatim(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("MINIMAX_H3_FL2VA_URL", "http://gpu.invalid:8002")
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    for phase in ("start", "end"):
+        client.post(f"/frame-slice/projects/{pid}/frames/shot01/{phase}", files={"file": ("a.png", _png())})
+    r = client.post(f"/frame-slice/projects/{pid}/render", json={})
+    assert r.status_code == 200 and r.json()["log"].count("via http://gpu.invalid:8002") == 1
+    assert (tmp_path / pid / "prompts" / "shot01_a.txt").read_text() == "The mascot walks right."
+    assert not (tmp_path / pid / "prompts" / "shot01_b.txt").exists()
+
+
+def test_frames_stage_never_calls_the_api_for_uploaded_frames(client):
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    log = client.post(f"/frame-slice/projects/{pid}/frames", json={}).json()["log"]
+    assert "Waiting for your upload" in log and "Image plan" not in log
+
+
+def test_update_project_changes_the_prompt_and_keeps_files(client, tmp_path):
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    client.post(f"/frame-slice/projects/{pid}/frames/shot01/start", files={"file": ("a.png", _png())})
+    r = client.put(f"/frame-slice/projects/{pid}", json=_pair_manifest(video_prompt_a="New prompt."))
+    assert r.status_code == 200 and r.json()["manifest"]["scenes"][0]["video_prompt_a"] == "New prompt."
+    assert r.json()["status"]["scenes"][0]["frames"]["start"]
+    bad = client.put(f"/frame-slice/projects/{pid}", json=_pair_manifest(upload=["start"]))
+    assert bad.status_code == 422
+    assert client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]["video_prompt_a"] == "New prompt."
+    assert not (tmp_path / pid / "manifest.candidate.json").exists()
+
+
+def test_render_replace_deletes_clips_only_when_executing(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities",
+                        lambda: {"image_api_key": True, "gpu_render": True, "ffmpeg": True})
+    monkeypatch.setenv("MINIMAX_H3_FL2VA_URL", "http://gpu.invalid:8002")
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    for phase in ("start", "end"):
+        client.post(f"/frame-slice/projects/{pid}/frames/shot01/{phase}", files={"file": ("a.png", _png())})
+    clip = tmp_path / pid / "clips" / "shot01_a.webm"
+    clip.parent.mkdir()
+    clip.write_bytes(b"old")
+    client.post(f"/frame-slice/projects/{pid}/render", json={"replace": True})       # preview
+    assert clip.exists()
