@@ -367,7 +367,7 @@ function stage3() {
       const stop = execute ? await trackProgress("clips", "clips rendered") : () => {};
       try {
       const out = await post(`/projects/${state.id}/render`, { execute, scene: sceneArg("#rScene"),
-        replace: $("#rReplace").checked, resolution: $("#rRes").value || null, seconds: Number($("#rSeconds").value), steps: $("#rSteps").value ? Number($("#rSteps").value) : null, seed: Number($("#rSeed").value) });
+        replace: $("#rReplace").checked, resolution: $("#rRes").value, seconds: Number($("#rSeconds").value), steps: Number($("#rSteps").value), seed: Number($("#rSeed").value) });
       state.log = out.log; state.bust = Date.now();
       } finally { stop(); }
     });
@@ -382,8 +382,8 @@ function stage3() {
         h("div", { class: "field" }, h("label", {}, "Scene"), sceneSelect("rScene")),
         h("div", { class: "field" }, h("label", {}, "Seconds per half-scene (4–15)"), h("input", { id: "rSeconds", type: "number", min: 4, max: 15, step: 0.5, value: 5 })),
         h("div", { class: "field" }, h("label", {}, "Resolution"),
-          h("select", { id: "rRes" }, h("option", { value: "" }, "Default (480P)"), h("option", { value: "480P" }, "480P"), h("option", { value: "768P" }, "768P"))),
-        h("div", { class: "field" }, h("label", {}, "Steps (blank = server default)"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, placeholder: "server default" })),
+          h("select", { id: "rRes" }, ...["480P", "768P"].map(r => h("option", { value: r, selected: r === state.defaults.script_defaults.resolution }, r)))),
+        h("div", { class: "field" }, h("label", {}, "Sampling steps"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, value: state.defaults.script_defaults.steps })),
         h("div", { class: "field" }, h("label", {}, "Seed"), h("input", { id: "rSeed", type: "number", value: 900 })),
         h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "rReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
           "Replace existing clips of the selected scenes (use this to re-render after changing a prompt; applies only when you render, not on preview)"))),

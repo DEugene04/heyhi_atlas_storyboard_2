@@ -206,9 +206,9 @@ class RenderIn(BaseModel):
     execute: bool = False
     scene: list[str] = []
     seconds: float = Field(default=5.0, ge=4, le=15)
-    steps: int | None = Field(default=None, ge=1, le=50)   # None: the server's own default
+    steps: int = Field(default=h3.DEFAULT_STEPS, ge=1, le=50)
     replace: bool = False            # delete the selected scenes' existing clips first
-    resolution: str | None = Field(default=None, pattern=r"^\d{3,4}[Pp]$")   # None: ATLAS_H3_RESOLUTION, else 480P
+    resolution: str = Field(default=h3.DEFAULT_RESOLUTION, pattern=r"^\d{3,4}[Pp]$")
     seed: int = 900
 
 
@@ -234,7 +234,8 @@ def defaults() -> dict:
         "vox_example": json.loads(VOX_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "capabilities": _capabilities(),
         "script_defaults": {"image_model": "gpt-image-2", "image_size": "1536x864",
-                            "seconds": 5.0, "steps": None, "clip_seconds": 5.0,
+                            "seconds": 5.0, "steps": h3.DEFAULT_STEPS, "resolution": h3.DEFAULT_RESOLUTION,
+                            "clip_seconds": 5.0,
                             "music_volume": 0.10},
     }
 
@@ -374,8 +375,7 @@ def run_render(project_id: str, body: RenderIn) -> dict:
                 h3.clip_path(d, scene["id"], phase).unlink(missing_ok=True)
     out = _run_stage(project_id, d, "render",
                      [*_scene_args(body.scene), "--seconds", str(body.seconds),
-                      *(["--steps", str(body.steps)] if body.steps else []),
-                      *(["--resolution", body.resolution] if body.resolution else []),
+                      "--steps", str(body.steps), "--resolution", body.resolution,
                       "--seed", str(body.seed), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 

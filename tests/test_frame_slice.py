@@ -117,7 +117,7 @@ def test_render_preview_uses_the_configured_server_not_sd_cli(client, tmp_path, 
     r = client.post(f"/frame-slice/projects/{pid}/render", json={})
     assert r.status_code == 200
     log = r.json()["log"]
-    assert log.count("via http://gpu.invalid:8002") == 4 and "steps server default" in log
+    assert log.count("via http://gpu.invalid:8002") == 4 and "768P resolution, steps 12" in log
     assert "sd-cli" not in log and "Preview only" in log
     assert (tmp_path / pid / "prompts" / "scene01_a.txt").is_file()
 

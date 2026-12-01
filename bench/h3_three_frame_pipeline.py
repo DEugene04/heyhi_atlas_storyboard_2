@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RUNNER = ROOT / "bench/run_h3_bf16.py"
 DEFAULT_MODEL = Path("/srv/models/minimax/gguf/minimax_h3_fl2va_pruned-Q4_K.gguf")
 DEFAULT_LORA = Path("/srv/models/minimax/turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")
+DEFAULT_RESOLUTION = "768P"   # server renders (the web UI shows and sends these)
+DEFAULT_STEPS = 12
 LOCAL_STEPS = 4   # sd-cli runs with the turbo LoRA; a normal sd-server defaults to 8
 ART_RULES = (
     "16:9 flat educational illustration. Keep the established composition, "
@@ -454,6 +456,7 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
         raise FileNotFoundError(
             f"No MiniMax server configured (set MINIMAX_H3_FL2VA_URL) and runner missing: {args.runner}")
     client = None
+    resolution, steps = args.resolution or DEFAULT_RESOLUTION, args.steps or DEFAULT_STEPS
     total = sum(1 for scene in scenes for phase, _, _ in scene_halves(scene)
                 if not _rendered(clip_path(out, scene["id"], phase)))
     done, began = 0, time.monotonic()
@@ -474,11 +477,10 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
             seed = args.seed + data["scenes"].index(scene) * 2 + (phase == "b")
             if server_url:
                 print(f"[{done + 1}/{total}] {sid} {phase}: {start_image.name} -> {end_image.name} via {server_url} "
-                      f"({args.seconds:g}s, {args.resolution or 'default'} resolution, "
-                      f"steps {args.steps or 'server default'}, seed {seed})")
+                      f"({args.seconds:g}s, {resolution} resolution, steps {steps}, seed {seed})")
                 if args.execute:
                     if client is None:
-                        client = h3_client(server_url, args.steps, args.resolution)
+                        client = h3_client(server_url, steps, resolution)
                     result = client.generate(
                         prompt, [], first_frame=start_image, last_frame=end_image,
                         duration=round(args.seconds), seed=seed, on_status=_status_printer())
@@ -582,8 +584,8 @@ def main() -> int:
     parser.add_argument("--max-vram", default="cuda0=43,cuda1=39")
     parser.add_argument("--seconds", type=float, default=5.0, help="MiniMax duration per half-scene")
     parser.add_argument("--steps", type=int, default=None,
-                        help="Sampling steps (default: 4 for local sd-cli with the turbo LoRA, the server default otherwise)")
-    parser.add_argument("--resolution", help="Short side for server renders, e.g. 480P or 768P (default: ATLAS_H3_RESOLUTION, else 480P)")
+                        help="Sampling steps (default: 12 for the server, 4 for the local sd-cli with the turbo LoRA)")
+    parser.add_argument("--resolution", help="Short side for server renders, e.g. 480P or 768P (default: 768P)")
     parser.add_argument("--server-url", help="MiniMax FL2VA sd-server base URL (default: MINIMAX_H3_FL2VA_URL)")
     parser.add_argument("--seed", type=int, default=900)
     parser.add_argument("--clip-seconds", type=float, default=5.0, help="Trim each rendered half-scene to this duration")

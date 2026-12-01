@@ -128,7 +128,7 @@ If an FL2VA `sd-server` is already running (for example port 8002), `render` sen
 python bench/h3_three_frame_pipeline.py render --manifest bench/examples/h3_three_frame_example.json --execute
 ```
 
-`--steps` defaults to the server's own setting (8 unless `ATLAS_H3_STEPS` says otherwise); pass 4 only if the server loads the turbo LoRA. The web UI at `/frame-slice/` uses this path. The local `sd-cli` route below is used only when no server URL is configured.
+Server renders default to 768P and 12 steps (`DEFAULT_RESOLUTION` and `DEFAULT_STEPS` at the top of `bench/h3_three_frame_pipeline.py`; override with `--resolution` and `--steps`, or in the UI's Render step, which shows these values); pass `--steps 4` only if the server loads the turbo LoRA. The web UI at `/frame-slice/` uses this path. The local `sd-cli` route below is used only when no server URL is configured.
 
 ## 4b. Render with the local sd-cli (GPU box only)
 
