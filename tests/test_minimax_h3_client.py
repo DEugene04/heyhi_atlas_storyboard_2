@@ -186,7 +186,7 @@ def test_turbo_sends_task_lora_four_steps_and_flow_shift(monkeypatch, tmp_path):
     out = c.generate("x", [], duration=4, turbo=True)                    # t2v stays normal
     assert "lora" not in seen["body"] and out["turbo"] is False
     out = c.generate("x", [img], duration=4)                             # default off
-    assert "lora" not in seen["body"] and seen["body"]["sample_params"]["sample_steps"] == 8
+    assert "lora" not in seen["body"] and seen["body"]["sample_params"]["sample_steps"] == h3.DEFAULT_STEPS
     assert "flow_shift" not in seen["body"]["sample_params"] and out["turbo"] is False
 
 
