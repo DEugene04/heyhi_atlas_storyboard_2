@@ -41,7 +41,7 @@ def test_character_stands_left_bottom_flush():
     frame = compose_start_frame(_character(), bg)
     cx, cy, cw, ch = frame.character_box
     assert cy + ch == bg.size[1]
-    assert cx + cw <= 0.42 * bg.size[0] + 1
+    assert cx + cw <= 0.33 * bg.size[0] + 1
 
 
 def test_downstream_chroma_detector_finds_the_panel():
@@ -78,24 +78,11 @@ def test_cut_out_keeps_existing_alpha_without_matting(tmp_path):
     assert cut.getchannel("A").getextrema() == (0, 255)
 
 
-def test_portrait_panel_is_tall_clear_of_the_character_and_verifies():
+def test_panel_is_4_by_3_clear_of_the_character_and_verifies():
     bg = _background()
-    portrait = compose_start_frame(_character(), bg, "portrait")
-    landscape = compose_start_frame(_character(), bg, "landscape")
-    px, py, pw, ph = portrait.panel
-    assert abs(pw / ph - 9 / 16) < 0.02
-    lx, ly, lw, lh = landscape.panel
-    assert abs(lw / lh - 16 / 9) < 0.02
-    assert portrait.size == landscape.size == bg.size           # the frame stays landscape
-    assert portrait.character_box == landscape.character_box    # same character either way
-    verify_start_frame(portrait, bg)
-    verify_start_frame(landscape, bg)
-
-
-def test_slide_orientation_and_unknown_orientation():
-    from app.utils.start_frame import slide_orientation
-    assert slide_orientation((300, 500)) == "portrait"
-    assert slide_orientation((500, 300)) == "landscape"
-    assert slide_orientation((400, 400)) == "landscape"
-    with pytest.raises(StartFrameError, match="orientation"):
-        compose_start_frame(_character(), _background(), "diagonal")
+    frame = compose_start_frame(_character(), bg)
+    px, py, pw, ph = frame.panel
+    assert abs(pw / ph - 4 / 3) < 0.01
+    assert pw >= 0.65 * bg.size[0]                              # big enough to read a slide
+    assert frame.size == bg.size                                # the frame stays landscape
+    verify_start_frame(frame, bg)

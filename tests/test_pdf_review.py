@@ -438,13 +438,10 @@ def test_start_frame_needs_a_background_then_builds(tmp_path, monkeypatch) -> No
     _write_png(project / "backgrounds/generated_background.png", (640, 360), (150, 110, 90))
     r = client.post("/pdf-review/compose-start-frame", json={"project_id": pid})
     assert r.status_code == 200, r.text
-    frames = r.json()["start_frames"]
-    assert set(frames) == {"landscape", "portrait"}
-    for frame in frames.values():
-        assert (project / frame["path"]).is_file()
-        assert client.get(frame["url"]).status_code == 200
-    assert frames["portrait"]["panel"]["h"] > frames["portrait"]["panel"]["w"]
-    assert frames["landscape"]["panel"]["w"] > frames["landscape"]["panel"]["h"]
+    frame = r.json()["start_frame"]
+    assert (project / frame["path"]).is_file()
+    assert client.get(frame["url"]).status_code == 200
+    assert frame["panel"]["w"] > frame["panel"]["h"]                # one wide panel
     assert (project / review.START_FRAME_BACKGROUND).is_file()      # exact pixels kept for compositing
 
 
@@ -498,19 +495,16 @@ def test_scene_generation_starts_from_the_start_frame(tmp_path, monkeypatch) -> 
     assert client.post("/pdf-review/generate-scene", json=body).status_code == 409   # no frame yet
 
     seen = _scene_with_crop(client, pid, project, None, monkeypatch)
-    assert seen["first_frame"] == project / review.START_FRAME_FILES["landscape"]   # no crop -> landscape
+    assert seen["first_frame"] == project / review.START_FRAME_FILE
     assert seen["images"] == []                    # first-frame mode excludes reference images
     assert "<d>[en] hi</d>" in seen["prompt"]
 
 
-def test_scene_frame_follows_the_slide_orientation(tmp_path, monkeypatch) -> None:
+def test_every_slide_shape_starts_from_the_same_frame(tmp_path, monkeypatch) -> None:
     client, pid, project = _project_with_character(tmp_path, monkeypatch)
-    portrait = _scene_with_crop(client, pid, project, (300, 500), monkeypatch)
-    assert portrait["first_frame"] == project / review.START_FRAME_FILES["portrait"]
-    landscape = _scene_with_crop(client, pid, project, (500, 300), monkeypatch)
-    assert landscape["first_frame"] == project / review.START_FRAME_FILES["landscape"]
-    square = _scene_with_crop(client, pid, project, (400, 400), monkeypatch)
-    assert square["first_frame"] == project / review.START_FRAME_FILES["landscape"]
+    for size in [(300, 500), (500, 300), (400, 400)]:
+        seen = _scene_with_crop(client, pid, project, size, monkeypatch)
+        assert seen["first_frame"] == project / review.START_FRAME_FILE
 
 
 def _fake_openai_images(monkeypatch):

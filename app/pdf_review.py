@@ -1457,9 +1457,8 @@ def regenerate_character(body: RegenerateCharacterIn) -> dict[str, Any]:
 
 START_FRAME_BACKGROUND = "start_frames/background.png"
 # One starting frame per panel shape; a scene uses the one matching its slide image.
-START_FRAME_FILES = {"landscape": "start_frames/start_frame_landscape.png",
-                     "portrait": "start_frames/start_frame_portrait.png"}
-BACKGROUND_ASPECT = "16:9"   # the start frame is landscape: presenter left, panel right
+START_FRAME_FILE = "start_frames/start_frame.png"
+BACKGROUND_ASPECT = "16:9"   # the start frame is landscape: presenter left, square panel right
 
 
 @router.post("/generate-background")
@@ -1534,14 +1533,14 @@ SCRIPT NARRATION
 
 @router.post("/compose-start-frame")
 def compose_start_frame_endpoint(body: StartFrameIn) -> dict[str, Any]:
-    """Build the video model's starting frames from the character and background.
+    """Build the video model's starting frame from the character and background.
 
     No image model is involved: the character is cut out and pasted onto the
-    unmodified background, and a flat green rectangle is drawn to its right. Two
-    frames are built, one with a landscape (16:9) rectangle and one with a portrait
-    (9:16) one; a scene later uses whichever matches its slide image. Each result
-    is verified (flat key colour, background untouched elsewhere) before it is
-    saved, so a frame that reaches disk is one the video model can trust.
+    unmodified background, and a flat green square is drawn to its right. One frame
+    serves every scene; the slide, landscape or portrait, is fitted inside the
+    square later. The result is verified (flat key colour, background untouched
+    elsewhere) before it is saved, so a frame that reaches disk is one the video
+    model can trust.
 
     The background is the project's generated one by default, or an image-library
     file named in `background`. The exact pixels used are saved beside the frame
@@ -1551,8 +1550,7 @@ def compose_start_frame_endpoint(body: StartFrameIn) -> dict[str, Any]:
     from PIL import Image
 
     from app.utils.start_frame import (
-        ORIENTATIONS, StartFrameError, compose_start_frame, cut_out_character,
-        verify_start_frame,
+        StartFrameError, compose_start_frame, cut_out_character, verify_start_frame,
     )
 
     project, data = _load_project(body.project_id)
@@ -1568,40 +1566,31 @@ def compose_start_frame_endpoint(body: StartFrameIn) -> dict[str, Any]:
         if background_file is None:
             raise HTTPException(409, "no background image has been generated yet")
 
-    frames = {}
     try:
         character = cut_out_character(project / character_path)
         with Image.open(background_file) as bg_file:
             background = bg_file.convert("RGB")
-        for orientation in ORIENTATIONS:
-            frame = compose_start_frame(character, background, orientation)
-            verify_start_frame(frame, background)
-            frames[orientation] = frame
+        frame = compose_start_frame(character, background)
+        verify_start_frame(frame, background)
     except StartFrameError as exc:
         raise HTTPException(422, f"start frame failed: {exc}")
 
     (project / "start_frames").mkdir(parents=True, exist_ok=True)
-    for orientation, frame in frames.items():
-        (project / START_FRAME_FILES[orientation]).write_bytes(frame.png)
+    (project / START_FRAME_FILE).write_bytes(frame.png)
     background.save(project / START_FRAME_BACKGROUND)   # lossless: the exact pixels used
 
-    data["start_frames"] = {
-        o: {"path": START_FRAME_FILES[o], "panel": dict(zip("xywh", f.panel))}
-        for o, f in frames.items()
-    }
+    panel = dict(zip("xywh", frame.panel))
+    data["start_frame"] = {"path": START_FRAME_FILE, "panel": panel}
     data["start_frame_background"] = body.background or "generated"
     atomic_write_text(project / "project.json", json.dumps(data, ensure_ascii=False, indent=2))
 
     return {
         "project_id": body.project_id,
-        "size": list(next(iter(frames.values())).size),
-        "start_frames": {
-            o: {
-                "path": START_FRAME_FILES[o],
-                "url": f"/pdf-review/files/{body.project_id}/{START_FRAME_FILES[o]}",
-                "panel": dict(zip("xywh", f.panel)),
-            }
-            for o, f in frames.items()
+        "size": list(frame.size),
+        "start_frame": {
+            "path": START_FRAME_FILE,
+            "url": f"/pdf-review/files/{body.project_id}/{START_FRAME_FILE}",
+            "panel": panel,
         },
     }
 
@@ -1668,19 +1657,10 @@ def generate_scene(body: GenerateSceneIn) -> dict[str, Any]:
     language = (data.get("settings") or {}).get("language") or "English"
     duration = body.duration_s or narration_seconds(body.narration, language)
 
-    # The slide image decides the frame: a taller-than-wide slide gets the portrait
-    # green rectangle, anything else the landscape one.
-    from PIL import Image
-    from app.utils.start_frame import slide_orientation
-
     crop_file = _safe_child(project, body.crop_path) if body.crop_path else None
     if crop_file is not None and not crop_file.is_file():
         crop_file = None
-    orientation = "landscape"
-    if crop_file is not None:
-        with Image.open(crop_file) as crop_img:
-            orientation = slide_orientation(crop_img.size)
-    start_frame = (data.get("start_frames") or {}).get(orientation, {}).get("path")
+    start_frame = (data.get("start_frame") or {}).get("path")
     if not start_frame or not (project / start_frame).is_file():
         raise HTTPException(409, "no starting frame has been built yet (step 05)")
     start_frame_path = project / start_frame
@@ -1765,7 +1745,6 @@ def generate_scene(body: GenerateSceneIn) -> dict[str, Any]:
         "inputs": {
             "narration": body.narration,
             "start_frame": start_frame,
-            "start_frame_orientation": orientation,
             "crop_path": body.crop_path,
         },
         "post_processing": {
@@ -1964,11 +1943,11 @@ def _project_state(project: Path, data: dict[str, Any]) -> dict[str, Any]:
     else:
         stage = "source"
 
-    start_frames = {}
-    for orientation, frame in (data.get("start_frames") or {}).items():
-        url = _file_url(project, frame["path"])
+    start_frame = None
+    if data.get("start_frame"):
+        url = _file_url(project, data["start_frame"]["path"])
         if url:
-            start_frames[orientation] = {**frame, "url": url}
+            start_frame = {**data["start_frame"], "url": url}
 
     return {
         "project": data,
@@ -1979,7 +1958,7 @@ def _project_state(project: Path, data: dict[str, Any]) -> dict[str, Any]:
         "crops": crops,
         "character_url": character_url,
         "background_url": _file_url(project, data.get("background_path")),
-        "start_frames": start_frames,
+        "start_frame": start_frame,
         "videos": {
             sid: {
                 "url": entry["url"], "job_id": entry.get("job_id"), "task": entry.get("task"),

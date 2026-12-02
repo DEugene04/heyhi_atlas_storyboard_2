@@ -529,33 +529,29 @@ async function generateBackgroundFromScript() {
     $("#backgroundPromptText").textContent = `Prompt: ${data.background_prompt}`;
     $("#backgroundPromptText").classList.remove("hidden");
     // A new background makes any earlier starting frame stale.
-    clearStartFrames();
+    clearStartFrame();
     syncStartFrameButton();
-    notice("Background generated. Build the starting frames next.");
+    notice("Background generated. Build the starting frame next.");
   } catch (error) { notice(error.message, true); } finally { hideBusy(); }
 }
 
-function clearStartFrames() {
-  for (const name of ["Landscape", "Portrait"]) {
-    $(`#startFrame${name}Img`).classList.add("hidden");
-    $(`#startFrame${name}Placeholder`).classList.remove("hidden");
-    $(`#startFrame${name}Info`).textContent = "";
-  }
+function clearStartFrame() {
+  $("#startFrameImg").classList.add("hidden");
+  $("#startFramePlaceholder").classList.remove("hidden");
+  $("#startFrameInfo").textContent = "";
 }
 
 async function buildStartFrame() {
-  showBusy("Building starting frames", "Cutting out the character and compositing it onto the background, once per green-rectangle shape. No image model is used.");
+  showBusy("Building starting frame", "Cutting out the character and compositing it onto the background. No image model is used.");
   try {
     const data = await jsonPost("/compose-start-frame", {
       project_id: state.project.project_id,
       background: $("#backgroundSelect").value,   // "" = the generated background
     });
-    for (const [orientation, frame] of Object.entries(data.start_frames)) {
-      const name = orientation === "portrait" ? "Portrait" : "Landscape";
-      showImage(`#startFrame${name}Img`, `#startFrame${name}Placeholder`, `${frame.url}?v=${Date.now()}`);
-      $(`#startFrame${name}Info`).textContent = `· ${data.size[0]}×${data.size[1]} · green panel ${frame.panel.w}×${frame.panel.h}`;
-    }
-    notice("Starting frames built and verified.");
+    const frame = data.start_frame;
+    showImage("#startFrameImg", "#startFramePlaceholder", `${frame.url}?v=${Date.now()}`);
+    $("#startFrameInfo").textContent = `· ${data.size[0]}×${data.size[1]} · green panel ${frame.panel.w}×${frame.panel.h}`;
+    notice("Starting frame built and verified.");
   } catch (error) { notice(error.message, true); } finally { hideBusy(); }
 }
 
@@ -691,7 +687,7 @@ function resetBackgroundPanel() {
   $("#backgroundPreviewImg").classList.add("hidden");
   $("#backgroundPlaceholder").classList.remove("hidden");
   $("#backgroundPromptText").classList.add("hidden");
-  clearStartFrames();
+  clearStartFrame();
   syncStartFrameButton();
   loadBackgroundOptions().catch(() => {});
   $("#voicePanel").classList.add("hidden");
@@ -908,10 +904,9 @@ async function restoreProject(saved) {
       $("#backgroundPromptText").classList.remove("hidden");
     }
   }
-  for (const [orientation, frame] of Object.entries(saved.start_frames)) {
-    const name = orientation === "portrait" ? "Portrait" : "Landscape";
-    showImage(`#startFrame${name}Img`, `#startFrame${name}Placeholder`, frame.url);
-    $(`#startFrame${name}Info`).textContent = `· green panel ${frame.panel.w}×${frame.panel.h}`;
+  if (saved.start_frame) {
+    showImage("#startFrameImg", "#startFramePlaceholder", saved.start_frame.url);
+    $("#startFrameInfo").textContent = `· green panel ${saved.start_frame.panel.w}×${saved.start_frame.panel.h}`;
   }
   await loadBackgroundOptions().catch(() => {});
   if (project.start_frame_background && project.start_frame_background !== "generated") {
