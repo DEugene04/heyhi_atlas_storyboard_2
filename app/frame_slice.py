@@ -51,14 +51,16 @@ UI_ROOT = REPO_ROOT / "web" / "frame_slice"
 EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_three_frame_example.json"
 SHEET_EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_sheet_example.json"
 VOX_EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_vox_example.json"
+VOX_PHISHING_EXAMPLE_MANIFEST = REPO_ROOT / "bench" / "examples" / "h3_vox_phishing_example.json"
 
 _ID_RE = re.compile(r"^fs_[a-z0-9]{8}$")
 _UI_ASSETS = {"styles.css": "text/css", "app.js": "text/javascript"}
 _SERVABLE = {".png", ".webm", ".mp4", ".html", ".txt"}
 _AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
-# generous: the GPU stage is the slow one (two renders per scene)
-_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 6 * 3600, "assemble": 15 * 60}
+# generous: the GPU stage is the slow one (two renders per scene, ~12 min each at 768P:
+# a 15-shot storyboard is 6-10 h)
+_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 14 * 3600, "assemble": 15 * 60}
 
 router = APIRouter(prefix="/frame-slice", tags=["Frame slice UI"])
 
@@ -232,6 +234,7 @@ def defaults() -> dict:
         "example": json.loads(EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "sheet_example": json.loads(SHEET_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "vox_example": json.loads(VOX_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
+        "vox_phishing_example": json.loads(VOX_PHISHING_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "capabilities": _capabilities(),
         "script_defaults": {"image_model": "gpt-image-2", "image_size": "1536x864",
                             "seconds": 5.0, "steps": h3.DEFAULT_STEPS, "resolution": h3.DEFAULT_RESOLUTION,

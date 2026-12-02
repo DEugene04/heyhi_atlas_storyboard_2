@@ -1,0 +1,167 @@
+{
+  "style": "Vox-style flat editorial mixed-media collage animation. Warm cream paper base with subtle grain, ink-black thick slightly imperfect outlines, flat solid fills with no gradients and no 3D shading, limited palette of Vox yellow, signal red, deep teal, sky blue and blush pink. Cutout paper characters with a thin cream border, halftone dot shadows, torn-paper edges, hand-drawn doodle accents (arrows, circles, underlines, stars). Simple stylized faces. No photorealism, no readable text, letters or logos anywhere in the frame; use icons and shapes instead. Keep the same character and prop designs in every frame.",
+  "sheet": {
+    "palette": "Vox-style flat editorial collage. Cream paper #F4EDE0, ink black #14110F, Vox yellow #FFD500, signal red #E8412C, deep teal #0F6E73, sky blue #8CC4E0, blush pink #F2A99B. Flat fills, subtle paper grain, halftone dot shadows, torn-paper cutout edges, thick ink outlines.",
+    "characters": [
+      "Mia, the employee: a young woman with dark curly hair in a red hoodie with a lanyard badge, flat brown skin tone, dot eyes and a small expressive mouth, cutout paper style with a thin cream border",
+      "Phisher: a sneaky flat orange-red fish with a mischievous grin and two dot eyes, holding a tiny fishing rod with a dangling hook, thick ink outline, cutout paper style with a thin cream border",
+      "Coach: a middle-aged man with round glasses, gray cardigan over a yellow shirt, short gray hair and a trimmed beard, wearing a small teal shield badge, cutout paper style with a thin cream border"
+    ],
+    "props": [
+      "an open laptop with a plain cream screen",
+      "an envelope icon with a red exclamation badge",
+      "a chain-link icon with a fishing hook hanging from it",
+      "a magnifying glass with a thick ink rim",
+      "a teal shield with a white check mark",
+      "a round yellow alarm clock with a red countdown wedge",
+      "a padlock and a key, yellow and ink black",
+      "a smartphone with a small speech bubble above it",
+      "a trash bin with a teal shield on it",
+      "a mug with a simple steam squiggle"
+    ],
+    "backgrounds": [
+      "warm cream paper with faint halftone dots in the corners",
+      "solid Vox yellow with a soft paper texture",
+      "deep teal with a light halftone fade at the edges",
+      "soft sky blue with torn cream paper strips along the bottom",
+      "blush pink with scattered hand-drawn doodle shapes"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "scene1_shot1",
+      "title": "S1: A message arrives",
+      "start": "Solid Vox yellow background. Wide shot. Mia sits at a plain desk with an open laptop and a steaming mug, relaxed. Phisher the fish peeks over the top edge of the laptop screen at the right, holding a tiny fishing rod, the line not yet dropped.",
+      "middle": "Same yellow background, desk and laptop. An envelope icon with a red exclamation badge pops up above the laptop screen, Mia leans toward it with raised eyebrows, Phisher's fishing line now dangles toward the screen.",
+      "end": "Same scene. The envelope icon is large and glowing above the laptop, Mia stares at it with wide eyes, Phisher grins with the hook hanging right above the envelope.",
+      "motion_a": "An envelope icon pops up above the laptop and Mia leans toward it while the fish lowers its fishing line.",
+      "motion_b": "The envelope grows and glows as Mia stares and the fish grins above it."
+    },
+    {
+      "id": "scene1_shot2",
+      "title": "S1: The pressure builds",
+      "start": "Same solid Vox yellow background. Close medium shot of Mia's face and one hand resting on a mouse. A round alarm clock with a red wedge sits at the left of the frame, the large envelope icon floats at the right.",
+      "middle": "Same background. The red wedge on the clock has swept further, small red exclamation doodles burst around the envelope, Mia's eyes are wide and her hand tightens on the mouse.",
+      "end": "Same scene. The wedge is nearly complete, red exclamation bursts surround the envelope, Mia bites her lip and her hand hovers right over the mouse button.",
+      "motion_a": "The red wedge on the clock sweeps forward and exclamation bursts pop around the envelope as Mia tenses up.",
+      "motion_b": "The wedge nears completion and Mia bites her lip, her hand hovering over the mouse."
+    },
+    {
+      "id": "scene1_shot3",
+      "title": "S1: The hook",
+      "start": "Sky blue background with torn cream paper strips at the bottom. Close shot of a chain-link icon in the center of the screen with a small fishing hook hanging from it, a cursor arrow approaches from the left, Phisher's tiny fishing rod enters from the top right.",
+      "middle": "Same background. The cursor arrow is now just beside the chain-link icon, the hook swings gently, Phisher's rod bends slightly as if about to catch something.",
+      "end": "Same scene. The cursor arrow is directly on top of the chain-link icon, the hook is right next to it, Phisher's rod is pulled taut, a small red exclamation doodle appears.",
+      "motion_a": "The cursor arrow glides toward the chain-link icon while the hook swings.",
+      "motion_b": "The cursor reaches the link and the fishing rod pulls taut as a red exclamation appears."
+    },
+    {
+      "id": "scene2_shot1",
+      "title": "S2: Check the sender",
+      "start": "Cream paper background with faint halftone dots. A large envelope icon in the center, a thick ink-rimmed magnifying glass held by Mia's hand enters from the left, a small blank sender badge on the envelope's corner.",
+      "middle": "Same background. The magnifying glass is held over the sender badge on the envelope, the badge is enlarged inside the lens showing a tiny hidden fish icon, Mia's eyebrows are raised.",
+      "end": "Same scene. The magnifying glass fills the center, inside it the sender badge clearly shows a sneaky fish icon, a red X doodle appears beside the envelope, Mia looks shocked.",
+      "motion_a": "Mia sweeps the magnifying glass over the envelope's sender badge, which grows inside the lens.",
+      "motion_b": "A sneaky fish icon is revealed inside the lens and a red X pops up next to the envelope."
+    },
+    {
+      "id": "scene2_shot2",
+      "title": "S2: Hover over the link",
+      "start": "Cream paper background with faint halftone dots. The chain-link icon in the center, a cursor arrow floating just above it, a small empty cream speech bubble above the link.",
+      "middle": "Same background. The cursor hovers on the chain-link icon, the speech bubble above it now contains a fishing hook icon instead of a padlock, a red warning triangle doodle blinks beside it.",
+      "end": "Same scene. The bubble holds a big fishing hook icon, the link is tinted red, a thick red X is drawn over a faded padlock icon at the side, the cursor pulls back.",
+      "motion_a": "The cursor hovers on the link and a speech bubble pops up above it showing a fishing hook.",
+      "motion_b": "The link turns red, a red X crosses out a faded padlock, and the cursor pulls back."
+    },
+    {
+      "id": "scene2_shot3",
+      "title": "S2: Urgency is a trap",
+      "start": "Deep teal background with a light halftone fade at the edges. A large envelope icon at the center with several red exclamation marks around it, an alarm clock at the left ticking, Mia at the right with a tense posture.",
+      "middle": "Same teal background. The exclamation marks have started to shrink and the clock's red wedge has slowed, Coach steps into the frame from the right holding up one hand in a calm stop gesture.",
+      "end": "Same scene. The exclamation marks are tiny, the clock is calm and its wedge is faint, Coach stands beside Mia with his hand raised, Mia has relaxed her shoulders.",
+      "motion_a": "The exclamation marks shrink and the clock slows as Coach steps in with a calm stop gesture.",
+      "motion_b": "The clock's red wedge fades as Mia relaxes her shoulders beside Coach."
+    },
+    {
+      "id": "scene3_shot1",
+      "title": "S3: Pause and breathe",
+      "start": "Blush pink background with scattered hand-drawn doodle shapes. Mia sits at the desk with the laptop, tense, the faded envelope icon floating small above the screen.",
+      "middle": "Same pink background. Mia has closed her eyes and places a hand on her chest taking a slow breath, soft teal circle doodles ripple outward from her, the envelope icon shrinks.",
+      "end": "Same scene. Mia opens her eyes with a calm smile, the teal ripples fill the background, the envelope icon is now tiny and gray.",
+      "motion_a": "Mia closes her eyes, places a hand on her chest and breathes slowly while teal ripples spread out.",
+      "motion_b": "She opens her eyes calmly as the envelope icon shrinks to a tiny gray shape."
+    },
+    {
+      "id": "scene3_shot2",
+      "title": "S3: Verify another way",
+      "start": "Deep teal background with a light halftone fade at the edges. Mia holds a smartphone in one hand, the laptop with the small envelope icon sits behind her, Coach appears small in a cream circle at the top right.",
+      "middle": "Same teal background. A speech bubble with a padlock icon floats between the phone and the Coach circle, Mia raises the phone to her ear, Coach waves in his circle.",
+      "end": "Same scene. A teal shield with a check mark appears inside the speech bubble, Mia smiles at the phone, Coach in the circle gives a thumbs-up.",
+      "motion_a": "Mia raises the phone to her ear and a padlock speech bubble appears as Coach waves.",
+      "motion_b": "A teal shield with a check mark appears and Coach gives a thumbs-up."
+    },
+    {
+      "id": "scene3_shot3",
+      "title": "S3: Don't click",
+      "start": "Solid Vox yellow background. The laptop at the center with the chain-link icon on screen, the cursor arrow just above it, Phisher at the right holding his taut fishing rod and grinning.",
+      "middle": "Same yellow background. The cursor arrow moves away from the chain-link icon toward a corner of the screen, Phisher's grin droops and his rod slackens.",
+      "end": "Same scene. The cursor is at the far corner of the screen, the link icon fades, Phisher slumps with an empty hook and a small gray cloud doodle over him.",
+      "motion_a": "The cursor steers away from the link while Phisher's grin droops and his rod slackens.",
+      "motion_b": "The link fades and Phisher slumps with an empty hook under a small gray cloud."
+    },
+    {
+      "id": "scene4_shot1",
+      "title": "S4: Hit report",
+      "start": "Sky blue background with torn cream paper strips at the bottom. A laptop screen filling the frame with the envelope icon in the middle and a toolbar at the top with a teal shield button, Mia's hand holds the mouse.",
+      "middle": "Same background. The cursor moves to the teal shield button and it glows, the envelope icon lifts slightly as if ready to leave.",
+      "end": "Same scene. The envelope flies off the screen toward a trash bin with a teal shield that has appeared at the bottom right, a small teal check mark pops up.",
+      "motion_a": "The cursor moves to the teal shield button, which glows, and the envelope lifts up.",
+      "motion_b": "The envelope flies into a shield-marked bin and a teal check mark pops up."
+    },
+    {
+      "id": "scene4_shot2",
+      "title": "S4: The security team",
+      "start": "Cream paper background with faint halftone dots. Coach stands at the left wearing his teal shield badge, a glass box glows at the center, a suspicious envelope icon drops into the box from the top.",
+      "middle": "Same background. The envelope sits inside the glowing glass box, Coach holds the magnifying glass up to it and leans in, a small gear doodle spins above.",
+      "end": "Same scene. A fish icon is spotted inside the envelope under the lens, Coach nods firmly, a big teal shield stamp appears over the glass box.",
+      "motion_a": "An envelope drops into a glowing glass box and Coach leans in with the magnifying glass.",
+      "motion_b": "A fish icon is revealed under the lens and Coach nods as a teal shield stamp lands on the box."
+    },
+    {
+      "id": "scene4_shot3",
+      "title": "S4: Protecting everyone",
+      "start": "Deep teal background with a light halftone fade at the edges. A row of four simple laptops side by side, each with a tiny envelope icon on screen, a larger teal shield above the row.",
+      "middle": "Same teal background. The envelope icons on the left two laptops dissolve into dots, teal check marks appear on those screens, the shield above begins to glow.",
+      "end": "Same scene. All four laptops show teal check marks, no envelopes remain, the shield above the row glows brightly with small star doodles around it.",
+      "motion_a": "The envelope icons on the first laptops dissolve into dots and teal check marks appear.",
+      "motion_b": "The check marks spread across all four laptops as the shield glows with stars."
+    },
+    {
+      "id": "scene5_shot1",
+      "title": "S5: Strong passwords",
+      "start": "Cream paper background with faint halftone dots. A large open padlock at the center, Mia stands beside it holding a key, a row of empty dot placeholders floats above the lock.",
+      "middle": "Same background. The row of dots above the lock is filling up into a long chain of colored dots, Mia holds the key out and smiles.",
+      "end": "Same scene. The long chain of dots is complete, the padlock has snapped shut with a small star burst, Mia gives a small fist pump.",
+      "motion_a": "A row of dots above the padlock fills into a long colorful chain as Mia holds out the key.",
+      "motion_b": "The padlock snaps shut with a star burst and Mia gives a small fist pump."
+    },
+    {
+      "id": "scene5_shot2",
+      "title": "S5: Two-step check",
+      "start": "Sky blue background with torn cream paper strips at the bottom. A laptop at the left and a smartphone at the right, a dotted line connecting them, a teal shield floating between them.",
+      "middle": "Same background. A row of code dots appears on the phone and travels along the dotted line toward the laptop, the shield begins to glow.",
+      "end": "Same scene. The code dots arrive on the laptop screen, a teal check mark appears on it, the shield is bright and a small star burst surrounds it.",
+      "motion_a": "Code dots appear on the phone and travel along the dotted line toward the laptop.",
+      "motion_b": "The dots arrive, a teal check mark appears on the laptop and the shield bursts with stars."
+    },
+    {
+      "id": "scene5_shot3",
+      "title": "S5: Safe and confident",
+      "start": "Solid Vox yellow background. Mia relaxes at her desk with the laptop and a steaming mug, a teal shield floats above the laptop, Coach stands at the right.",
+      "middle": "Same yellow background. Phisher swims away at the far left of the frame with a snapped fishing line trailing, Mia sips from her mug.",
+      "end": "Same scene. Phisher is a tiny dot far at the left, Coach gives a thumbs-up, Mia smiles at the viewer, the teal shield sparkles above the laptop.",
+      "motion_a": "Phisher swims away with a snapped line while Mia sips from her mug.",
+      "motion_b": "Phisher shrinks into the distance as Coach gives a thumbs-up and the shield sparkles."
+    }
+  ]
+}
