@@ -17,7 +17,9 @@ defaults to a free preview that returns the plan the script prints.
     POST /frame-slice/projects/{id}/sheet       stage 'sheet'    (optional style/asset reference page)
     POST /frame-slice/projects/{id}/frames      stage 'frames'   (OpenAI image API, paid with execute)
     POST /frame-slice/projects/{id}/render      stage 'render'   (MiniMax H3 FL2VA sd-server, with execute)
-    POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, optional voice + music upload)
+    POST /frame-slice/projects/{id}/voice       stage 'voice'    (ElevenLabs speech-to-speech on the speaking clips, with execute)
+    GET  /frame-slice/voices                    the ElevenLabs voices to choose a character's voice from
+    POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, character voices + optional narration + music)
     GET  /frame-slice/files/{id}/{path}         generated PNG / WebM / MP4
 
 As everywhere in the API: 409 wrong order or busy, 422 bad input, 503 this
@@ -60,7 +62,7 @@ _AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 # generous: the GPU stage is the slow one (two renders per scene, ~12 min each at 768P:
 # a 15-shot storyboard is 6-10 h)
-_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 14 * 3600, "assemble": 15 * 60}
+_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 14 * 3600, "voice": 30 * 60, "assemble": 15 * 60}
 
 router = APIRouter(prefix="/frame-slice", tags=["Frame slice UI"])
 
@@ -97,6 +99,7 @@ def _status(project_id: str, d: Path) -> dict:
             "upload": h3.uploaded(scene),
             "frames": {p: _exists(h3.frame_path(d, sid, p)) for p in h3.scene_frames(scene)},
             "clips": {p: _exists(h3.clip_path(d, sid, p)) for p, _, _ in h3.scene_halves(scene)},
+            "voices": {p: _exists(h3.voice_path(d, sid, p)) for p in h3.speaking_halves(scene)},
         })
     return {
         "project_id": project_id,
@@ -105,6 +108,8 @@ def _status(project_id: str, d: Path) -> dict:
         "scenes": scenes,
         "frames_done": sum(all(s["frames"].values()) for s in scenes),
         "clips_done": sum(all(s["clips"].values()) for s in scenes),
+        "voices_done": sum(v for s in scenes for v in s["voices"].values()),
+        "voices_total": sum(len(s["voices"]) for s in scenes),
         "final": _exists(d / "final" / "video.mp4"),
         "has_voice": any((d / "inputs").glob("voice.*")),
         "has_music": any((d / "inputs").glob("music.*")),
@@ -120,6 +125,16 @@ def _openai_key_configured() -> bool:
     except ImportError:
         return False
     return bool(env.get("HEYHI_OPENAI_API_KEY") or env.get("OPENAI_API_KEY"))
+
+
+def _elevenlabs_key_configured() -> bool:
+    if os.getenv("HEYHI_ELEVENLABS_API_KEY"):
+        return True
+    try:
+        from dotenv import dotenv_values
+        return bool(dotenv_values(REPO_ROOT / ".env").get("HEYHI_ELEVENLABS_API_KEY"))
+    except ImportError:
+        return False
 
 
 def _h3_server_reachable() -> bool:
@@ -143,6 +158,7 @@ def _local_runner_usable() -> bool:
 def _capabilities() -> dict:
     return {
         "image_api_key": _openai_key_configured(),
+        "voice_api_key": _elevenlabs_key_configured(),
         "gpu_render": _h3_server_reachable() or _local_runner_usable(),
         "ffmpeg": shutil.which("ffmpeg") is not None,
     }
@@ -188,6 +204,9 @@ def _require(ok: bool, why: str) -> None:
 class ProjectIn(BaseModel):
     style: str = ""
     look: str = "illustrated"        # "illustrated" | "realistic": picks the image/video prompt vocabulary (validated by the loader)
+    language: str = "English"        # the spoken language: named in the speech tag H3 is given
+    format: str = "narrated"         # "narrated" | "presenter" | "dialogue": dialogue speakers address each other, not the camera
+    voices: dict[str, str] = Field(default_factory=dict)   # speaking character -> ElevenLabs voice id
     scenes: list[dict] = Field(min_length=1)
     sheet: dict | None = None        # optional style/asset reference page, see the pipeline guide
 
@@ -203,6 +222,12 @@ class FramesIn(BaseModel):
     scene: list[str] = []
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
     workers: int = Field(default=4, ge=1, le=8)    # scenes generated at the same time
+
+
+class VoiceIn(BaseModel):
+    execute: bool = False
+    scene: list[str] = []
+    clip_seconds: float = Field(default=5.0, ge=1, le=15)
 
 
 class RenderIn(BaseModel):
@@ -381,6 +406,35 @@ def run_render(project_id: str, body: RenderIn) -> dict:
                      [*_scene_args(body.scene), "--seconds", str(body.seconds),
                       "--steps", str(body.steps), "--resolution", body.resolution,
                       "--seed", str(body.seed), *(["--execute"] if body.execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
+@router.get("/voices")
+def list_voices() -> list[dict]:
+    """The ElevenLabs voices a speaking character can be given (id, name, gender, languages)."""
+    _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
+    from dotenv import load_dotenv
+    load_dotenv(REPO_ROOT / ".env")
+    from app.clients.sts_elevenlabs_client import ElevenLabsSTSClient, STSError
+    try:
+        voices = ElevenLabsSTSClient().list_voices()
+    except STSError as exc:
+        raise HTTPException(502, str(exc))
+    return sorted(({k: v[k] for k in ("voice_id", "name", "gender", "languages")} for v in voices),
+                  key=lambda v: (v["name"] or "").lower())
+
+
+@router.post("/projects/{project_id}/voice")
+def run_voice(project_id: str, body: VoiceIn) -> dict:
+    """Stage 'voice': give each speaking clip its character's voice (ElevenLabs speech-to-speech,
+    paid with execute). Needs the clips rendered and a voice chosen per speaking character."""
+    d = _project_dir(project_id)
+    if body.execute:
+        _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
+        _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
+    out = _run_stage(project_id, d, "voice",
+                     [*_scene_args(body.scene), "--clip-seconds", str(body.clip_seconds),
+                      *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 
 

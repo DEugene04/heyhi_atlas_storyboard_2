@@ -147,7 +147,7 @@ function renderRail() {
   }, h("b", {}, s.n), h("span", {}, s.title, h("small", {}, s.sub)))));
   const c = state.caps || state.defaults?.capabilities;
   $("#capList").replaceChildren(...(c ? [
-    ["Image API key", c.image_api_key], ["MiniMax FL2VA server", c.gpu_render], ["ffmpeg", c.ffmpeg],
+    ["Image API key", c.image_api_key], ["ElevenLabs key", c.voice_api_key], ["MiniMax FL2VA server", c.gpu_render], ["ffmpeg", c.ffmpeg],
   ].map(([l, ok]) => h("li", { class: ok ? "" : "no" }, `${ok ? "✓" : "✗"} ${l}`)) : []));
 }
 function renderAll() {
@@ -177,6 +177,7 @@ function stage1() {
       h("div", { class: "input-action" }, picker,
         h("button", { class: "button secondary", onclick: () => picker.value && setProject(picker.value) }, "Open")))),
     aiPanel(d),
+    voicePanel(d),
     h("div", { class: "panel" }, h("h3", {}, "New storyboard"),
       h("div", { class: "field" }, h("label", {}, "Style (applied to generated frames and template prompts; may stay empty if every frame and video prompt is yours)"),
         h("textarea", { rows: 3, oninput: e => { d.style = e.target.value; } }, d.style)),
@@ -211,6 +212,7 @@ const hasContent = d => d.scenes.some(sc => (sc.start || sc.beat || "").trim());
 async function aiStage(stage, d) {
   const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English",
     look: d.look || "illustrated", format: a.format };
+  d.language = base.language; d.format = a.format;   // saved with the project: H3's speech tag and the speakers' gaze depend on them
   const merge = out => out.scenes.forEach(o => { const sc = d.scenes.find(x => x.id === o.id); if (sc) Object.assign(sc, o); });
   if (stage === "script") {
     const out = await post("/ai/script", { ...base, scenes: Number(a.scenes), shots_per_scene: Number(a.shots_per_scene) });
@@ -238,6 +240,35 @@ async function aiRun(stages, d) {
     }
     notice(`${stages.map(s => AI_STAGES[s].label).join(", ")} written. Review and edit below, then save.`);
   });
+}
+// Which ElevenLabs voice each speaking character gets. H3 speaks the line and lip-syncs it; the voice step then
+// converts that audio into this voice (keeping the timing), so a character sounds the same in every shot.
+async function loadVoices() {
+  if (state.voices !== undefined || !state.caps?.voice_api_key && !state.defaults?.capabilities?.voice_api_key) return;
+  state.voices = null;                                   // loading
+  try { state.voices = await api("/voices"); } catch (e) { state.voices = []; state.voicesError = e.message; }
+  renderAll();
+}
+const speakers = d => [...new Set(d.scenes.filter(sc => sc.kind === "speaking" && (sc.voice || "").trim() && sc.voice !== "narrator").map(sc => sc.voice.trim()))];
+function voicePanel(d) {
+  const names = speakers(d);
+  if (!names.length) return null;
+  loadVoices();
+  d.voices ??= {};
+  const row = name => {
+    const choose = id => { if (id) d.voices[name] = id; else delete d.voices[name]; };
+    const control = Array.isArray(state.voices) && state.voices.length
+      ? h("select", { onchange: e => choose(e.target.value) }, h("option", { value: "" }, "Choose a voice…"),
+          ...state.voices.map(v => h("option", { value: v.voice_id, selected: d.voices[name] === v.voice_id },
+            `${v.name} · ${v.gender}${v.languages?.length ? " · " + v.languages.join(", ") : ""}`)),
+          d.voices[name] && !state.voices.some(v => v.voice_id === d.voices[name]) && h("option", { value: d.voices[name], selected: true }, d.voices[name]))
+      : h("input", { value: d.voices[name] || "", placeholder: "ElevenLabs voice id", oninput: e => choose(e.target.value.trim()) });
+    return h("div", { class: "field" }, h("label", {}, `Voice for ${name}`), control);
+  };
+  return h("div", { class: "panel" }, h("h3", {}, "Character voices"),
+    h("p", { class: "muted" }, "Each speaking character gets one ElevenLabs voice, used in every shot they speak. " +
+      (state.voices === null ? "Loading your voices…" : state.voicesError ? `Voice list unavailable (${state.voicesError}); paste a voice id instead.` : "")),
+    h("div", { class: "form-grid" }, ...names.map(row)));
 }
 function aiPanel(d) {
   const a = state.ai;
@@ -318,6 +349,7 @@ function cleanDraft() {
     if (!sc.voice || sc.voice === "narrator") delete sc.voice;
   });
   d.style = (d.style || "").trim();
+  if (d.voices && !Object.keys(d.voices).length) delete d.voices;
   delete d.cast;                                   // authoring helper only: the sheet's characters carry it on
   return d;
 }
@@ -500,12 +532,28 @@ function stage4() {
     });
   };
   const s = state.status;
+  const doVoice = async execute => {
+    if (execute && !await confirmAction(`Convert ${s.voices_total - s.voices_done} speaking clip(s) into their characters' voices with ElevenLabs?\nThis spends credits. Clips that already have a voice are kept.`, "Convert")) return;
+    return run(execute ? "Converting voices" : "Planning voices", "H3's audio is converted clip by clip…", async () => {
+      const out = await post(`/projects/${state.id}/voice`, { execute, clip_seconds: Number($("#aClip")?.value || 5) });
+      state.log = out.log; state.bust = Date.now();
+    });
+  };
+  const voicePanel4 = s.voices_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Character voices"),
+    h("p", { class: "muted" }, "H3 speaks each line and lip-syncs it in its own voice. This step converts that audio into the character's chosen voice (same timing, so the lips still match) before assembly. Choose the voices in step 1."),
+    h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Speaking clips with their voice"), h("strong", {}, `${s.voices_done} / ${s.voices_total}`))),
+    h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free. Converting calls ElevenLabs once per speaking clip."),
+      h("div", { class: "actions" },
+        h("button", { class: "button secondary", disabled: state.working, onclick: () => doVoice(false) }, "Preview plan"),
+        h("button", { class: "button primary", disabled: state.working || s.voices_done === s.voices_total || s.clips_done === 0 || !state.caps.voice_api_key || !state.caps.ffmpeg,
+          title: state.caps.voice_api_key ? "" : "no ElevenLabs key on this machine", onclick: () => doVoice(true) }, "Convert voices (paid)"))), logBox());
   root.replaceChildren(
-    head(4, "Assemble", "Trims every clip, joins them with simple cuts, drops H3's own audio and lays your narration and music over it. No subtitles or transitions yet."),
+    head(4, "Assemble", "Trims every clip, joins them with simple cuts, drops H3's own audio and lays the character voices, your narration and music over it. No subtitles or transitions yet."),
+    voicePanel4,
     s.clips_done < s.scenes.length && h("div", { class: "callout" }, "Not every scene has both clips yet; assembly needs all of them."),
     h("div", { class: "panel" }, h("div", { class: "form-grid" },
       h("div", { class: "field" }, h("label", {}, `Narration (.mp3 .wav .m4a)${s.has_voice ? " — one is saved; choose a file to replace it" : ""}`), h("input", { id: "aVoice", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
-      h("div", { class: "field" }, h("label", {}, `Music, needs narration${s.has_music ? " — one is saved" : ""}`), h("input", { id: "aMusic", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
+      h("div", { class: "field" }, h("label", {}, `Music, needs narration or voiced speaking clips${s.has_music ? " — one is saved" : ""}`), h("input", { id: "aMusic", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
       h("div", { class: "field" }, h("label", {}, "Seconds each clip was rendered at"), h("input", { id: "aSeconds", type: "number", step: 0.5, value: 5 })),
       h("div", { class: "field" }, h("label", {}, "Trim each clip to (seconds)"), h("input", { id: "aClip", type: "number", step: 0.5, value: 5 })),
       h("div", { class: "field" }, h("label", {}, "Music volume (0–1)"), h("input", { id: "aVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.1 })),
@@ -527,12 +575,12 @@ function stage5() {
     h("div", { class: "panel" }, h("ul", { class: "gap-list" },
       h("li", {}, h("b", {}, "Storyboard authoring: "), "scene descriptions, motions and style are typed by hand. A Director step (Gemini) should produce this JSON from the source text and config."),
       h("li", {}, h("b", {}, "User config: "), "no language, audience, depth, objective or source upload; the script has no notion of them."),
-      h("li", {}, h("b", {}, "Characters and voices: "), "no character library or voice selection; narration and music are files you bring."),
+      h("li", {}, h("b", {}, "Characters and voices: "), "characters are generated from text (no library or photo upload yet). Speaking characters get an ElevenLabs voice here; the narrator's voice and music are still files you bring."),
       h("li", {}, h("b", {}, "Frame fixes: "), "a bad frame can be replaced by uploading your own image, but there is no “regenerate this one frame” button and no style-reference upload."),
       h("li", {}, h("b", {}, "GPU render: "), "renders go to the FL2VA sd-server through the Atlas H3 client (the old local sd-cli path remains in the script as a fallback). Not yet shared with the Studio scene pipeline."),
       h("li", {}, h("b", {}, "Long jobs: "), "requests block until a stage ends, with no per-frame or per-clip progress; refresh shows results but not “still running” beyond the busy lock."),
       h("li", {}, h("b", {}, "Cost tracking: "), "image calls are not written to the Atlas cost log."),
-      h("li", {}, h("b", {}, "Narration, subtitles, music, transitions: "), "not generated here (no TTS, Lyria or Atlas renderer layers); assembly is plain cuts."),
+      h("li", {}, h("b", {}, "Narrator voice-over, subtitles, music, transitions: "), "the narrator's lines are written but not voiced here (no TTS, Lyria or Atlas renderer layers); assembly is plain cuts. A narration file you upload plays over the whole video, including speaking clips, so it should be silent there."),
       h("li", {}, h("b", {}, "Fixed timing: "), "every half-scene is a flat 5 s regardless of the narration."))));
 }
 

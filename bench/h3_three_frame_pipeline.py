@@ -51,6 +51,7 @@ LOOK_TEXT = {
         "scene_noun": "educational animation scene",
         "video_noun": "One continuous animated educational illustration. ",
         "video_keep": "Preserve identities, layout and palette. ",
+        "take_noun": "One continuous animated take",
     },
     "realistic": {
         "art_rules": (
@@ -74,6 +75,7 @@ LOOK_TEXT = {
         "scene_noun": "video scene",
         "video_noun": "One continuous realistic video shot. ",
         "video_keep": "Preserve identities, faces, clothing, layout and lighting. ",
+        "take_noun": "One continuous realistic take",
     },
 }
 ART_RULES = LOOK_TEXT["illustrated"]["art_rules"]
@@ -104,6 +106,8 @@ SHEET_LISTS = ("characters", "props", "backgrounds")
 
 
 PHASES = ("start", "middle", "end")
+KINDS = ("action", "visual", "speaking")
+NARRATOR = "narrator"
 
 
 def scene_frames(scene: dict) -> tuple[str, ...]:
@@ -136,6 +140,8 @@ def uses_style(scene: dict) -> bool:
 def validate_scene(scene: dict) -> None:
     sid = scene["id"]
     shape = scene.get("shape")
+    if scene.get("kind", "action") not in KINDS:
+        raise ValueError(f"Scene {sid}: 'kind' must be one of {', '.join(KINDS)}")
     if shape not in (None, "pair"):
         raise ValueError(f"Scene {sid}: 'shape' can only be 'pair'")
     frames = scene_frames(scene)
@@ -445,10 +451,55 @@ def review_frames(data: dict, out: Path) -> None:
     print(target)
 
 
+def is_speaking(scene: dict) -> bool:
+    """A character on screen says the scene's lines (H3 lip-syncs them; the voice step re-voices them)."""
+    return scene.get("kind") == "speaking"
+
+
+def spoken_line(scene: dict, phase: str) -> str:
+    return (scene.get(f"line_{phase}") or "").strip()
+
+
+def voice_path(out: Path, sid: str, phase: str) -> Path:
+    return out / "voice" / f"{sid}_{phase}.wav"
+
+
+def speaking_halves(scene: dict) -> list[str]:
+    return [phase for phase, _, _ in scene_halves(scene) if is_speaking(scene)]
+
+
+def speaking_prompt(data: dict, scene: dict, phase: str) -> str:
+    """The prompt for a half in which a character speaks, in the form H3's speech tag expects
+    (the same one the PDF review flow uses): the action, a locked camera, and the line inside
+    <d> tags. Proven on the GPU box: the line is spoken word for word, the mouth moves, and the
+    clip still lands on the last frame."""
+    line = spoken_line(scene, phase).replace('"', "'")
+    if not line:
+        raise ValueError(f"Scene {scene['id']} is speaking but has no line_{phase}: write its lines first")
+    speaker = (scene.get("voice") or "").strip()
+    if not speaker or speaker == NARRATOR:
+        raise ValueError(f"Scene {scene['id']} is speaking but has no speaking character in 'voice'")
+    sys.path.insert(0, str(ROOT))
+    from app.utils.presenter_prompt import language_name
+    language = language_name(data.get("language"))
+    tag = "en" if language == "English" else language
+    motion = scene["motion_a" if phase == "a" else "motion_b"]
+    to = "to the person they are facing" if data.get("format") == "dialogue" else "to camera"
+    return (
+        f"integrated_multimodal_description: [Shot 1] {look_text(data)['take_noun']} starting from the first frame "
+        f"and ending on the last frame. {motion} The camera is locked and static. The room, its colors and "
+        f"lighting stay exactly the same. (S1) {speaker} speaks {to} in calm, measured, clear {language} with "
+        f"natural lip-sync and small facial movements: <d>[{tag}] {line}</d> After the line ends, the lips stay "
+        f"closed.\n\noverall_soundscape: Quiet, clean room tone.\n\nnon_diegetic_music: N/A"
+    )
+
+
 def video_prompt(data: dict, scene: dict, phase: str) -> str:
     custom = scene.get(f"video_prompt_{phase}")
     if custom:
         return custom.strip()          # your own prompt, sent exactly as written
+    if is_speaking(scene):
+        return speaking_prompt(data, scene, phase)
     motion = scene["motion_a" if phase == "a" else "motion_b"]
     return (
         "subject_definitions:\n<Picture 1> is the supplied opening frame. "
@@ -553,6 +604,71 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
         print("Preview only. Add --execute to render.")
 
 
+def make_sts_client():
+    sys.path.insert(0, str(ROOT))
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+    from app.clients.sts_elevenlabs_client import ElevenLabsSTSClient, STSError
+    try:
+        return ElevenLabsSTSClient()
+    except STSError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def voice_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, sts=None) -> None:
+    """Give every speaking half its character's voice, keeping H3's own timing.
+
+    H3 speaks the line and lip-syncs it, in whatever voice it likes. For each speaking clip:
+    take its audio, mute the stray fragment H3 sometimes emits before the line, convert it with
+    ElevenLabs speech-to-speech into the character's voice (timing, emotion and pronunciation are
+    kept, so the lips still match), and save it as voice/<scene>_<half>.wav, exactly --clip-seconds
+    long. The video is never trimmed here, so every clip still ends on its approved last frame.
+    Assemble lays these over the clips. Existing voice files are kept (resumable)."""
+    sys.path.insert(0, str(ROOT))
+    from app.utils.ffmpeg_utils import extract_audio, mute_leading_blip, run_ffmpeg
+    voices = data.get("voices") or {}
+    todo = [(scene, phase) for scene in scenes for phase in speaking_halves(scene)]
+    missing = sorted({scene["voice"] for scene, _ in todo if not voices.get(scene["voice"])})
+    if missing:
+        raise ValueError("No ElevenLabs voice chosen for: " + ", ".join(missing))
+    for scene, phase in todo:
+        if not spoken_line(scene, phase):
+            raise ValueError(f"Scene {scene['id']} is speaking but has no line_{phase}")
+    pending = [(sc, ph) for sc, ph in todo if not _rendered(voice_path(out, sc["id"], ph))]
+    for scene, phase in pending:
+        clip = clip_path(out, scene["id"], phase)
+        print(f"Voice plan: {scene['id']} {phase}: {scene['voice']} ({voices[scene['voice']]}) <- {clip.name}")
+        if args.execute and not clip.is_file():
+            raise FileNotFoundError(f"Render the clip first: {clip}")
+    if not todo:
+        print("No speaking scenes selected.")
+        return
+    if not pending:
+        print("All selected voices already exist; no ElevenLabs calls needed.")
+        return
+    if not args.execute:
+        print("Preview only. Add --execute to convert the voices.")
+        return
+    import tempfile
+    sts = sts or make_sts_client()
+    for scene, phase in pending:
+        target = voice_path(out, scene["id"], phase)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw, clean, converted = (Path(tmp) / n for n in ("raw.wav", "clean.wav", "converted.wav"))
+            extract_audio(clip_path(out, scene["id"], phase), raw, sample_rate=24000)
+            muted = mute_leading_blip(raw, clean)
+            converted.write_bytes(sts.convert(clean, voices[scene["voice"]]))
+            # exactly one timeline slot long: pad a short take with silence, cut a long one
+            run_ffmpeg(["-i", converted, "-af", "apad", "-t", f"{args.clip_seconds:g}", "-ac", "1",
+                        "-ar", "24000", target], expect=target, label="voice fit")
+        note = f" (muted a {muted:.2f}s stray sound at the start)" if muted else ""
+        print(f"Saved {target}{note}", flush=True)
+
+
 def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     if not 0 < args.clip_seconds <= args.seconds:
         raise ValueError("--clip-seconds must be positive and no longer than --seconds")
@@ -568,6 +684,10 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
         raise FileExistsError(f"Output exists; move it before reassembling: {output}")
     inputs = [item for path in clips for item in ("-i", str(path))]
     total_seconds = args.clip_seconds * len(clips)
+    # Converted character voices (voice stage), one per speaking half, placed at their clip's start.
+    placed = [(i, voice_path(out, scene["id"], phase))
+              for i, (scene, phase) in enumerate((sc, ph) for sc in data["scenes"] for ph, _, _ in scene_halves(sc))
+              if is_speaking(scene) and _rendered(voice_path(out, scene["id"], phase))]
     filters = [f"[{i}:v]trim=duration={args.clip_seconds},setpts=PTS-STARTPTS,"
                f"fps=24,scale=1280:720:flags=lanczos,format=yuv420p[v{i}]"
                for i in range(len(clips))]
@@ -580,20 +700,43 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
         raise FileNotFoundError(voice)
     if music and not music.is_file():
         raise FileNotFoundError(music)
-    if music and not voice:
-        raise ValueError("Music requires --voice so the final audio has a defined length")
+    if music and not voice and not placed:
+        raise ValueError("Music requires --voice or voiced speaking scenes so the final audio has a defined length")
+    next_input = len(clips)
+    speech = []                                   # labels of the speech tracks to mix
     if voice:
         command += ["-i", str(voice)]
-        voice_idx = len(clips)
+        filters.append(f"[{next_input}:a]aresample=48000,volume=1[voice]")
+        speech.append("[voice]")
+        next_input += 1
+    chars = []
+    for i, path in placed:
+        command += ["-i", str(path)]
+        ms = round(i * args.clip_seconds * 1000)
+        fade = max(args.clip_seconds - 0.06, 0)
+        filters.append(f"[{next_input}:a]atrim=duration={args.clip_seconds:g},afade=t=out:st={fade:g}:d=0.06,"
+                       f"aresample=48000,adelay={ms}|{ms}[cv{i}]")
+        chars.append(f"[cv{i}]")
+        next_input += 1
+    if chars:
+        if len(chars) > 1:
+            filters.append("".join(chars) + f"amix=inputs={len(chars)}:normalize=0:duration=longest[chars]")
+            speech.append("[chars]")
+        else:
+            speech.append(chars[0])
+    has_audio = bool(speech)
+    if has_audio:
+        if len(speech) > 1:
+            filters.append("".join(speech) + "amix=inputs=2:normalize=0:duration=longest[speech]")
+            speech = ["[speech]"]
         if music:
             command += ["-stream_loop", "-1", "-t", str(total_seconds), "-i", str(music)]
-            filters.append(f"[{voice_idx}:a]aresample=48000,volume=1[voice]")
-            filters.append(f"[{voice_idx+1}:a]aresample=48000,volume={args.music_volume}[music]")
-            filters.append("[voice][music]amix=inputs=2:duration=first:normalize=0,apad[aout]")
+            filters.append(f"[{next_input}:a]aresample=48000,volume={args.music_volume}[music]")
+            filters.append(f"{speech[0]}[music]amix=inputs=2:duration=first:normalize=0,apad[aout]")
         else:
-            filters.append(f"[{voice_idx}:a]apad[aout]")
+            filters.append(f"{speech[0]}apad[aout]")
     command += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
-    if voice:
+    if has_audio:
         command += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
     else:
         command += ["-an"]
@@ -610,7 +753,7 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("validate", "sheet", "frames", "review", "render", "assemble"))
+    parser.add_argument("stage", choices=("validate", "sheet", "frames", "review", "render", "voice", "assemble"))
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--scene", action="append", default=[], help="Process only this scene ID; repeatable")
@@ -651,6 +794,8 @@ def main() -> int:
             review_frames(data, out)
         elif args.stage == "render":
             render_video(args, data, scenes, out)
+        elif args.stage == "voice":
+            voice_clips(args, data, scenes, out)
         else:
             assemble_video(args, data, out)
         return 0

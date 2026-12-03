@@ -280,3 +280,35 @@ def detect_speech_end(path: str | Path, threshold_db: float = -30.0,
     if starts and len(starts) > len(ends):
         return min(int(starts[-1] * 1000), total_ms)
     return total_ms
+
+def mute_leading_blip(in_wav: str | Path, out_wav: str | Path, *, max_blip_s: float = 0.4,
+                      min_gap_s: float = 0.25, threshold_db: float = -35.0) -> float:
+    """Mute a stray sound at the very start of a clip, before the real speech begins.
+
+    H3 sometimes emits a fragment of a syllable in the first fraction of a second, then a
+    short silence, then the line. Left in, a voice converter turns that fragment into a word.
+    The blip is a sound shorter than `max_blip_s` that is followed by at least `min_gap_s` of
+    silence and then more sound; it is muted (the file keeps its length). Clips that start
+    with silence, or whose first sound is real speech, are copied unchanged.
+
+    Returns the number of seconds muted (0.0 when nothing was).
+    """
+    in_wav, out_wav = Path(in_wav), Path(out_wav)
+    if not in_wav.is_file():
+        raise FfmpegError(f"mute_leading_blip: input not found {in_wav}")
+    proc = run_ffmpeg(["-i", in_wav, "-af", f"silencedetect=noise={threshold_db}dB:d={min_gap_s}",
+                       "-f", "null", "-"], flags=("-hide_banner",), check=False)
+    starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[0-9.]+)", proc.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", proc.stderr)]
+    muted = 0.0
+    # silencedetect also reports a silence_end at the end of the file when the silence runs to
+    # it, so "sound follows the gap" means the gap ends before the file does.
+    if (starts and ends and 0.0 < starts[0] <= max_blip_s and ends[0] > starts[0]
+            and ends[0] < get_duration(in_wav) - 0.05):
+        muted = ends[0]
+    if not muted:
+        shutil.copyfile(in_wav, out_wav)
+        return 0.0
+    run_ffmpeg(["-i", in_wav, "-af", f"volume=enable='lt(t,{muted:.3f})':volume=0", out_wav],
+               expect=out_wav, label="mute_leading_blip")
+    return muted
