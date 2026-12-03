@@ -16,7 +16,7 @@ const FIELDS = [["title", "Title (review label only)", 1], ["start", "Start fram
 
 const state = { id: null, manifest: null, status: null, caps: null, defaults: null,
   draft: null, draftFor: null, step: 1, working: false, bust: Date.now(), log: "",
-  ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3 } };
+  ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated" } };
 
 // ------------------------------------------------------------------ helpers
 function h(tag, attrs = {}, ...kids) {
@@ -202,25 +202,28 @@ const AI_STAGES = {
   script: { label: "Script", busy: "Writing the shot list…" },
   style: { label: "Style sheet", busy: "Designing the style and style sheet…" },
   frames: { label: "Frame prompts", busy: "Writing the frame and motion prompts…" },
-  narration: { label: "Narration", busy: "Writing the narration…" },
+  lines: { label: "Lines", busy: "Writing the narration and dialogue…" },
 };
-const aiShots = d => d.scenes.map(({ id, title, beat, motion_a, motion_b }) =>
-  ({ id, title: title || "", beat: beat || "", motion_a: motion_a || "", motion_b: motion_b || "" }));
+const aiShots = d => d.scenes.map(({ id, title, beat, kind, voice, motion_a, motion_b }) =>
+  ({ id, title: title || "", beat: beat || "", kind: kind || "action", voice: voice || "narrator",
+     motion_a: motion_a || "", motion_b: motion_b || "" }));
 const hasContent = d => d.scenes.some(sc => (sc.start || sc.beat || "").trim());
 async function aiStage(stage, d) {
-  const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English" };
+  const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English",
+    look: d.look || "illustrated", format: a.format };
   const merge = out => out.scenes.forEach(o => { const sc = d.scenes.find(x => x.id === o.id); if (sc) Object.assign(sc, o); });
   if (stage === "script") {
     const out = await post("/ai/script", { ...base, scenes: Number(a.scenes), shots_per_scene: Number(a.shots_per_scene) });
     d.scenes = out.scenes.map(o => ({ start: "", middle: "", end: "", motion_a: "", motion_b: "", ...o }));
+    d.cast = out.cast;                           // the script's characters; the style stage builds the sheet from them
   } else if (stage === "style") {
-    const out = await post("/ai/style", { ...base, visual_style: a.visual_style, shots: aiShots(d).filter(s => s.beat) });
+    const out = await post("/ai/style", { ...base, visual_style: a.visual_style, cast: d.cast || [], shots: aiShots(d).filter(s => s.beat) });
     d.style = out.style; d.sheet = out.sheet;
   } else if (stage === "frames") {
     if (!d.style || !d.sheet) throw new Error("Write the style sheet first: the frame prompts reuse its characters and props.");
     merge(await post("/ai/frames", { ...base, style: d.style, sheet: d.sheet, shots: aiShots(d) }));
   } else {
-    merge(await post("/ai/narration", { ...base, shots: aiShots(d) }));
+    merge(await post("/ai/lines", { ...base, shots: aiShots(d) }));
   }
 }
 async function aiRun(stages, d) {
@@ -242,19 +245,25 @@ function aiPanel(d) {
     h("textarea", { rows, placeholder: ph, oninput: e => { a[k] = e.target.value; } }, a[k]));
   const input = (k, label, type = "text", extra = {}) => h("div", { class: "field" }, h("label", {}, label),
     h("input", { type, value: a[k], ...extra, oninput: e => { a[k] = e.target.value; } }));
+  const select = (label, value, options, onchange) => h("div", { class: "field" }, h("label", {}, label),
+    h("select", { onchange: e => onchange(e.target.value) }, ...options.map(([v, l]) => h("option", { value: v, selected: v === value }, l))));
   const btn = (stage, hint) => h("button", { class: "button", disabled: state.working, title: hint, onclick: () => aiRun([stage], d) }, AI_STAGES[stage].label);
   return h("div", { class: "panel" }, h("h3", {}, "Describe your video — the AI writes the storyboard"),
-    h("p", { class: "muted" }, "Say what the video is about and what it should explain. GPT writes the script, style sheet, frame prompts and narration below; you review and edit, then save. Nothing is spent on images or the GPU here."),
+    h("p", { class: "muted" }, "Say what the video is about and what it should explain. GPT writes the script, style sheet, frame prompts and spoken lines below; you review and edit, then save. Nothing is spent on images or the GPU here."),
     h("div", { class: "form-grid" },
       text("brief", "What should the video explain?", 4, "e.g. A video for new employees about spotting phishing emails: check the sender, hover over links, don't trust urgency, report it."),
-      input("audience", "Audience (optional)"), input("language", "Narration language"),
+      select("Look", d.look || "illustrated", [["illustrated", "Illustrated (flat collage, icons)"], ["realistic", "Realistic (real people and places)"]],
+        v => { d.look = v; renderAll(); }),
+      select("Who speaks?", a.format, [["narrated", "A narrator only"], ["presenter", "A presenter on screen, plus narration"], ["dialogue", "Characters talking to each other"]],
+        v => { a.format = v; renderAll(); }),
+      input("audience", "Audience (optional)"), input("language", "Spoken language"),
       input("scenes", "Chapters", "number", { min: 1, max: 8 }), input("shots_per_scene", "Shots per chapter (10 s each)", "number", { min: 1, max: 5 }),
-      text("visual_style", "Visual style (optional; Vox-style flat collage when empty)", 2, "e.g. warm watercolor children's book, soft pastel colors")),
+      text("visual_style", "Extra visual direction (optional; each look has a default)", 2, "e.g. warm watercolor children's book, or: bright modern office, natural daylight")),
     h("div", { class: "approval-bar" },
       h("div", { class: "actions" },
         btn("script", "Step 1: the shot list"), btn("style", "Step 2: style and style sheet"),
-        btn("frames", "Step 3: needs the script and style sheet"), btn("narration", "Step 4: needs the frame prompts")),
-      h("button", { class: "button primary", disabled: state.working, onclick: () => aiRun(["script", "style", "frames", "narration"], d) }, "Generate everything")));
+        btn("frames", "Step 3: needs the script and style sheet"), btn("lines", "Step 4: needs the frame prompts")),
+      h("button", { class: "button primary", disabled: state.working, onclick: () => aiRun(["script", "style", "frames", "lines"], d) }, "Generate everything")));
 }
 const nextSceneId = (d, prefix = "scene") => {
   let n = d.scenes.length + 1;
@@ -276,8 +285,14 @@ function sceneEditor(d, sc, i) {
       h("div", { class: "field" }, h("label", {}, "Id (letters, digits, _ -)"), h("input", { value: sc.id, oninput: e => { sc.id = e.target.value.trim(); } })),
       field("title", "Title (review label only)", 1),
       field("beat", "Script: what this shot teaches and shows (written by the AI; used to write the frames and narration)", 2),
-      field("narration_a", "Narration, first half (spoken over start → middle)", 2),
-      field("narration_b", "Narration, second half (spoken over middle → end)", 2),
+      h("div", { class: "field" }, h("label", {}, "Shot kind"),
+        h("select", { onchange: e => { sc.kind = e.target.value; if (sc.kind !== "speaking") sc.voice = "narrator"; renderAll(); } },
+          ...[["action", "Action (narrator speaks)"], ["visual", "Visual (narrator speaks)"], ["speaking", "Speaking (a character speaks on screen)"]]
+            .map(([v, l]) => h("option", { value: v, selected: (sc.kind || "action") === v }, l)))),
+      h("div", { class: "field" }, h("label", {}, "Voice (narrator, or the speaking character's name)"),
+        h("input", { value: sc.voice || "narrator", oninput: e => { sc.voice = e.target.value.trim(); } })),
+      field("line_a", "Line, first half (spoken over start → middle)", 2),
+      field("line_b", "Line, second half (spoken over middle → end)", 2),
       h("div", { class: "field span-2" },
         h("label", { class: "muted" }, h("input", { type: "checkbox", checked: pair, style: "width:auto;margin-right:8px",
           onchange: e => { if (e.target.checked) { sc.shape = "pair"; sc.upload = ["start", "end"]; } else { delete sc.shape; } renderAll(); } }),
@@ -298,9 +313,12 @@ function cleanDraft() {
     if (!sc.upload || !sc.upload.length) delete sc.upload;
     if (sc.shape === "pair") for (const k of ["middle", "motion_a", "motion_b", "video_prompt_b"]) delete sc[k];
     else delete sc.shape;
-    for (const k of ["title", "start", "middle", "end", "motion_a", "motion_b", "beat", "narration_a", "narration_b"]) if (sc[k] === "") delete sc[k];
+    for (const k of ["title", "start", "middle", "end", "motion_a", "motion_b", "beat", "line_a", "line_b"]) if (sc[k] === "") delete sc[k];
+    if (sc.kind === "action") delete sc.kind;           // the default
+    if (!sc.voice || sc.voice === "narrator") delete sc.voice;
   });
   d.style = (d.style || "").trim();
+  delete d.cast;                                   // authoring helper only: the sheet's characters carry it on
   return d;
 }
 async function updateProject() {

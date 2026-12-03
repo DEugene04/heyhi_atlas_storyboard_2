@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import frame_slice_ai as ai
+from bench import h3_three_frame_pipeline as h3
 
 BRIEF = {"brief": "Explain how compound interest rewards saving early.", "audience": "new graduates"}
 SHEET = {"palette": "cream #F4EDE0", "characters": ["Ava, a young woman"], "props": ["a plant pot"],
@@ -41,9 +42,19 @@ def api(monkeypatch):
     return c, use
 
 
-def _chapters(n, k):
-    return {"chapters": [{"name": f"c{i}", "shots": [{"title": f"Shot {i}.{j}", "beat": f"Idea {i}.{j}. Shows a coin."}
-                                                      for j in range(1, k + 1)]} for i in range(1, n + 1)]}
+CAST = [{"name": "Ava", "role": "the saver"}, {"name": "Leo", "role": "the late starter"}]
+
+
+def _chapters(n, k, kinds=None, cast=CAST):
+    """A script answer. `kinds` is a list of (kind, speaker) per shot, in order; default all action."""
+    kinds = list(kinds or [])
+    shots = iter(kinds + [("action", "")] * (n * k))
+
+    def shot(i, j):
+        kind, speaker = next(shots)
+        return {"title": f"Shot {i}.{j}", "beat": f"Idea {i}.{j}. Shows a coin.", "kind": kind, "speaker": speaker}
+    return {"cast": cast, "chapters": [{"name": f"c{i}", "shots": [shot(i, j) for j in range(1, k + 1)]}
+                                       for i in range(1, n + 1)]}
 
 
 def test_script_builds_ids_and_titles_from_chapters(api):
@@ -55,6 +66,8 @@ def test_script_builds_ids_and_titles_from_chapters(api):
     assert [s["id"] for s in scenes] == ["scene1_shot1", "scene1_shot2", "scene1_shot3",
                                          "scene2_shot1", "scene2_shot2", "scene2_shot3"]
     assert scenes[3]["title"] == "S2: Shot 2.1" and scenes[0]["beat"].startswith("Idea 1.1")
+    assert all(s["kind"] == "action" and s["voice"] == "narrator" for s in scenes)
+    assert r.json()["cast"] == CAST
     req = fake.calls[0]
     assert req["response_format"]["json_schema"]["strict"] is True
     assert "6 shots, 60 seconds" in req["messages"][1]["content"] and "compound interest" in req["messages"][1]["content"]
@@ -71,7 +84,7 @@ def test_wrong_shape_is_sent_back_once_then_accepted(api):
 
 def test_two_bad_answers_give_502_with_the_problem(api):
     c, use = api
-    use(_chapters(1, 1), "not json at all")
+    use(_chapters(1, 1), "not json at all", _chapters(1, 1))
     r = c.post("/frame-slice/ai/script", json={**BRIEF, "scenes": 2, "shots_per_scene": 2})
     assert r.status_code == 502 and "unusable" in r.json()["detail"]
 
@@ -147,36 +160,36 @@ def test_frames_with_wrong_ids_or_a_middle_that_redescribes_are_retried(api):
     assert "return exactly these ids" in fake.calls[1]["messages"][-1]["content"]
 
 
-def test_narration_enforces_sentence_length(api):
+def test_lines_enforce_sentence_length(api):
     c, use = api
     ok = "Early savings have more years to grow on their own."          # 10 words
     long = "This sentence rambles on for far too many words to fit inside five seconds of speech."
     fake = use({"shots": [{"id": "scene1_shot1", "first": long, "second": ok}]},
                {"shots": [{"id": "scene1_shot1", "first": ok, "second": ok}]})
     body = {**BRIEF, "shots": [_shot(1, motion_a="a", motion_b="b")]}
-    r = c.post("/frame-slice/ai/narration", json=body)
+    r = c.post("/frame-slice/ai/lines", json=body)
     assert r.status_code == 200
-    assert r.json()["scenes"] == [{"id": "scene1_shot1", "narration_a": ok, "narration_b": ok}]
+    assert r.json()["scenes"] == [{"id": "scene1_shot1", "line_a": ok, "line_b": ok}]
     assert "first has 16 words" in fake.calls[1]["messages"][-1]["content"]
 
 
-def test_narration_needs_motion_text(api):
+def test_lines_need_motion_text(api):
     c, use = api
     use()
-    r = c.post("/frame-slice/ai/narration", json={**BRIEF, "shots": [_shot(1)]})
+    r = c.post("/frame-slice/ai/lines", json={**BRIEF, "shots": [_shot(1)]})
     assert r.status_code == 422 and "motion" in r.json()["detail"]
 
 
 def test_ai_fields_survive_saving_a_project(api, tmp_path, monkeypatch):
-    """beat / narration_a / narration_b ride along in the manifest the pipeline loads."""
+    """beat / kind / voice / line_a / line_b ride along in the manifest the pipeline loads."""
     from app import frame_slice
     monkeypatch.setattr(frame_slice, "FS_ROOT", tmp_path)
     c, _ = api
     m = json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
-    m["scenes"][0].update(beat="Idea.", narration_a="One.", narration_b="Two.")
+    m["scenes"][0].update(beat="Idea.", kind="speaking", voice="Mia", line_a="One.", line_b="Two.")
     pid = c.post("/frame-slice/projects", json=m).json()["project_id"]
     sc = c.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]
-    assert sc["beat"] == "Idea." and sc["narration_b"] == "Two."
+    assert sc["beat"] == "Idea." and sc["voice"] == "Mia" and sc["line_b"] == "Two."
 
 
 def test_start_frame_must_contain_every_used_asset_in_the_sheets_words(api):
@@ -216,11 +229,158 @@ def test_sheet_props_must_be_short_and_characters_named(api):
     assert "prop is too long" in msg and "character must start with its name" in msg
 
 
-def test_shipped_worked_example_obeys_its_own_rules():
-    ph = ai._asset_phrases(ai._example()["sheet"])
-    for shot in ai.FRAMES_EXAMPLE:
+@pytest.mark.parametrize("look,sheet", [("illustrated", lambda: ai._example()["sheet"]),
+                                         ("realistic", lambda: ai.REALISTIC_STYLE_EXAMPLE["sheet"])])
+def test_shipped_worked_examples_obey_their_own_rules(look, sheet):
+    sheet = sheet()
+    ph = ai._asset_phrases(sheet)
+    for shot in ai.FRAMES_EXAMPLE[look]:
         assert 1 <= len(shot["uses"]) <= ai.MAX_ASSETS_PER_SHOT
         for key in shot["uses"]:
-            assert ph[key] in ai._norm(shot["start"])
+            assert ph[key] in ai._norm(shot["start"]), (shot["id"], key)
         assert shot["middle"].startswith("Same") and shot["end"].startswith("Same")
-    assert all(ai._words(p) <= ai.PROP_WORDS_MAX for p in ai._example()["sheet"]["props"])
+        if shot["kind"] == "speaking":
+            assert shot["voice"] in shot["uses"]
+        h3.validate_scene({k: shot[k] for k in ("id", "start", "middle", "end", "motion_a", "motion_b")})
+    assert all(ai._words(p) <= ai.PROP_WORDS_MAX for p in sheet["props"])
+    assert len(sheet["characters"]) <= 3
+
+
+def test_realistic_example_mixes_all_three_shot_kinds():
+    assert {s["kind"] for s in ai.FRAMES_EXAMPLE["realistic"]} == {"speaking", "action", "visual"}
+
+
+# ---------------------------------------------------------------- look and format
+def _system(fake):
+    return fake.calls[0]["messages"][0]["content"]
+
+
+def test_look_switches_the_vocabulary_not_the_rules(api):
+    c, use = api
+    ill = use(_chapters(1, 1))
+    c.post("/frame-slice/ai/script", json={**BRIEF, "scenes": 1, "shots_per_scene": 1})
+    real = use(_chapters(1, 1))
+    c.post("/frame-slice/ai/script", json={**BRIEF, "scenes": 1, "shots_per_scene": 1, "look": "realistic"})
+    assert "visual metaphor is welcome" in _system(ill) and "visual metaphor is welcome" not in _system(real)
+    assert "real-world footage" in _system(real) and "real-world footage" not in _system(ill)
+    for f in (ill, real):                                       # the universal rules are in both
+        assert "rigid objects" in _system(f) and "Shot titles are 2 to 5 words" in _system(f)
+
+
+def test_realistic_style_stage_uses_photographic_wording_and_example(api):
+    c, use = api
+    fake = use({"style": "Photoreal.", "sheet": SHEET})
+    r = c.post("/frame-slice/ai/style", json={**BRIEF, "look": "realistic"})
+    assert r.status_code == 200
+    system, user = _system(fake), fake.calls[0]["messages"][1]["content"]
+    assert "photographic look" in system and "halftone" not in system
+    assert "Priya" in user and "photorealistic cinematic" in user and "Vox" not in user
+    assert "Priya" not in ai._style_system("illustrated")
+
+
+def test_realistic_frames_use_the_realistic_example_and_rules(api):
+    c, use = api
+    fake = use({"shots": [_frame(1)]})
+    body = {**BRIEF, "look": "realistic", "style": "s", "sheet": SHEET, "shots": [_shot(1)]}
+    assert c.post("/frame-slice/ai/frames", json=body).status_code == 200
+    assert "Look: realistic" in _system(fake) and "wall-mounted whiteboard" in fake.calls[0]["messages"][1]["content"]
+
+
+def test_narrated_format_forbids_speaking_shots(api):
+    c, use = api
+    bad = _chapters(1, 2, [("speaking", "Ava")])
+    fake = use(bad, bad, _chapters(1, 2))
+    r = c.post("/frame-slice/ai/script", json={**BRIEF, "scenes": 1, "shots_per_scene": 2})
+    assert r.status_code == 200 and "no shot may be speaking" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_presenter_format_needs_one_speaker_and_some_non_speaking_shots(api):
+    c, use = api
+    two = _chapters(2, 2, [("speaking", "Ava"), ("action", ""), ("speaking", "Leo"), ("visual", "")])
+    nospeak = _chapters(2, 2)
+    good = _chapters(2, 2, [("speaking", "Ava"), ("action", ""), ("speaking", "Ava"), ("visual", "")])
+    fake = use(two, nospeak, good)
+    body = {**BRIEF, "format": "presenter", "scenes": 2, "shots_per_scene": 2}
+    r = c.post("/frame-slice/ai/script", json=body)
+    assert r.status_code == 200
+    scenes = r.json()["scenes"]
+    assert [(s["kind"], s["voice"]) for s in scenes] == [("speaking", "Ava"), ("action", "narrator"),
+                                                         ("speaking", "Ava"), ("visual", "narrator")]
+    assert "exactly one character speaks" in fake.calls[1]["messages"][-1]["content"]
+    assert "some shots must be speaking" in fake.calls[2]["messages"][-1]["content"]
+
+
+def test_a_presenter_video_cannot_be_all_talking_head(api):
+    c, use = api
+    allspeak = _chapters(1, 2, [("speaking", "Ava"), ("speaking", "Ava")])
+    fake = use(allspeak, _chapters(1, 2, [("speaking", "Ava"), ("action", "")]))
+    r = c.post("/frame-slice/ai/script", json={**BRIEF, "format": "presenter", "scenes": 1, "shots_per_scene": 2})
+    assert r.status_code == 200
+    assert "too many speaking shots (2 of 2)" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_dialogue_format_needs_two_different_speakers(api):
+    c, use = api
+    one = _chapters(2, 2, [("speaking", "Ava"), ("action", ""), ("speaking", "Ava"), ("visual", "")])
+    two = _chapters(2, 2, [("speaking", "Ava"), ("action", ""), ("speaking", "Leo"), ("visual", "")])
+    fake = use(one, two)
+    r = c.post("/frame-slice/ai/script", json={**BRIEF, "format": "dialogue", "scenes": 2, "shots_per_scene": 2})
+    assert r.status_code == 200
+    assert "at least two different characters" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_a_speaker_must_be_in_the_cast_and_only_speaking_shots_have_one(api):
+    c, use = api
+    ghost = _chapters(1, 2, [("speaking", "Zed"), ("action", "")])
+    chatty = _chapters(1, 2, [("speaking", "Ava"), ("action", "Ava")])
+    fake = use(ghost, chatty, _chapters(1, 2, [("speaking", "Ava"), ("action", "")]))
+    r = c.post("/frame-slice/ai/script", json={**BRIEF, "format": "presenter", "scenes": 1, "shots_per_scene": 2})
+    assert r.status_code == 200
+    assert "'Zed' is not in the cast" in fake.calls[1]["messages"][-1]["content"]
+    assert "speaker must be empty" in fake.calls[2]["messages"][-1]["content"]
+
+
+def test_style_sheet_must_contain_the_cast_by_name(api):
+    c, use = api
+    fake = use({"style": "s", "sheet": SHEET}, {"style": "s", "sheet": {**SHEET, "characters": ["Ava, a young woman", "Leo: a man"]}})
+    body = {**BRIEF, "cast": CAST, "shots": [{"id": "scene1_shot1", "kind": "speaking", "voice": "Leo", "beat": "x"}]}
+    r = c.post("/frame-slice/ai/style", json=body)
+    assert r.status_code == 200 and len(r.json()["sheet"]["characters"]) == 2
+    assert "no character named 'Leo'" in fake.calls[1]["messages"][-1]["content"]
+    assert "- Leo: the late starter" in fake.calls[0]["messages"][1]["content"]
+
+
+def test_a_speaking_shot_needs_its_speaker_on_the_sheet_and_in_uses(api):
+    c, use = api
+    speak = {"id": "scene1_shot1", "title": "t", "beat": "Idea.", "kind": "speaking", "voice": "Zed"}
+    body = {**BRIEF, "style": "s", "sheet": SHEET, "shots": [speak]}
+    r = c.post("/frame-slice/ai/frames", json=body)
+    assert r.status_code == 422 and "Zed" in r.json()["detail"]
+    speak["voice"] = "Ava"
+    only_prop = _frame(1, uses=("a plant pot",), start="Yellow background. A plant pot stands alone.")
+    fake = use({"shots": [only_prop]}, {"shots": [_frame(1)]})
+    assert c.post("/frame-slice/ai/frames", json=body).status_code == 200
+    assert "the speaker 'Ava' must be in `uses`" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_lines_show_the_model_who_speaks_each_shot(api):
+    c, use = api
+    ok = "Early savings have more years to grow on their own."
+    fake = use({"shots": [{"id": "scene1_shot1", "first": ok, "second": ok},
+                          {"id": "scene1_shot2", "first": ok, "second": ok}]})
+    shots = [_shot(1, motion_a="a", motion_b="b", kind="speaking", voice="Ava"), _shot(2, motion_a="a", motion_b="b")]
+    r = c.post("/frame-slice/ai/lines", json={**BRIEF, "format": "dialogue", "shots": shots})
+    assert r.status_code == 200
+    user = fake.calls[0]["messages"][1]["content"]
+    assert '"voice": "Ava"' in user and '"voice": "narrator"' in user and "Daniel" in user   # dialogue example included
+
+
+def test_realistic_look_and_scene_kinds_are_saved_with_the_project(api, tmp_path, monkeypatch):
+    from app import frame_slice
+    monkeypatch.setattr(frame_slice, "FS_ROOT", tmp_path)
+    c, _ = api
+    m = json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
+    pid = c.post("/frame-slice/projects", json={**m, "look": "realistic"}).json()["project_id"]
+    assert c.get(f"/frame-slice/projects/{pid}").json()["manifest"]["look"] == "realistic"
+    r = c.post("/frame-slice/projects", json={**m, "look": "cartoonish"})
+    assert r.status_code == 422 and "look" in r.json()["detail"]

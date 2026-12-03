@@ -187,6 +187,7 @@ def _require(ok: bool, why: str) -> None:
 # ------------------------------------------------------------------ models
 class ProjectIn(BaseModel):
     style: str = ""
+    look: str = "illustrated"        # "illustrated" | "realistic": picks the image/video prompt vocabulary (validated by the loader)
     scenes: list[dict] = Field(min_length=1)
     sheet: dict | None = None        # optional style/asset reference page, see the pipeline guide
 

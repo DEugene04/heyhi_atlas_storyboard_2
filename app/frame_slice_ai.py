@@ -6,15 +6,30 @@ would otherwise type by hand into step 1. Four stages, each one button in the UI
 each stateless (the browser sends the draft it has, gets the new pieces back, and
 merges them into its draft; nothing is saved until the user saves the project):
 
-    POST /frame-slice/ai/script     brief            -> shots (id, title, beat)
-    POST /frame-slice/ai/style      brief + script   -> style text + style sheet
-    POST /frame-slice/ai/frames     + style + sheet  -> start / middle / end / motion per shot
-    POST /frame-slice/ai/narration  + frame prompts  -> two spoken sentences per shot
+    POST /frame-slice/ai/script   brief           -> cast + shots (id, title, beat, kind, voice)
+    POST /frame-slice/ai/style    brief + script  -> style text + style sheet
+    POST /frame-slice/ai/frames   + style + sheet -> start / middle / end / motion per shot
+    POST /frame-slice/ai/lines    + frame prompts -> two spoken lines per shot
 
-Quality comes from three things: the rules below (what makes a shot work for this
-pipeline), the shipped Vox phishing storyboard used as the worked example in every
-prompt, and checks on the model's answer (shape, ids, sentence length) with one
-retry that tells the model what was wrong. Output is also schema-constrained.
+Nothing here is tied to one art style. Two choices from the user shape every prompt:
+
+  look    "illustrated" (flat collage, icons, visual metaphors) or "realistic" (real people,
+          places and objects). It switches the style vocabulary, never the universal rules.
+  format  "narrated" (a narrator speaks over the picture), "presenter" (one character
+          speaks to camera now and then) or "dialogue" (characters speak, cutting between
+          them). It decides which shots are `speaking`.
+
+Every shot has a `kind`:
+  speaking  a character on screen says the lines (`voice` = that character); contained
+            performance, because speech and big movement in one clip is what breaks;
+  action    people or objects do something visible, a narrator speaks over it;
+  visual    the topic itself shown (a product, place, process, an in-scene screen).
+Shots of different kinds are cut between, so the video is not one person talking.
+
+Universal rules (every look): short exact asset names that the frames repeat word for word,
+one rigid design per asset, every asset already in the start frame, contrasting backgrounds.
+Quality also comes from schema-constrained output, checks on the answer, one retry that names
+the problems, and a worked example per look.
 
 503 = no OpenAI key on this machine, 502 = the model call failed or kept returning
 unusable output, 422 = bad input (for example frames requested before a script).
@@ -22,9 +37,10 @@ unusable output, 422 = bad input (for example frames requested before a script).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
-from typing import Callable
+from typing import Callable, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -38,12 +54,15 @@ MODEL = os.environ.get("ATLAS_FRAME_SLICE_LLM", "gpt-5.5")
 REASONING = os.environ.get("ATLAS_FRAME_SLICE_REASONING", "medium")
 EXAMPLE = REPO_ROOT / "bench" / "examples" / "h3_vox_phishing_example.json"
 
-# One shot is two 5 s halves; a spoken sentence must fit inside its half.
-WORDS_MIN, WORDS_MAX = 7, 11
+# One shot is two 5 s halves; a spoken line must fit inside its half. Measured on the GPU box: a 10-word
+# line already fills a whole 5 s clip (speech ends at 5.04 s of 5.17 s), so 10 is the hard ceiling.
+WORDS_MIN, WORDS_MAX = 7, 10
 WORDS_ASK = "8 to 10"
-DEFAULT_STYLE_DIRECTION = (
-    "Vox-style flat editorial mixed-media collage animation: warm cream paper base, thick "
-    "ink-black outlines, flat fills, cutout paper characters, halftone dot shadows, doodle accents")
+NARRATOR = "narrator"
+KINDS = ("speaking", "action", "visual")
+Look = Literal["illustrated", "realistic"]
+Format = Literal["narrated", "presenter", "dialogue"]
+MAX_SPEAKING_SHARE = 0.6            # a presenter/dialogue video is not one person talking
 
 
 # ------------------------------------------------------------------ models
@@ -51,14 +70,23 @@ class Brief(BaseModel):
     brief: str = Field(min_length=10, max_length=4000)   # what the video is about and should explain
     audience: str = Field(default="", max_length=300)
     language: str = Field(default="English", max_length=40)
+    look: Look = "illustrated"
+    format: Format = "narrated"
 
 
 class Shot(BaseModel):
     id: str
     title: str = ""
     beat: str = ""
+    kind: Literal["speaking", "action", "visual"] = "action"
+    voice: str = NARRATOR              # who says the lines: the narrator, or the speaking character
     motion_a: str = ""
     motion_b: str = ""
+
+
+class CastMember(BaseModel):
+    name: str
+    role: str = ""
 
 
 class ScriptIn(Brief):
@@ -67,8 +95,9 @@ class ScriptIn(Brief):
 
 
 class StyleIn(Brief):
-    visual_style: str = Field(default="", max_length=600)  # optional look; Vox collage when empty
+    visual_style: str = Field(default="", max_length=600)  # optional extra direction for the look
     shots: list[Shot] = []                                 # the script, when there is one
+    cast: list[CastMember] = []                            # recurring characters the script defined
 
 
 class FramesIn(Brief):
@@ -77,7 +106,7 @@ class FramesIn(Brief):
     shots: list[Shot] = Field(min_length=1)
 
 
-class NarrationIn(Brief):
+class LinesIn(Brief):
     shots: list[Shot] = Field(min_length=1)
 
 
@@ -95,7 +124,7 @@ def _client():
 def _generate(system: str, user: str, name: str, schema: dict, check: Callable[[dict], dict],
               attempts: int = 2) -> dict:
     """Ask for schema-constrained JSON, run `check` (raises ValueError listing every problem),
-    and on failure ask once more with the problems spelled out."""
+    and on failure ask again with the problems spelled out."""
     import openai
     client = _client()
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -132,7 +161,8 @@ def _arr(item: dict) -> dict:
 
 
 def _brief_block(b: Brief) -> str:
-    lines = [f"Video brief: {b.brief.strip()}", f"Language of the narration: {b.language.strip() or 'English'}"]
+    lines = [f"Video brief: {b.brief.strip()}", f"Language of all spoken lines: {b.language.strip() or 'English'}",
+             f"Look: {b.look}", f"Format: {FORMAT_NAME[b.format]}"]
     if b.audience.strip():
         lines.append(f"Audience: {b.audience.strip()}")
     return "\n".join(lines)
@@ -163,11 +193,15 @@ def _norm(text: str) -> str:
     return re.sub(r"^(a|an|the) ", "", t)
 
 
+def _character_name(text: str) -> str:
+    return re.split(r"[:,]", text, maxsplit=1)[0].strip()
+
+
 def _asset_phrases(sheet: dict) -> dict[str, str]:
     """asset key (what the model lists in `uses`) -> the normalised phrase its start frame must contain."""
     out = {}
     for c in sheet.get("characters", []):
-        name = re.split(r"[:,]", c, maxsplit=1)[0].strip()
+        name = _character_name(c)
         out[name] = _norm(name)
     for p in sheet.get("props", []):
         out[p] = _norm(p)
@@ -176,113 +210,270 @@ def _asset_phrases(sheet: dict) -> dict[str, str]:
 
 def _require_ids(got: list[dict], want: list[str], what: str) -> list[str]:
     ids = [g.get("id") for g in got]
-    problems = []
     if ids != want:
-        problems.append(f"{what}: return exactly these ids in this order: {want}; you returned {ids}")
-    return problems
+        return [f"{what}: return exactly these ids in this order: {want}; you returned {ids}"]
+    return []
 
 
-# ------------------------------------------------------------------ 1. script
-SCRIPT_SYSTEM = """You are the story editor for short animated explainer videos made from illustrated shots.
-Every shot is 10 seconds: a still illustration that animates through one action, with one teaching
-sentence narrated per 5 seconds. Your job is the shot list: what each shot teaches and what the viewer sees.
+# ------------------------------------------------------------------ per-look and per-format wording
+FORMAT_NAME = {
+    "narrated": "narrated (a narrator speaks over every shot; nobody speaks on screen)",
+    "presenter": "presenter (one character speaks to camera in some shots; the other shots show action and visuals)",
+    "dialogue": "dialogue (characters speak to each other, cutting between speakers; other shots show action and visuals)",
+}
+
+FORMAT_RULES = {
+    "narrated": "No shot is `speaking`: every shot is `action` or `visual`, spoken over by the narrator.",
+    "presenter": """Exactly one on-screen speaker (the presenter), who is part of the cast. Some shots are `speaking`: the
+  presenter says the lines to camera. The shots in between are `action` or `visual` and are voiced by the narrator
+  (or just show the presenter doing something). Open with a speaking shot and close with one. Never make every shot
+  speaking: at least 40% of the shots are action or visual, so the video moves.""",
+    "dialogue": """Two or three on-screen speakers, all part of the cast. Speaking shots alternate between speakers like a film
+  conversation (shot, reverse shot); in one speaking shot only ONE character talks, the other may be in frame
+  listening. Their lines answer each other. Between conversational beats cut to an `action` or `visual` shot
+  that shows what is being talked about. At least 40% of the shots are action or visual, so the video moves.""",
+}
+
+KIND_RULES = """Every shot has a kind:
+- speaking: a cast member on screen says the lines. The performance is contained: the speaker stays in place,
+  framed from the waist up, facing the camera (or the other person), with small gestures, nods and expressions.
+  Speech and big movement never happen in the same shot.
+- action: people or objects do something clearly visible that illustrates the idea: walking somewhere, handling or
+  demonstrating something, a process happening. Big, readable movement is welcome here. Voiced by the narrator.
+- visual: the topic itself shown, with or without a person: a product, place, process, diagram-like scene, or a
+  screen or board inside the scene showing a picture. Voiced by the narrator."""
+
+SCRIPT_LOOK = {
+    "illustrated": """- Plan the visuals as simple, readable illustrations: icons, shapes and characters. A visual metaphor is welcome
+  (a clock for pressure, a shield for safety) as long as it keeps one meaning across the video.
+- Illustrations contain no readable text, letters, numbers or logos: ideas are carried by icons, shapes,
+  characters and motion. Never plan a shot that depends on writing.""",
+    "realistic": """- Plan real-world footage: real people, real places and real objects, shown literally. Illustrate an idea by
+  showing the thing itself (the product, the process, the place) or a person doing it, not by symbols or icons.
+- Physical action is encouraged: people walking, handling objects, pointing, demonstrating, working. Keep each
+  shot's action simple enough to happen in 5 seconds.
+- Nothing shows readable text, numbers or logos: screens, boards and papers in the scene stay blank or show a plain
+  colour or an abstract or photographic image. Never plan a shot that depends on writing.""",
+}
+
+SCRIPT_SYSTEM = """You are the story editor for short explainer videos made from a sequence of shots.
+Every shot is 10 seconds: a still image that animates through one action, with one spoken line per 5 seconds.
+Your job is the cast and the shot list: who is in the video, what each shot teaches, and what the viewer sees.
 
 Rules:
-- The video TEACHES. Every shot carries one clear idea, fact or step that serves the brief; the picture is
-  a visual metaphor or demonstration of that idea, never decoration. The narrator explains meaning, the
-  picture shows it.
+- The video TEACHES. Every shot carries one clear idea, fact or step that serves the brief; the picture illustrates
+  that idea, never decorates. Speakers state ideas; they do not describe what is on screen.
 - Shot 1 opens with a hook that makes the viewer care; the last shot closes with a concrete takeaway the
   viewer can act on. In between, ideas build in a logical order and each shot hands over to the next.
 - A chapter (scene) is one topic of the video; its shots go deeper step by step. Chapter order is the arc
   of the whole video.
-- A beat is 2 or 3 sentences: first the idea being taught, then what the illustration shows to carry it
-  (objects, characters, the visible action). Keep visuals simple: at most three things on screen, one clear
-  action, readable at thumbnail size.
+- A beat is 2 or 3 sentences: first the idea being taught, then what the shot shows to carry it (people, objects,
+  the visible action). Keep visuals simple: at most three things on screen, one clear action.
 - Plan the visuals around a few simple, rigid objects that always keep the same shape. Show change by moving,
-  growing, shrinking, tilting, glowing or changing colour - never by turning one object into a different one
-  (a sprout that becomes a tree, a coin that becomes a plant). Metaphors that need an object to transform cannot
-  be drawn consistently.
-- Use a small recurring cast (at most three characters) and a consistent visual language: once an object
-  stands for something (a clock for pressure, a shield for safety), it keeps that meaning in every shot.
-- Illustrations contain no readable text, letters, numbers or logos: ideas are carried by icons, shapes,
-  characters and motion. Never plan a shot that depends on writing.
+  growing, shrinking, tilting, glowing or changing colour - never by turning one object into a different one.
+- The cast is the small set of recurring characters (at most three), each with a one-word name and a one-line role.
+  Anyone who speaks on screen is in the cast. Give a character only when the story needs one.
 - Be accurate. Do not invent statistics or claims the brief does not support.
-- Shot titles are 2 to 5 words, like a slide heading."""
+- Shot titles are 2 to 5 words, like a slide heading.
+"""
+
+
+def _script_system(look: str, fmt: str) -> str:
+    return (SCRIPT_SYSTEM + SCRIPT_LOOK[look] + "\n\n" + KIND_RULES + "\n\nFormat rules:\n  " + FORMAT_RULES[fmt]
+            + "\n\nFor each shot return `kind` and `speaker`: the cast member's name for a speaking shot, \"\" otherwise.")
 
 
 def _script_schema() -> dict:
-    return _obj(chapters=_arr(_obj(name=_STR, shots=_arr(_obj(title=_STR, beat=_STR)))))
+    return _obj(cast=_arr(_obj(name=_STR, role=_STR)),
+                chapters=_arr(_obj(name=_STR, shots=_arr(_obj(
+                    title=_STR, beat=_STR, kind={"type": "string", "enum": list(KINDS)}, speaker=_STR)))))
+
+
+SCRIPT_SAMPLE_REALISTIC = [
+    {"title": "Open with a purpose", "kind": "speaking",
+     "beat": "A meeting needs one clear purpose before it starts. Priya, centered at her desk, says it to camera."},
+    {"title": "Walk to the board", "kind": "action",
+     "beat": "Writing the decision down keeps everyone aligned. Priya crosses the room to a whiteboard and turns to the team."},
+    {"title": "The agenda", "kind": "visual",
+     "beat": "A short agenda keeps the meeting on time. The camera pushes in on a laptop, a mug and notebooks on the desk."},
+]
+
+
+def _script_sample(look: str) -> list[dict]:
+    if look == "realistic":
+        return SCRIPT_SAMPLE_REALISTIC
+    return [{"title": s["title"], "kind": "action", "beat": s["motion_a"] + " " + s["motion_b"]}
+            for s in _example()["scenes"][:3]]
 
 
 @router.post("/script")
 def write_script(body: ScriptIn) -> dict:
-    ex = _example()["scenes"]
-    sample = [{"title": s["title"], "beat": s["motion_a"] + " " + s["motion_b"]} for s in ex[:3]]
+    n = body.scenes * body.shots_per_scene
     user = (f"{_brief_block(body)}\n\nWrite {body.scenes} chapters of exactly {body.shots_per_scene} shots each "
-            f"({body.scenes * body.shots_per_scene} shots, {body.scenes * body.shots_per_scene * 10} seconds in total).\n"
-            "For orientation only, this is the kind of titles and visual action a finished shot list ends up with "
-            f"(a different topic, phishing emails; never reuse its content):\n{json.dumps(sample, indent=1)}")
+            f"({n} shots, {n * 10} seconds in total).\n"
+            "For orientation only, this is the kind of titles, kinds and beats a finished shot list ends up with "
+            f"(a different topic; never reuse its content):\n{json.dumps(_script_sample(body.look), indent=1)}")
 
     def check(data: dict) -> dict:
         chapters, problems = data.get("chapters", []), []
+        cast = [c["name"].strip() for c in data.get("cast", []) if c["name"].strip()]
+        names = {_norm(c) for c in cast}
+        if len(cast) > 3:
+            problems.append("the cast has at most 3 characters")
         if len(chapters) != body.scenes:
             problems.append(f"need exactly {body.scenes} chapters, got {len(chapters)}")
+        speaking = []
         for ci, ch in enumerate(chapters, 1):
             if len(ch["shots"]) != body.shots_per_scene:
                 problems.append(f"chapter {ci} needs exactly {body.shots_per_scene} shots, got {len(ch['shots'])}")
             for si, s in enumerate(ch["shots"], 1):
+                where = f"chapter {ci} shot {si}"
                 if not s["title"].strip() or not s["beat"].strip():
-                    problems.append(f"chapter {ci} shot {si} has an empty title or beat")
+                    problems.append(f"{where} has an empty title or beat")
+                if s["kind"] == "speaking":
+                    speaking.append(s["speaker"].strip())
+                    if _norm(s["speaker"]) not in names:
+                        problems.append(f"{where} is speaking but its speaker {s['speaker']!r} is not in the cast")
+                elif s["speaker"].strip():
+                    problems.append(f"{where} is {s['kind']}: speaker must be empty")
+        total = sum(len(ch["shots"]) for ch in chapters)
+        if body.format == "narrated" and speaking:
+            problems.append("format is narrated: no shot may be speaking")
+        if body.format != "narrated":
+            if not speaking:
+                problems.append(f"format is {body.format}: some shots must be speaking")
+            if total > 1 and len(speaking) > max(1, math.floor(total * MAX_SPEAKING_SHARE)):
+                problems.append(f"too many speaking shots ({len(speaking)} of {total}): at least 40% must be action or visual")
+        if body.format == "presenter" and len({_norm(x) for x in speaking}) > 1:
+            problems.append("format is presenter: exactly one character speaks")
+        if body.format == "dialogue" and len({_norm(x) for x in speaking}) < 2:
+            problems.append("format is dialogue: at least two different characters must speak")
         if problems:
             raise ValueError("\n".join(problems))
-        return {"scenes": [
-            {"id": _shot_id(ci, si), "title": f"S{ci}: {s['title'].strip()}", "beat": s["beat"].strip()}
-            for ci, ch in enumerate(chapters, 1) for si, s in enumerate(ch["shots"], 1)]}
+        return {
+            "cast": [{"name": c["name"].strip(), "role": c["role"].strip()} for c in data["cast"]],
+            "scenes": [{"id": _shot_id(ci, si), "title": f"S{ci}: {s['title'].strip()}", "beat": s["beat"].strip(),
+                        "kind": s["kind"], "voice": s["speaker"].strip() if s["kind"] == "speaking" else NARRATOR}
+                       for ci, ch in enumerate(chapters, 1) for si, s in enumerate(ch["shots"], 1)]}
 
-    return _generate(SCRIPT_SYSTEM, user, "shot_list", _script_schema(), check)
+    return _generate(_script_system(body.look, body.format), user, "shot_list", _script_schema(), check, attempts=3)
 
 
 # ------------------------------------------------------------------ 2. style + style sheet
-STYLE_SYSTEM = """You are the art director for a short animated explainer. You define the look once, so that
-every image generated later (by an image model) belongs to the same world.
+STYLE_COMMON_HEAD = """You are the art director for a short video. You define the look once, so that every image generated
+later (by an image model) belongs to the same world. You return a style paragraph and a style sheet.
+"""
 
-You return:
-1. style: one paragraph appended to EVERY image prompt. Name the medium and technique, the line quality, the fill
+STYLE_LOOK = {
+    "illustrated": """1. style: one paragraph appended to EVERY image prompt. Name the medium and technique, the line quality, the fill
    style, the palette in plain colour words, the texture, how characters are drawn, and end with the rules:
    no photorealism, no readable text, letters, numbers or logos anywhere (use icons and shapes), and "keep the
    same character and prop designs in every frame".
 2. sheet: the content of one reference page that every start frame is generated from.
    - palette: the named hex colours of the look (5 to 7), plus background tints, texture and edge treatment.
-   - characters: the recurring cast, at most three, each written "Name: description" (a one-word name, a colon),
-     then age/role, hair, clothing with colours, skin tone, face style and one distinctive trait. Detailed enough
-     that an illustrator draws the same person every time. A creature or mascot counts as a character. Include
-     only characters the story needs.
+   - characters: the recurring cast, each written "Name: description" (a one-word name, a colon), then
+     age/role, hair, clothing with colours, skin tone, face style and one distinctive trait. Detailed enough that an
+     illustrator draws the same person every time. A creature or mascot counts as a character.
    - props: 6 to 10 objects or icons the video's shots actually use. Each prop is ONE rigid object with one fixed
      shape: "an envelope icon with a red exclamation badge", "a teal shield with a white check mark". Write each as
      a short noun phrase of at most 12 words (article, object, its colour, its one identifying detail), no
      explanations and no "used for". A prop never changes into another object, has no moving parts and carries no
-     text. Make the silhouettes clearly different from each other, so none can be mistaken for another. Frame
-     prompts will repeat these exact words, so choose words a person would naturally repeat.
+     text. Make the silhouettes clearly different from each other. Frame prompts will repeat these exact words.
    - backgrounds: 4 to 6 flat settings or tints (with texture), distinct enough to separate chapters. Describe each
      purely visually (colour, texture, simple shapes), like "solid yellow with a soft paper texture". Never name a
-     background after a chapter or purpose ("chapter start", "payday field"): the image model would take it literally.
-Everything must fit the topic and the audience. Do not copy the worked example's cast or props; match its level of detail."""
+     background after a chapter or purpose: the image model would take it literally.""",
+    "realistic": """1. style: one paragraph appended to EVERY image prompt. Name the photographic look: a photorealistic cinematic
+   video frame, lens and depth of field, lighting, colour grade, how skin, fabric and materials look. End with the
+   rules: no text, letters, numbers or logos anywhere (screens and boards stay blank or show a plain colour or an
+   abstract image), and "keep the same people, clothing and objects in every frame".
+2. sheet: the content of one reference page that every start frame is generated from.
+   - palette: the colour grade, the wardrobe colours and the light quality, as named colours (hex is fine).
+   - characters: the recurring cast, each written "Name: description" (a one-word name, a colon), then age, build,
+     hair, skin tone, clothing with colours, one distinctive detail and their usual expression. Detailed enough that
+     the same person is drawn in every frame.
+   - props: 5 to 10 real objects the video's shots actually use. Each prop is ONE rigid object with one fixed design:
+     "a silver laptop, open, screen glowing plain white". Write each as a short noun phrase of at most 12 words
+     (article, object, its colour or material, its one identifying detail), no explanations. A prop never turns
+     into another object and carries no text. Make the objects clearly different from each other.
+   - backgrounds: 2 to 5 real locations or settings, each a short visual description (place, light, key furniture),
+     like "a quiet meeting room with a long light-oak table and a gray wall". Distinct from each other. Never name
+     a background after a chapter or purpose.""",
+}
+
+STYLE_COMMON_TAIL = """
+Everything must fit the topic and the audience. The characters are exactly the cast you are given (keep each name
+exactly), and a character who speaks on screen must be in the sheet. Do not copy the worked example's cast or props;
+match its level of detail. Visual direction from the user always wins over the default look."""
+
+DEFAULT_DIRECTION = {
+    "illustrated": ("Vox-style flat editorial mixed-media collage animation: warm cream paper base, thick ink-black "
+                    "outlines, flat fills, cutout paper characters, halftone dot shadows, doodle accents"),
+    "realistic": ("photorealistic cinematic corporate video: natural soft daylight, shallow depth of field, clean "
+                  "modern settings, neutral warm colour grade, natural skin texture"),
+}
+
+REALISTIC_STYLE_EXAMPLE = {
+    "style": ("Photorealistic cinematic video frame, shot on a full-frame camera with a 35mm lens and shallow depth of "
+              "field, soft natural window daylight, warm neutral colour grade with gentle contrast, natural skin texture "
+              "and real fabric and material detail. No text, letters, numbers or logos anywhere: screens and boards stay "
+              "blank or show a calm plain colour or abstract image. Keep the same people, clothing and objects in every frame."),
+    "sheet": {
+        "palette": ("Warm neutral grade: soft white #F4F1EC, light oak #C9A878, slate gray #5C6670, deep navy #1F2A44, one "
+                    "teal accent #2A8C8C. Soft daylight from large windows, gentle shadows."),
+        "characters": [
+            "Priya: a woman in her early 30s, medium build, shoulder-length straight black hair, warm brown skin, navy "
+            "blazer over a white shirt, small gold stud earrings, a teal lanyard, calm confident expression",
+            "Daniel: a man in his late 40s, tall, short salt-and-pepper hair and a trimmed beard, light tan skin, gray "
+            "sweater over a collared shirt, thin black glasses, friendly attentive expression",
+        ],
+        "props": [
+            "a silver laptop, open, screen glowing plain white",
+            "a large wall-mounted whiteboard, clean and empty",
+            "a white ceramic coffee mug, steaming",
+            "a stack of three closed notebooks, navy covers",
+            "a wall-mounted screen showing a calm abstract blue gradient",
+            "a small green plant in a white pot",
+        ],
+        "backgrounds": [
+            "a bright modern open office with large windows and light oak desks, soft daylight",
+            "a quiet meeting room with a long light-oak table and a plain gray wall",
+        ],
+    },
+}
+
+
+def _style_system(look: str) -> str:
+    return STYLE_COMMON_HEAD + STYLE_LOOK[look] + STYLE_COMMON_TAIL
 
 
 def _style_schema() -> dict:
     return _obj(style=_STR, sheet=_obj(palette=_STR, characters=_arr(_STR), props=_arr(_STR), backgrounds=_arr(_STR)))
 
 
+def _cast_names(body: StyleIn) -> list[str]:
+    """The characters the sheet must contain: the script's cast, plus anyone who speaks."""
+    names = [c.name.strip() for c in body.cast if c.name.strip()]
+    for s in body.shots:
+        if s.kind == "speaking" and s.voice.strip() and _norm(s.voice) not in {_norm(n) for n in names}:
+            names.append(s.voice.strip())
+    return names
+
+
 @router.post("/style")
 def write_style(body: StyleIn) -> dict:
-    ex = _example()
-    shots = [{"title": s.title, "beat": s.beat} for s in body.shots]
-    direction = body.visual_style.strip() or DEFAULT_STYLE_DIRECTION
+    cast = _cast_names(body)
+    shots = [{"title": s.title, "kind": s.kind, "beat": s.beat} for s in body.shots]
+    direction = body.visual_style.strip() or DEFAULT_DIRECTION[body.look]
+    example = _example() if body.look == "illustrated" else REALISTIC_STYLE_EXAMPLE
+    roles = {c.name.strip(): c.role.strip() for c in body.cast}
+    topic = "phishing emails" if body.look == "illustrated" else "running good meetings"
     user = (f"{_brief_block(body)}\n\nVisual direction: {direction}\n\n"
-            + (f"Shot list the visuals must serve (props and characters should cover what these beats show):\n"
+            + ("Cast (the sheet's characters, exactly these names):\n"
+               + "\n".join(f"- {n}" + (f": {roles[n]}" if roles.get(n) else "") for n in cast) + "\n\n" if cast else "")
+            + (f"Shot list the visuals must serve (props and settings should cover what these beats show):\n"
                f"{json.dumps(shots, indent=1)}\n\n" if shots else "")
-            + "Worked example of the required level of detail (a different video, about phishing emails):\n"
-            + json.dumps({"style": ex["style"], "sheet": ex["sheet"]}, indent=1, ensure_ascii=False))
+            + f"Worked example of the required level of detail (a different video, about {topic}):\n"
+            + json.dumps({"style": example["style"], "sheet": example["sheet"]}, indent=1, ensure_ascii=False))
 
     def check(data: dict) -> dict:
         sheet = data["sheet"]
@@ -298,24 +489,28 @@ def write_style(body: StyleIn) -> dict:
         for c in sheet["characters"]:
             if not re.match(r"^[^:,]{1,30}[:,]", c):
                 problems.append(f"character must start with its name followed by ':': {c[:60]!r}")
+        have = {_norm(_character_name(c)) for c in sheet["characters"]}
+        for n in cast:
+            if _norm(n) not in have:
+                problems.append(f"the sheet has no character named {n!r}; the cast must appear exactly")
         for p in sheet["props"]:
             if _words(p) > PROP_WORDS_MAX:
                 problems.append(f"prop is too long ({_words(p)} words, at most 12): {p[:80]!r}")
         if len(sheet["props"]) > 10:
             problems.append("at most 10 props")
-        if not sheet["characters"] or not sheet["props"] or not sheet["backgrounds"] or not sheet["palette"].strip():
-            problems.append("palette, characters, props and backgrounds must all be filled in")
+        if not sheet["props"] or not sheet["backgrounds"] or not sheet["palette"].strip():
+            problems.append("palette, props and backgrounds must all be filled in")
         if problems:
             raise ValueError("\n".join(problems))
         return {"style": data["style"].strip(), "sheet": sheet}
 
-    return _generate(STYLE_SYSTEM, user, "style_sheet", _style_schema(), check)
+    return _generate(_style_system(body.look), user, "style_sheet", _style_schema(), check, attempts=3)
 
 
 # ------------------------------------------------------------------ 3. frame prompts
-FRAMES_SYSTEM = """You write the image and motion prompts for illustrated animation shots. For each shot there are
-three frames generated in order by an image model, then two video clips (start to middle, middle to end), each
-5 seconds, generated from those frames:
+FRAMES_CORE = """You write the image and motion prompts for animation shots. For each shot there are three frames generated in
+order by an image model, then two video clips (start to middle, middle to end), each 5 seconds, generated from those
+frames:
   start  - the opening frame, generated from the style sheet image;
   middle - an EDIT of the start frame;
   end    - an EDIT of the middle frame.
@@ -325,66 +520,120 @@ must describe exactly that difference.
 Rules:
 - ASSETS. The style sheet is an image with no labels; the image model finds an asset on it only by the words you
   use. So `uses` lists the sheet assets this shot contains (at most 4), and the start frame writes each one with
-  EXACTLY the sheet's words: a character by its name, a prop by its full description verbatim ("an envelope icon with
-  a red exclamation badge", never "a mail icon" or "the letter"). Draw nothing that is not in `uses`: no other
-  character, creature, object or icon, not even small decorations (the style's flat doodle accents are fine).
+  EXACTLY the sheet's words: a character by its name, a prop by its full description verbatim. Draw nothing that is
+  not in `uses`: no other character, creature, object or icon, not even small decorations.
 - The image model sees the style sheet ONLY when it draws the start frame; middle and end are edits of the
   previous frame image. So every asset the shot needs must already be in start - an object that "appears later"
   starts small, dim or at the edge of the frame and grows, moves or brightens into view. Never introduce a new
   asset in middle or end.
 - Pick the background so it contrasts with every asset in the shot. An asset keeps its sheet colours, so never put
-  a yellow asset on the yellow background, a teal asset on the teal one, and so on: it would dissolve into it.
+  a yellow asset on a yellow background, a gray one on gray, and so on: it would dissolve into it.
 - An asset keeps one rigid design in every frame. Change it only by moving, resizing, tilting, glowing, tinting or
   posing it - never redraw it as a different object, never split or merge assets.
-- start describes the whole composition once: the background (one of the sheet's backgrounds, described by its
-  colour and texture only, never by a label), then each asset in `uses` with the exact sheet words, where it sits in
-  the frame and its pose. Wide shot, simple: at most three main things on screen.
+- start describes the whole composition once: the background (one of the sheet's backgrounds, described by its look
+  only, never by a label), then each asset in `uses` with the exact sheet words, where it sits in the frame and its
+  pose. Wide or medium shot, simple: at most three main things on screen.
 - middle and end begin with "Same background" / "Same scene" and say only what changed: positions, poses, sizes,
   tints, expressions. Refer to each asset by the same words you used in start (a short form is fine); they contain
-  only assets from `uses`. The change between frames must be big enough to see at thumbnail size,
-  and it must carry the shot's teaching beat - the viewer should understand the idea from the frames alone.
+  only assets from `uses`. The change between frames must be big enough to see at thumbnail size, and it must carry
+  the shot's teaching beat - the viewer should understand the idea from the frames alone.
 - Keep one action per half.
 - motion_a is one sentence (under 28 words) of visible movement from start to middle; motion_b from middle to end.
   Use concrete verbs for what moves. Describe motion, not mood.
-- Never ask for text, letters, numbers, labels, captions, logos or writing on screen: show ideas with icons, shapes,
-  colour and expressions. Never mention camera cuts.
+- Never ask for text, letters, numbers, labels, captions, logos or writing on screen. Never mention camera cuts.
 - Leave the bottom of the frame quiet (subtitles go there).
 Return one entry per shot, in the order and with the ids given."""
 
+FRAMES_LOOK = {
+    "illustrated": """
+Look: illustrated. Props are flat icons or simple objects; show ideas with icons, shapes, colour and expressions.""",
+    "realistic": """
+Look: realistic. Describe real, physical scenes: the place, the light, the framing (medium shot, close-up, wide shot),
+people's posture and expression, real objects. Every asset is photographed, not drawn. Movement must be physically
+plausible within 5 seconds: a person walks a few steps, turns, raises a hand, picks something up; a camera pushes in
+slowly. Keep the camera locked unless the shot is a deliberate slow push-in.""",
+}
 
-FRAMES_EXAMPLE = [
-    {"id": "scene1_shot1", "title": "S1: A message arrives",
-     "uses": ["Mia", "Phisher", "an open laptop with a plain cream screen", "an envelope icon with a red exclamation badge"],
-     "start": "Solid Vox yellow background with a soft paper texture. Wide shot. Mia sits at a plain desk on the left with an "
-              "open laptop with a plain cream screen, relaxed. A small envelope icon with a red exclamation badge sits low "
-              "in the top-right corner of the frame. Phisher peeks over the top edge of the laptop on the right, holding a "
-              "tiny fishing rod, the line not yet dropped.",
-     "middle": "Same background, desk and laptop. The envelope icon has floated to the center above the laptop and grown, "
-               "Mia leans toward it with raised eyebrows, Phisher's fishing line now dangles toward the screen.",
-     "end": "Same scene. The envelope icon is large and glowing above the laptop, Mia stares at it with wide eyes, "
-            "Phisher grins with the hook hanging right above the envelope.",
-     "motion_a": "The small envelope icon floats to the center and grows while Mia leans toward it and the fish lowers its line.",
-     "motion_b": "The envelope grows and glows as Mia stares and the fish grins above it."},
-    {"id": "scene2_shot1", "title": "S2: Check the sender",
-     "uses": ["Mia", "a magnifying glass with a thick ink rim", "an envelope icon with a red exclamation badge"],
-     "start": "Cream paper background with faint halftone dots. A large envelope icon with a red exclamation badge in the "
-              "center, a small blank sender badge on its corner. Mia stands on the left holding up a magnifying glass with "
-              "a thick ink rim, still away from the envelope.",
-     "middle": "Same background. The magnifying glass is held over the sender badge, the badge is enlarged inside the lens, "
-               "Mia's eyebrows are raised.",
-     "end": "Same scene. The magnifying glass fills the center, a red X doodle appears beside the envelope, Mia looks shocked.",
-     "motion_a": "Mia sweeps the magnifying glass over the envelope's sender badge, which grows inside the lens.",
-     "motion_b": "A red X pops up next to the envelope as Mia's eyes widen."},
-    {"id": "scene4_shot1", "title": "S4: Hit report",
-     "uses": ["a teal shield with a white check mark", "an envelope icon with a red exclamation badge", "a trash bin with a teal shield on it"],
-     "start": "Soft sky blue paper with torn cream strips along the bottom. A teal shield with a white check mark sits on the "
-              "right, a plain cursor arrow beside it. An envelope icon with a red exclamation badge floats on the left. A "
-              "trash bin with a teal shield on it stands at the bottom right.",
-     "middle": "Same background. The cursor arrow touches the teal shield, which glows, and the envelope icon lifts upward.",
-     "end": "Same scene. The envelope icon has dropped into the trash bin and a teal check mark pops up above it.",
-     "motion_a": "The cursor moves to the teal shield, which glows, and the envelope lifts up.",
-     "motion_b": "The envelope flies into the bin and a teal check mark pops up."},
-]
+FRAMES_KIND = """
+Shot kinds (each shot says which it is):
+- speaking: the speaker (named in `voice`) talks for the whole shot and MUST be in `uses`. Frame them from the waist
+  up, centered or in a clean third, facing the camera (or their listener in a dialogue, who may be in frame), mouth
+  relaxed and closed in start. Middle and end change only small things: a hand gesture, a nod, a head tilt, raised
+  eyebrows, a shift of weight. The speaker does NOT walk, turn away, leave the frame or handle new objects. motion_a
+  and motion_b describe the gesture while speaking, e.g. "She raises one hand, palm up, while speaking to camera."
+- action: bigger movement is welcome, but the end frame must be a believable result of the start frame within 5 seconds.
+- visual: the subject itself; people are optional. Movement can be an object moving, light changing, or a slow
+  camera push-in expressed as a closer framing in middle and end."""
+
+FRAMES_EXAMPLE = {
+    "illustrated": [
+        {"id": "scene1_shot1", "title": "S1: A message arrives", "kind": "action", "voice": "narrator",
+         "uses": ["Mia", "Phisher", "an open laptop with a plain cream screen", "an envelope icon with a red exclamation badge"],
+         "start": "Solid Vox yellow background with a soft paper texture. Wide shot. Mia sits at a plain desk on the left with an "
+                  "open laptop with a plain cream screen, relaxed. A small envelope icon with a red exclamation badge sits low "
+                  "in the top-right corner of the frame. Phisher peeks over the top edge of the laptop on the right, holding a "
+                  "tiny fishing rod, the line not yet dropped.",
+         "middle": "Same background, desk and laptop. The envelope icon has floated to the center above the laptop and grown, "
+                   "Mia leans toward it with raised eyebrows, Phisher's fishing line now dangles toward the screen.",
+         "end": "Same scene. The envelope icon is large and glowing above the laptop, Mia stares at it with wide eyes, "
+                "Phisher grins with the hook hanging right above the envelope.",
+         "motion_a": "The small envelope icon floats to the center and grows while Mia leans toward it and the fish lowers its line.",
+         "motion_b": "The envelope grows and glows as Mia stares and the fish grins above it."},
+        {"id": "scene2_shot1", "title": "S2: Check the sender", "kind": "action", "voice": "narrator",
+         "uses": ["Mia", "a magnifying glass with a thick ink rim", "an envelope icon with a red exclamation badge"],
+         "start": "Cream paper background with faint halftone dots. A large envelope icon with a red exclamation badge in the "
+                  "center, a small blank sender badge on its corner. Mia stands on the left holding up a magnifying glass with "
+                  "a thick ink rim, still away from the envelope.",
+         "middle": "Same background. The magnifying glass is held over the sender badge, the badge is enlarged inside the lens, "
+                   "Mia's eyebrows are raised.",
+         "end": "Same scene. The magnifying glass fills the center, a red X doodle appears beside the envelope, Mia looks shocked.",
+         "motion_a": "Mia sweeps the magnifying glass over the envelope's sender badge, which grows inside the lens.",
+         "motion_b": "A red X pops up next to the envelope as Mia's eyes widen."},
+        {"id": "scene4_shot1", "title": "S4: Hit report", "kind": "action", "voice": "narrator",
+         "uses": ["a teal shield with a white check mark", "an envelope icon with a red exclamation badge", "a trash bin with a teal shield on it"],
+         "start": "Soft sky blue paper with torn cream strips along the bottom. A teal shield with a white check mark sits on the "
+                  "right, a plain cursor arrow beside it. An envelope icon with a red exclamation badge floats on the left. A "
+                  "trash bin with a teal shield on it stands at the bottom right.",
+         "middle": "Same background. The cursor arrow touches the teal shield, which glows, and the envelope icon lifts upward.",
+         "end": "Same scene. The envelope icon has dropped into the trash bin and a teal check mark pops up above it.",
+         "motion_a": "The cursor moves to the teal shield, which glows, and the envelope lifts up.",
+         "motion_b": "The envelope flies into the bin and a teal check mark pops up."},
+    ],
+    "realistic": [
+        {"id": "scene1_shot1", "title": "S1: Open with a purpose", "kind": "speaking", "voice": "Priya",
+         "uses": ["Priya", "a wall-mounted screen showing a calm abstract blue gradient"],
+         "start": "A bright modern open office with large windows and light oak desks, soft daylight. Medium shot from the waist "
+                  "up. Priya stands centered facing the camera, relaxed, hands low, mouth closed, calm confident expression. "
+                  "Behind her on the wall hangs a wall-mounted screen showing a calm abstract blue gradient.",
+         "middle": "Same background and framing. Priya lifts one hand, palm up, in an open explaining gesture, eyebrows slightly "
+                   "raised, head tilted a little.",
+         "end": "Same scene. Priya brings both hands together at chest height and gives one small nod, warm engaged expression.",
+         "motion_a": "Priya lifts one hand, palm up, in an open gesture while speaking to camera.",
+         "motion_b": "She brings both hands together and nods once while speaking."},
+        {"id": "scene1_shot2", "title": "S1: Walk to the board", "kind": "action", "voice": "narrator",
+         "uses": ["Priya", "a large wall-mounted whiteboard, clean and empty"],
+         "start": "A quiet meeting room with a long light-oak table and a plain gray wall. Wide shot. Priya stands beside the table on "
+                  "the right, looking toward a large wall-mounted whiteboard, clean and empty, on the left wall.",
+         "middle": "Same room. Priya has crossed halfway toward the whiteboard, mid-stride, her head turned toward it.",
+         "end": "Same scene. Priya stands at the whiteboard with one hand raised toward it, her body turned partly toward the camera.",
+         "motion_a": "Priya walks across the room toward the whiteboard, her head turned toward it.",
+         "motion_b": "She reaches the whiteboard, raises one hand toward it and turns toward the camera."},
+        {"id": "scene2_shot1", "title": "S2: The agenda", "kind": "visual", "voice": "narrator",
+         "uses": ["a silver laptop, open, screen glowing plain white", "a white ceramic coffee mug, steaming",
+                  "a stack of three closed notebooks, navy covers"],
+         "start": "A bright modern open office with light oak desks, soft daylight. Close-up from slightly above the desk. A silver "
+                  "laptop, open, screen glowing plain white, at the center; a white ceramic coffee mug, steaming, on the left; a "
+                  "stack of three closed notebooks, navy covers, on the right.",
+         "middle": "Same desk and light. The framing has pushed in a little toward the laptop, steam curling up from the mug.",
+         "end": "Same scene. The framing is closer on the laptop, the mug and the notebooks softly out of focus at the edges.",
+         "motion_a": "The camera pushes in slowly toward the laptop while steam curls up from the mug.",
+         "motion_b": "The camera keeps pushing in until the laptop fills the center and the edges blur."},
+    ],
+}
+
+
+def _frames_system(look: str) -> str:
+    return FRAMES_CORE + "\n" + FRAMES_LOOK[look] + "\n" + FRAMES_KIND
 
 
 def _frames_schema(keys: list[str]) -> dict:
@@ -405,90 +654,115 @@ def write_frames(body: FramesIn) -> dict:
     if not phrases:
         raise HTTPException(422, "the style sheet has no characters or props to draw from")
     ids = [s.id for s in body.shots]
+    by_id = {s.id: s for s in body.shots}
+    keys = {_norm(k) for k in phrases}
+    for s in body.shots:
+        if s.kind == "speaking" and _norm(s.voice) not in keys:
+            raise HTTPException(422, f"{s.id} is spoken by {s.voice!r}, who is not a character on the style sheet")
     user = (f"{_brief_block(body)}\n\nStyle (appended to every image later; do not repeat it in the frames):\n{body.style}\n\n"
             f"Style sheet (the only characters, props and backgrounds available):\n{json.dumps(body.sheet, indent=1, ensure_ascii=False)}\n\n"
             "Assets: list in `uses` and write in start with exactly these words (a character by name):\n"
             + "\n".join(f"- {k}" for k in phrases) + "\n\n"
-            f"Shots to write, in order:\n{json.dumps([{'id': s.id, 'title': s.title, 'beat': s.beat} for s in body.shots], indent=1, ensure_ascii=False)}\n\n"
-            "Worked example of the expected prompts, written for a different video's sheet (phishing emails). Note how "
-            "every asset in `uses` appears in start with the sheet's exact words, and how middle and end only move or "
-            "transform what start already contains:\n" + json.dumps(FRAMES_EXAMPLE, indent=1, ensure_ascii=False))
+            "Shots to write, in order:\n"
+            + json.dumps([{"id": s.id, "title": s.title, "kind": s.kind, "voice": s.voice, "beat": s.beat}
+                          for s in body.shots], indent=1, ensure_ascii=False) + "\n\n"
+            "Worked example of the expected prompts, written for a different video's sheet. Note how every asset in `uses` "
+            "appears in start with the sheet's exact words, and how middle and end only move or transform what start "
+            "already contains:\n" + json.dumps(FRAMES_EXAMPLE[body.look], indent=1, ensure_ascii=False))
 
     def check(data: dict) -> dict:
         got = data["shots"]
         problems = _require_ids(got, ids, "shots")
         for g in got:
-            if not problems:
-                start = _norm(g["start"])
-                if not g["uses"] or len(g["uses"]) > MAX_ASSETS_PER_SHOT:
-                    problems.append(f"{g['id']}: `uses` needs 1 to {MAX_ASSETS_PER_SHOT} assets, got {len(g['uses'])}")
-                for key in g["uses"]:
-                    if phrases[key] not in start:
-                        problems.append(f"{g['id']}: start must contain \"{phrases[key]}\" exactly as the sheet words it "
-                                        f"(every asset in `uses` has to be in the start frame)")
-                scene = {k: g[k] for k in ("id", "start", "middle", "end", "motion_a", "motion_b")}
-                try:
-                    h3.validate_scene(scene)
-                except ValueError as exc:
-                    problems.append(str(exc))
-                for k in ("middle", "end"):
-                    if not g[k].lower().startswith("same"):
-                        problems.append(f"{g['id']}: '{k}' must begin with 'Same ...' and describe only the change")
+            if problems:
+                break
+            start = _norm(g["start"])
+            if not g["uses"] or len(g["uses"]) > MAX_ASSETS_PER_SHOT:
+                problems.append(f"{g['id']}: `uses` needs 1 to {MAX_ASSETS_PER_SHOT} assets, got {len(g['uses'])}")
+            for key in g["uses"]:
+                if phrases[key] not in start:
+                    problems.append(f"{g['id']}: start must contain \"{phrases[key]}\" exactly as the sheet words it "
+                                    f"(every asset in `uses` has to be in the start frame)")
+            shot = by_id[g["id"]]
+            if shot.kind == "speaking" and not any(_norm(k) == _norm(shot.voice) for k in g["uses"]):
+                problems.append(f"{g['id']}: the speaker {shot.voice!r} must be in `uses`")
+            scene = {k: g[k] for k in ("id", "start", "middle", "end", "motion_a", "motion_b")}
+            try:
+                h3.validate_scene(scene)
+            except ValueError as exc:
+                problems.append(str(exc))
+            for k in ("middle", "end"):
+                if not g[k].lower().startswith("same"):
+                    problems.append(f"{g['id']}: '{k}' must begin with 'Same ...' and describe only the change")
         if problems:
             raise ValueError("\n".join(problems))
         return {"scenes": [{k: v for k, v in g.items() if k != "uses"} for g in got]}
 
-    return _generate(FRAMES_SYSTEM, user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3)
+    return _generate(_frames_system(body.look), user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3)
 
 
-# ------------------------------------------------------------------ 4. narration
-NARRATION_SYSTEM = """You write the voice-over for a short animated explainer. One narrator, one voice, from the first
-word to the last. Each shot is 10 seconds: sentence one is spoken over the first 5 seconds, sentence two over the
-next 5 seconds, while the picture shows the matching motion.
+# ------------------------------------------------------------------ 4. lines (dialogue + narration)
+LINES_SYSTEM = """You write every spoken line of a short explainer video. Each shot is 10 seconds: line one is spoken over the
+first 5 seconds, line two over the next 5 seconds, while the picture shows the matching motion. Every shot says who
+speaks (`voice`): "narrator" speaks over the picture; any other name is a character on screen speaking.
 
-Rules:
-- The narrator is a teacher, not a describer. Each sentence states an idea, fact or instruction that the picture
-  illustrates and explains why it matters. Never narrate the characters' physical actions ("she bites her lip");
-  explain what the image means.
-- Sentence one must fit what is on screen in the first half (motion_a) and sentence two the second half (motion_b):
-  the viewer should hear about the thing at the moment they see it.
-- Exactly TWO sentences per shot, each """ + WORDS_ASK + """ words (about 4 seconds spoken; never more than 11).
-  Count them. Short, spoken, conversational; second person where natural ("you").
-- Every sentence must be a complete, true, meaningful thought that makes sense on its own, without seeing the
-  picture. Read each one as a listener would: if it is vague, awkward or says nothing, rewrite it with a real point.
-  Do not pad with filler to hit the word count.
-- The video is one continuous piece: connect shots with natural transitions (first, next, then, so, and remember),
-  vary the openings, do not repeat a phrase. Shot 1 opens with a hook; the last shot ends with a clear takeaway.
-- No character names, no stage directions, no quotation marks, no digits, no lists, no emoji. Write numbers as words.
-- Be accurate and stay inside the brief. Write in the requested language."""
+Rules for ALL lines:
+- Exactly TWO lines per shot, each """ + WORDS_ASK + """ words (about 4 seconds spoken; NEVER more than 10: a longer line is cut off). Count them.
+  Short, spoken, conversational.
+- Each line is a complete, true, meaningful thought that makes sense on its own. Read each one as a listener would:
+  if it is vague, awkward or says nothing, rewrite it with a real point. Do not pad with filler.
+- The video is one continuous piece: connect shots with natural transitions, vary the openings, never repeat a phrase.
+  Shot 1 opens with a hook; the last shot ends with a clear takeaway.
+- No stage directions, no quotation marks, no digits, no lists, no emoji. Write numbers as words.
+- Be accurate and stay inside the brief. Write in the requested language.
 
-NARRATION_EXAMPLE = {
-    "scene1_shot1": ["Phishing starts with a tempting message that looks important.",
-                     "But a hidden hook is already waiting behind that envelope."],
-    "scene2_shot2": ["Next, hover over links to preview where they really go.",
-                     "If the destination looks wrong, never trust the clickable text."],
-    "scene4_shot3": ["One report protects more than your own inbox.",
-                     "It strengthens the whole workplace against future attacks."],
+Narrator shots (voice "narrator"): the narrator is a teacher, not a describer. Each line states an idea, fact or
+instruction that the picture illustrates and explains why it matters. Never narrate physical actions ("she bites her
+lip"); explain what the image means. Line one fits what is on screen in the first half (motion_a) and line two the
+second half (motion_b): the viewer hears about the thing at the moment they see it. No character names.
+
+Speaking shots (voice is a character): the character says the lines, in first person, in their own natural way of
+talking, to the viewer (presenter) or to the other character (dialogue). Do not describe what they are doing, and do
+not announce their own gestures. In a dialogue, consecutive speaking shots are one conversation: replies answer what
+was just said, people may react, ask, agree or push back, and names are used only the way people really use them.
+A speaking line must work when spoken aloud with its gesture, so keep it direct."""
+
+LINES_EXAMPLE = {
+    "narrator": [
+        {"voice": "narrator", "kind": "action", "first": "Phishing starts with a tempting message that looks important.",
+         "second": "But a hidden hook is already waiting behind that envelope."},
+        {"voice": "narrator", "kind": "visual", "first": "One report protects more than your own inbox.",
+         "second": "It strengthens the whole workplace against future attacks."},
+    ],
+    "presenter": [
+        {"voice": "Priya", "kind": "speaking", "first": "Most meetings fail before anyone speaks a word.",
+         "second": "So start every meeting by stating its purpose."},
+    ],
+    "dialogue": [
+        {"voice": "Priya", "kind": "speaking", "first": "Before we begin, what decision must this meeting make?",
+         "second": "If we cannot name it, we should not meet."},
+        {"voice": "Daniel", "kind": "speaking", "first": "Fair point, I assumed we were just sharing updates.",
+         "second": "Let me write the decision on the board."},
+    ],
 }
 
 
-def _narration_schema() -> dict:
+def _lines_schema() -> dict:
     return _obj(shots=_arr(_obj(id=_STR, first=_STR, second=_STR)))
 
 
-@router.post("/narration")
-def write_narration(body: NarrationIn) -> dict:
+@router.post("/lines")
+def write_lines(body: LinesIn) -> dict:
     if any(not (s.motion_a.strip() and s.motion_b.strip()) for s in body.shots):
         raise HTTPException(422, "every shot needs its motion text first: generate the frame prompts, or write them")
-    ex = {s["id"]: s for s in _example()["scenes"]}
-    sample = [{"id": i, "first_half_shows": ex[i]["motion_a"], "second_half_shows": ex[i]["motion_b"],
-               "first": n[0], "second": n[1]} for i, n in NARRATION_EXAMPLE.items()]
     ids = [s.id for s in body.shots]
-    shots = [{"id": s.id, "title": s.title, "idea_to_teach": s.beat,
-              "first_half_shows": s.motion_a, "second_half_shows": s.motion_b} for s in body.shots]
+    shots = [{"id": s.id, "title": s.title, "kind": s.kind, "voice": s.voice if s.kind == "speaking" else NARRATOR,
+              "idea_to_teach": s.beat, "first_half_shows": s.motion_a, "second_half_shows": s.motion_b}
+             for s in body.shots]
+    examples = LINES_EXAMPLE["narrator"] + (LINES_EXAMPLE[body.format] if body.format != "narrated" else [])
     user = (f"{_brief_block(body)}\n\nShots, in order:\n{json.dumps(shots, indent=1, ensure_ascii=False)}\n\n"
-            "Worked example of the voice and length (a different video, about phishing emails; never reuse its sentences):\n"
-            + json.dumps(sample, indent=1, ensure_ascii=False))
+            "Worked example of the voice and length (different videos; never reuse their sentences):\n"
+            + json.dumps(examples, indent=1, ensure_ascii=False))
 
     def check(data: dict) -> dict:
         got = data["shots"]
@@ -501,7 +775,7 @@ def write_narration(body: NarrationIn) -> dict:
                         problems.append(f"{g['id']} {k} has {n} words, needs {WORDS_ASK}: \"{g[k]}\"")
         if problems:
             raise ValueError("\n".join(problems))
-        return {"scenes": [{"id": g["id"], "narration_a": g["first"].strip(), "narration_b": g["second"].strip()}
+        return {"scenes": [{"id": g["id"], "line_a": g["first"].strip(), "line_b": g["second"].strip()}
                            for g in got]}
 
-    return _generate(NARRATION_SYSTEM, user, "narration", _narration_schema(), check)
+    return _generate(LINES_SYSTEM, user, "lines", _lines_schema(), check)

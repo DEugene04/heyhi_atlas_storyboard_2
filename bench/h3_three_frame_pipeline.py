@@ -25,13 +25,62 @@ DEFAULT_LORA = Path("/srv/models/minimax/turbo/minimax_h3_fl2v_turbo_4step_v1.3_
 DEFAULT_RESOLUTION = "768P"   # server renders (the web UI shows and sends these)
 DEFAULT_STEPS = 12
 LOCAL_STEPS = 4   # sd-cli runs with the turbo LoRA; a normal sd-server defaults to 8
-ART_RULES = (
-    "16:9 flat educational illustration. Keep the established composition, "
-    "character identity, object count, line weight and palette. Make the described "
-    "action visibly different at thumbnail size. Leave the bottom 12 percent "
-    "quiet for subtitles. No words, letters, numbers, labels, logos, watermark, "
-    "fake writing or captions."
-)
+# The manifest's "look" picks the wording that is style-specific: an illustrated storyboard
+# is told to keep line weight and palette, a realistic one to keep faces, clothing and
+# lighting. "illustrated" is the default and its text is the original, unchanged.
+LOOKS = ("illustrated", "realistic")
+LOOK_TEXT = {
+    "illustrated": {
+        "art_rules": (
+            "16:9 flat educational illustration. Keep the established composition, "
+            "character identity, object count, line weight and palette. Make the described "
+            "action visibly different at thumbnail size. Leave the bottom 12 percent "
+            "quiet for subtitles. No words, letters, numbers, labels, logos, watermark, "
+            "fake writing or captions."),
+        "sheet_intro": "Create a 16:9 style and asset reference page for an animated educational video. ",
+        "sheet_items": (("characters", "Recurring characters, each drawn large in a neutral pose"),
+                        ("props", "Props and objects the video may reuse, drawn separately"),
+                        ("backgrounds", "Background tints or settings, as small separate panels")),
+        "sheet_rules": (
+            "This is a reference page for an illustrator, not a scene. Lay out the items in a "
+            "clean grid on a plain background with generous spacing, each item drawn large and "
+            "complete, nothing overlapping. Draw every item in exactly the same illustration "
+            "style, line weight and palette. No words, letters, numbers, labels, logos or "
+            "watermark anywhere on the page."),
+        "start_reuse": "color palette, illustration style, line weight, character designs and props",
+        "scene_noun": "educational animation scene",
+        "video_noun": "One continuous animated educational illustration. ",
+        "video_keep": "Preserve identities, layout and palette. ",
+    },
+    "realistic": {
+        "art_rules": (
+            "16:9 photorealistic frame with natural lighting and real-world proportions and "
+            "materials. Keep the established composition, each person's face, hair and clothing, "
+            "object count and lighting. Make the described action visibly different at thumbnail "
+            "size. Leave the bottom 12 percent quiet for subtitles. No words, letters, numbers, "
+            "labels, logos, watermark, fake writing or captions; screens and boards stay blank "
+            "or show a plain image."),
+        "sheet_intro": "Create a 16:9 photographic style and asset reference page for a realistic video. ",
+        "sheet_items": (("characters", "Recurring people, each shown large, full or half body, in a neutral pose on a plain studio background"),
+                        ("props", "Props and objects the video may reuse, photographed separately on a plain background"),
+                        ("backgrounds", "Locations and settings, as small separate panels")),
+        "sheet_rules": (
+            "This is a reference page for a film's art department, not a scene. Lay out the items "
+            "in a clean grid on a plain neutral background with generous spacing, each item shown "
+            "large and complete, nothing overlapping. Show every item photographed in the same "
+            "realistic style and lighting. No words, letters, numbers, labels, logos or "
+            "watermark anywhere on the page."),
+        "start_reuse": "color palette, photographic style, lighting, people's faces and clothing, and props",
+        "scene_noun": "video scene",
+        "video_noun": "One continuous realistic video shot. ",
+        "video_keep": "Preserve identities, faces, clothing, layout and lighting. ",
+    },
+}
+ART_RULES = LOOK_TEXT["illustrated"]["art_rules"]
+
+
+def look_text(data: dict) -> dict:
+    return LOOK_TEXT[data.get("look", "illustrated")]
 
 
 def server_url_from_env() -> str | None:
@@ -133,6 +182,8 @@ def load_manifest(path: Path) -> dict:
         raise ValueError("Manifest needs a nonempty 'scenes' list")
     if not isinstance(data.get("style", ""), str):
         raise ValueError("'style' must be a string")
+    if data.get("look", "illustrated") not in LOOKS:
+        raise ValueError(f"'look' must be one of {', '.join(LOOKS)}")
     if "sheet" in data:
         validate_sheet(data["sheet"])
     seen = set()
@@ -176,46 +227,39 @@ def clip_path(out: Path, sid: str, phase: str) -> Path:
     return out / "clips" / f"{sid}_{phase}.webm"
 
 
-SHEET_RULES = (
-    "This is a reference page for an illustrator, not a scene. Lay out the items in a "
-    "clean grid on a plain background with generous spacing, each item drawn large and "
-    "complete, nothing overlapping. Draw every item in exactly the same illustration "
-    "style, line weight and palette. No words, letters, numbers, labels, logos or "
-    "watermark anywhere on the page."
-)
+SHEET_RULES = LOOK_TEXT["illustrated"]["sheet_rules"]
 
 
 def sheet_prompt(data: dict) -> str:
     sheet = data["sheet"]
-    parts = [f"Create a 16:9 style and asset reference page for an animated educational video. "
-             f"Style: {data['style'].strip()}"]
+    look = look_text(data)
+    parts = [f"{look['sheet_intro']}Style: {data['style'].strip()}"]
     if (sheet.get("palette") or "").strip():
         parts.append("Palette: show the colors as a row of plain color swatches with no text. "
                      f"{sheet['palette'].strip()}")
-    for field, title in (("characters", "Recurring characters, each drawn large in a neutral pose"),
-                         ("props", "Props and objects the video may reuse, drawn separately"),
-                         ("backgrounds", "Background tints or settings, as small separate panels")):
+    for field, title in look["sheet_items"]:
         if sheet.get(field):
             parts.append(f"{title}: " + "; ".join(i.strip() for i in sheet[field]) + ".")
-    parts.append(SHEET_RULES)
+    parts.append(look['sheet_rules'])
     return "\n".join(parts)
 
 
 def image_prompt(data: dict, scene: dict, phase: str) -> str:
     style = data["style"].strip()
     description = scene[phase].strip()
+    look = look_text(data)
+    ART_RULES = look["art_rules"]
     if phase == "start" and "sheet" in data:
         return (
-            "Create the opening frame of a new educational animation scene. "
-            "Image 1 is the project's style and asset reference page. Use its color "
-            "palette, illustration style, line weight, character designs and props so "
-            "this frame belongs to the same set. Reuse only the items the scene needs. "
+            f"Create the opening frame of a new {look['scene_noun']}. "
+            f"Image 1 is the project's style and asset reference page. Use its {look['start_reuse']} "
+            "so this frame belongs to the same set. Reuse only the items the scene needs. "
             "Do NOT copy the page's grid, swatches or arrangement. "
             f"Style: {style}\nScene: {description}\n{ART_RULES}"
         )
     if phase == "start":
         return (
-            "Create the opening frame of a new educational animation scene. "
+            f"Create the opening frame of a new {look['scene_noun']}. "
             "If Image 1 is supplied, use it for STYLE ONLY; do not reuse its "
             "subject, objects, characters or layout. "
             f"Style: {style}\nScene: {description}\n{ART_RULES}"
@@ -409,11 +453,11 @@ def video_prompt(data: dict, scene: dict, phase: str) -> str:
     return (
         "subject_definitions:\n<Picture 1> is the supplied opening frame. "
         "<Picture 2> is the supplied closing frame.\n\nsummary:\n"
-        "One continuous animated educational illustration. "
+        f"{look_text(data)['video_noun']}"
         f"Style: {data['style']} Visible action: {motion} "
         "Move the scene's objects or characters clearly throughout the shot; do not "
         "only pan or zoom a static image. Move smoothly from Picture 1 to Picture 2. "
-        "Preserve identities, layout and palette. No duplicate objects, invented text, "
+        f"{look_text(data)['video_keep']}No duplicate objects, invented text, "
         "letters, numbers, captions, logos, flicker or sudden cuts."
     )
 

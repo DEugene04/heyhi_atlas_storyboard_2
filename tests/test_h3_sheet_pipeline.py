@@ -213,3 +213,26 @@ def test_render_prints_a_counter_and_progress_per_clip(tmp_path, capsys, monkeyp
     assert "[1/2] p1 a" in text and "[2/2] p2 a" in text
     assert "Progress 1/2 clips" in text and "Progress 2/2 clips" in text
     assert "... generating, 0m 31s so far" in text
+
+
+def test_realistic_look_switches_the_wording_and_illustrated_is_unchanged(data):
+    illustrated = {**data, "scenes": data["scenes"]}
+    realistic = {**data, "look": "realistic"}
+    scene = data["scenes"][0]
+    for phase in ("start", "middle", "end"):
+        if scene.get(phase):
+            assert "flat educational illustration" in h3.image_prompt(illustrated, scene, phase)
+            assert "photorealistic frame" in h3.image_prompt(realistic, scene, phase)
+            assert "flat educational illustration" not in h3.image_prompt(realistic, scene, phase)
+    assert "photographic" in h3.sheet_prompt(realistic) and "illustrator" not in h3.sheet_prompt(realistic)
+    assert "illustrator" in h3.sheet_prompt(illustrated)
+    assert "realistic video shot" in h3.video_prompt(realistic, scene, "a")
+    assert "animated educational illustration" in h3.video_prompt(illustrated, scene, "a")
+    assert h3.ART_RULES == h3.LOOK_TEXT["illustrated"]["art_rules"]
+
+
+def test_unknown_look_is_rejected(tmp_path, data):
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps({**data, "look": "cartoonish"}))
+    with pytest.raises(ValueError, match="look"):
+        h3.load_manifest(path)
