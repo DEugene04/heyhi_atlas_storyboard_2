@@ -48,6 +48,7 @@ LOOK_TEXT = {
             "style, line weight and palette. No words, letters, numbers, labels, logos or "
             "watermark anywhere on the page."),
         "start_reuse": "color palette, illustration style, line weight, character designs and props",
+        "start_reuse_library": "color palette, illustration style, line weight and props",
         "scene_noun": "educational animation scene",
         "video_noun": "One continuous animated educational illustration. ",
         "video_keep": "Preserve identities, layout and palette. ",
@@ -72,6 +73,7 @@ LOOK_TEXT = {
             "realistic style and lighting. No words, letters, numbers, labels, logos or "
             "watermark anywhere on the page."),
         "start_reuse": "color palette, photographic style, lighting, people's faces and clothing, and props",
+        "start_reuse_library": "color palette, photographic style, lighting, props and settings",
         "scene_noun": "video scene",
         "video_noun": "One continuous realistic video shot. ",
         "video_keep": "Preserve identities, faces, clothing, layout and lighting. ",
@@ -193,6 +195,12 @@ def load_manifest(path: Path) -> dict:
         raise ValueError(f"'look' must be one of {', '.join(LOOKS)}")
     if "sheet" in data:
         validate_sheet(data["sheet"])
+    library = data.get("library", {})
+    if not isinstance(library, dict) or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in library.items()):
+        raise ValueError("'library' must map each character's name to its library character id")
+    if len({character_slug(k) for k in library}) != len(library):
+        raise ValueError("'library' has two names that differ only in punctuation or case")
     seen = set()
     for scene in data["scenes"]:
         if not isinstance(scene, dict):
@@ -204,6 +212,10 @@ def load_manifest(path: Path) -> dict:
             raise ValueError(f"Duplicate scene id: {sid}")
         seen.add(sid)
         validate_scene(scene)
+        chars = scene.get("characters")
+        if chars is not None and (not isinstance(chars, list) or any(c not in library for c in chars)
+                                  or len(set(chars)) != len(chars)):
+            raise ValueError(f"Scene {sid}: 'characters' must list names from 'library' (each once)")
     if any(uses_style(scene) for scene in data["scenes"]) and not data.get("style", "").strip():
         raise ValueError("Manifest needs a nonempty 'style' unless every frame and every video prompt is your own")
     data.setdefault("style", "")
@@ -230,6 +242,33 @@ def sheet_path(out: Path) -> Path:
     return out / "images" / "style_sheet.png"
 
 
+def character_slug(name: str) -> str:
+    return "".join(c if c.isalnum() else "_" for c in name.strip().lower()).strip("_") or "character"
+
+
+def character_path(out: Path, name: str) -> Path:
+    """The library photograph of a character, copied into the project when it was saved."""
+    return out / "characters" / f"{character_slug(name)}.png"
+
+
+def scene_characters(data: dict, scene: dict) -> list[str]:
+    """Library characters on screen in this scene's frames: the scene's own `characters`, else its
+    speaking character. Empty for a project without a library, which then works exactly as before."""
+    library = data.get("library") or {}
+    if not library:
+        return []
+    names = scene.get("characters")
+    if names is None:
+        names = [scene["voice"]] if is_speaking(scene) and scene.get("voice") in library else []
+    return list(names)
+
+
+def start_references(out: Path, data: dict, scene: dict) -> list[Path]:
+    """Images attached to a scene's start frame: the style sheet (or --style-reference), then each
+    on-screen library character's photograph, in the order the prompt numbers them."""
+    return [character_path(out, name) for name in scene_characters(data, scene)]
+
+
 def clip_path(out: Path, sid: str, phase: str) -> Path:
     return out / "clips" / f"{sid}_{phase}.webm"
 
@@ -247,8 +286,21 @@ def sheet_prompt(data: dict) -> str:
     for field, title in look["sheet_items"]:
         if sheet.get(field):
             parts.append(f"{title}: " + "; ".join(i.strip() for i in sheet[field]) + ".")
+    if data.get("library"):
+        parts.append("This page contains NO people at all: no faces, heads, hands, bodies or mannequins. The people of "
+                     "this video are real photographs added later; the page only shows the palette, props and settings.")
     parts.append(look['sheet_rules'])
     return "\n".join(parts)
+
+
+def people_clause(names: list[str], first_image: int) -> str:
+    """Tells the image model which attached photographs are real people to be kept exactly."""
+    if not names:
+        return ""
+    return "".join(
+        f"Image {first_image + i} is a real photograph of {name}. Keep {name}'s face, skin tone, hair, build and "
+        f"clothes EXACTLY as in that photograph: do not change, restyle, beautify or redraw {name}; only the pose, "
+        "framing and lighting change to fit the scene. " for i, name in enumerate(names))
 
 
 def image_prompt(data: dict, scene: dict, phase: str) -> str:
@@ -256,12 +308,24 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
     description = scene[phase].strip()
     look = look_text(data)
     ART_RULES = look["art_rules"]
+    people = scene_characters(data, scene)
+    keep = (" Every person keeps exactly the face, skin, hair, build and clothes they have in Image 1."
+            if people else "")
     if phase == "start" and "sheet" in data:
         return (
             f"Create the opening frame of a new {look['scene_noun']}. "
-            f"Image 1 is the project's style and asset reference page. Use its {look['start_reuse']} "
+            f"Image 1 is the project's style and asset reference page"
+            f"{' (it contains no people)' if data.get('library') else ''}. "
+            f"Use its {look['start_reuse_library'] if data.get('library') else look['start_reuse']} "
             "so this frame belongs to the same set. Reuse only the items the scene needs. "
             "Do NOT copy the page's grid, swatches or arrangement. "
+            f"{people_clause(people, 2)}"
+            f"Style: {style}\nScene: {description}\n{ART_RULES}"
+        )
+    if phase == "start" and people:
+        return (
+            f"Create the opening frame of a new {look['scene_noun']}. "
+            f"{people_clause(people, 1)}"
             f"Style: {style}\nScene: {description}\n{ART_RULES}"
         )
     if phase == "start":
@@ -274,12 +338,12 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
     if phase == "middle":
         return (
             "Image 1 is the approved opening frame and the edit target. "
-            f"Create its middle action state. Style: {style}\n"
+            f"Create its middle action state.{keep} Style: {style}\n"
             f"Visible change: {description}\nMotion leading here: {scene['motion_a']}\n{ART_RULES}"
         )
     return (
         "Image 1 is the approved middle frame and the edit target. "
-        "Create the closing action state, continuing from it. "
+        f"Create the closing action state, continuing from it.{keep} "
         f"Style: {style}\n"
         f"Visible change: {description}\nMotion leading here: {scene['motion_b']}\n{ART_RULES}"
     )
@@ -353,6 +417,7 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             raise FileNotFoundError(f"{sid} {phase} is marked as yours but is missing: upload it to {target}")
         references = (
             ([sheet_path(out)] if "sheet" in data else [args.style_reference] if args.style_reference else [])
+            + start_references(out, data, scene)
             if phase == "start" else
             [frame_path(out, sid, "start")] if phase == "middle" else
             [frame_path(out, sid, "middle")]
@@ -366,6 +431,8 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
         raise ValueError("--style-reference cannot be combined with a manifest 'sheet'")
     if args.style_reference and not args.style_reference.is_file():
         raise FileNotFoundError(args.style_reference)
+    if args.style_reference and data.get("library"):
+        raise ValueError("--style-reference cannot be combined with a manifest 'library'")
     pending, awaiting = [], []
     for scene in scenes:
         sid = scene["id"]
@@ -383,6 +450,11 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
     if not pending:
         print("All selected frames already exist; no image API calls needed.")
         return
+    photos = sorted({p for sc in pending if not frame_path(out, sc["id"], "start").exists()
+                     and "start" not in uploaded(sc) for p in start_references(out, data, sc) if not p.is_file()})
+    if photos and args.execute:
+        raise FileNotFoundError("Character photographs missing (save the project again to copy them from the "
+                                f"library): {', '.join(str(p) for p in photos)}")
     needs_sheet = sheet and any(
         "start" not in uploaded(sc) and not frame_path(out, sc["id"], "start").exists() for sc in pending)
     if needs_sheet and not sheet_path(out).is_file():

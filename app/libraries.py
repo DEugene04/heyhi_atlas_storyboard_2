@@ -32,6 +32,7 @@ _LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z][a-z]{3})?(-[A-Z]{2})?$")   # Ensure
 
 class CharacterEntry(BaseModel):
     char_id: str
+    name: str = ""                                    # optional first name offered when a video casts this character
     description: str = ""
     tags: list[str] = Field(default_factory=list)     # e.g. ["adult","female","teacher"]
     image_path: str                                   # relative to character_library/

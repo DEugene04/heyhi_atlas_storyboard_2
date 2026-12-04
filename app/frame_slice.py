@@ -211,6 +211,7 @@ class ProjectIn(BaseModel):
     language: str = "English"        # the spoken language: named in the speech tag H3 is given
     format: str = "narrated"         # "narrated" | "presenter" | "dialogue": dialogue speakers address each other, not the camera
     voices: dict[str, str] = Field(default_factory=dict)   # speaking character -> ElevenLabs voice id
+    library: dict[str, str] = Field(default_factory=dict)  # character name -> character library id (a real photograph)
     scenes: list[dict] = Field(min_length=1)
     sheet: dict | None = None        # optional style/asset reference page, see the pipeline guide
 
@@ -273,6 +274,38 @@ def defaults() -> dict:
     }
 
 
+def _character_library() -> Path:
+    return Path(os.getenv("ATLAS_CHARACTER_LIBRARY") or REPO_ROOT / "_storage" / "character_library")
+
+
+def _library_entries() -> dict:
+    from app.libraries import load_character_index
+    root = _character_library()
+    if not (root / "index.json").is_file():
+        raise HTTPException(503, f"no character library on this machine ({root})")
+    return {e.char_id: e for e in load_character_index(root)}
+
+
+def _copy_library_photos(d: Path, library: dict[str, str]) -> None:
+    """Copy each cast character's photograph into the project (as PNG, which the image API takes), so the
+    project carries its own references. Done before the manifest is replaced: a bad id leaves it untouched."""
+    if not library:
+        return
+    from PIL import Image
+    entries, root = _library_entries(), _character_library()
+    unknown = sorted({cid for cid in library.values() if cid not in entries})
+    if unknown:
+        raise HTTPException(422, "unknown character library id: " + ", ".join(unknown))
+    for name, char_id in library.items():
+        source = root / entries[char_id].image_path
+        if not source.is_file():
+            raise HTTPException(422, f"the library image for {char_id} is missing: {source.name}")
+        target = h3.character_path(d, name)
+        target.parent.mkdir(exist_ok=True)
+        with Image.open(source) as im:
+            im.convert("RGB").save(target, format="PNG")
+
+
 def _write_manifest(d: Path, body: ProjectIn) -> None:
     """Validate with the script's own loader, then replace manifest.json atomically."""
     candidate = d / "manifest.candidate.json"
@@ -280,8 +313,11 @@ def _write_manifest(d: Path, body: ProjectIn) -> None:
                          encoding="utf-8")
     try:
         h3.load_manifest(candidate)
-    except ValueError as exc:
+        _copy_library_photos(d, body.library)
+    except (ValueError, HTTPException) as exc:
         candidate.unlink()
+        if isinstance(exc, HTTPException):
+            raise
         raise HTTPException(422, str(exc))
     os.replace(candidate, d / "manifest.json")
 
@@ -427,6 +463,25 @@ def run_render(project_id: str, body: RenderIn) -> dict:
                       "--steps", str(body.steps), "--resolution", body.resolution,
                       "--seed", str(body.seed), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
+
+
+@router.get("/characters")
+def list_characters() -> list[dict]:
+    """The character library to cast from: real photographs a video keeps exactly (id, name, description,
+    tags, image_url)."""
+    return [{"char_id": e.char_id, "name": e.name, "description": e.description, "tags": e.tags,
+             "image_url": f"/frame-slice/characters/{e.char_id}/image"} for e in _library_entries().values()]
+
+
+@router.get("/characters/{char_id}/image")
+def character_image(char_id: str) -> FileResponse:
+    entry = _library_entries().get(char_id)
+    if entry is None:
+        raise HTTPException(404, "unknown character")
+    path = _character_library() / entry.image_path
+    if not path.is_file():
+        raise HTTPException(404, "image missing")
+    return FileResponse(path)
 
 
 @router.get("/voices")

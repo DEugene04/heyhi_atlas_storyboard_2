@@ -66,12 +66,20 @@ MAX_SPEAKING_SHARE = 0.6            # a presenter/dialogue video is not one pers
 
 
 # ------------------------------------------------------------------ models
+class LibraryChar(BaseModel):
+    """A real person from the character library, cast by the user: their photograph is attached to the
+    start frames, so the model only writes where they stand and what they do."""
+    name: str = Field(min_length=1, max_length=30)
+    description: str = Field(default="", max_length=600)
+
+
 class Brief(BaseModel):
     brief: str = Field(min_length=10, max_length=4000)   # what the video is about and should explain
     audience: str = Field(default="", max_length=300)
     language: str = Field(default="English", max_length=40)
     look: Look = "illustrated"
     format: Format = "narrated"
+    characters: list[LibraryChar] = Field(default_factory=list, max_length=3)   # library cast; empty = AI-drawn cast
 
 
 class Shot(BaseModel):
@@ -165,7 +173,20 @@ def _brief_block(b: Brief) -> str:
              f"Look: {b.look}", f"Format: {FORMAT_NAME[b.format]}"]
     if b.audience.strip():
         lines.append(f"Audience: {b.audience.strip()}")
+    if b.characters:
+        lines.append("Cast (fixed: real people the user chose from a photo library; use exactly these names and no "
+                     "other characters):\n" + "\n".join(f"- {c.name}: {c.description.strip()}" for c in b.characters))
     return "\n".join(lines)
+
+
+LIBRARY_RULES = """
+The cast is fixed: real people whose photographs are attached to every start frame, so each one's face, hair, build
+and clothes are already defined by their photo. Never describe a cast member's face, hair or clothing, and never
+change what they wear. Write only where they stand or sit, their pose, gesture, expression and what they do."""
+
+
+def _library_names(b: Brief) -> list[str]:
+    return [c.name.strip() for c in b.characters]
 
 
 def _example() -> dict:
@@ -197,9 +218,12 @@ def _character_name(text: str) -> str:
     return re.split(r"[:,]", text, maxsplit=1)[0].strip()
 
 
-def _asset_phrases(sheet: dict) -> dict[str, str]:
-    """asset key (what the model lists in `uses`) -> the normalised phrase its start frame must contain."""
+def _asset_phrases(sheet: dict, library: list[str] = ()) -> dict[str, str]:
+    """asset key (what the model lists in `uses`) -> the normalised phrase its start frame must contain.
+    `library` names are real people from the character library: they are assets too, known by name."""
     out = {}
+    for name in library:
+        out[name] = _norm(name)
     for c in sheet.get("characters", []):
         name = _character_name(c)
         out[name] = _norm(name)
@@ -278,8 +302,9 @@ Rules:
 """
 
 
-def _script_system(look: str, fmt: str) -> str:
-    return (SCRIPT_SYSTEM + SCRIPT_LOOK[look] + "\n\n" + KIND_RULES + "\n\nFormat rules:\n  " + FORMAT_RULES[fmt]
+def _script_system(look: str, fmt: str, library: bool = False) -> str:
+    return (SCRIPT_SYSTEM + SCRIPT_LOOK[look] + ("\n" + LIBRARY_RULES if library else "")
+            + "\n\n" + KIND_RULES + "\n\nFormat rules:\n  " + FORMAT_RULES[fmt]
             + "\n\nFor each shot return `kind` and `speaker`: the cast member's name for a speaking shot, \"\" otherwise.")
 
 
@@ -308,7 +333,12 @@ def _script_sample(look: str) -> list[dict]:
 
 @router.post("/script")
 def write_script(body: ScriptIn) -> dict:
+    library = {_norm(n) for n in _library_names(body)}
+    if body.characters and body.format == "dialogue" and len(library) < 2:
+        raise HTTPException(422, "a dialogue needs at least two characters from the library")
     n = body.scenes * body.shots_per_scene
+    if body.format == "dialogue" and math.floor(n * MAX_SPEAKING_SHARE) < 2:
+        raise HTTPException(422, "a dialogue needs at least 4 shots: two characters speak, and at most 60% of the shots may be speaking")
     user = (f"{_brief_block(body)}\n\nWrite {body.scenes} chapters of exactly {body.shots_per_scene} shots each "
             f"({n} shots, {n * 10} seconds in total).\n"
             "For orientation only, this is the kind of titles, kinds and beats a finished shot list ends up with "
@@ -320,6 +350,9 @@ def write_script(body: ScriptIn) -> dict:
         names = {_norm(c) for c in cast}
         if len(cast) > 3:
             problems.append("the cast has at most 3 characters")
+        if library:
+            problems += [f"cast member {c!r} is not one of the given characters: use only " + ", ".join(_library_names(body))
+                         for c in cast if _norm(c) not in library]
         if len(chapters) != body.scenes:
             problems.append(f"need exactly {body.scenes} chapters, got {len(chapters)}")
         speaking = []
@@ -350,13 +383,15 @@ def write_script(body: ScriptIn) -> dict:
             problems.append("format is dialogue: at least two different characters must speak")
         if problems:
             raise ValueError("\n".join(problems))
+        roles = {_norm(c["name"]): c["role"].strip() for c in data["cast"]}
+        names = _library_names(body) or [c["name"].strip() for c in data["cast"]]
         return {
-            "cast": [{"name": c["name"].strip(), "role": c["role"].strip()} for c in data["cast"]],
+            "cast": [{"name": n, "role": roles.get(_norm(n), "")} for n in names],
             "scenes": [{"id": _shot_id(ci, si), "title": f"S{ci}: {s['title'].strip()}", "beat": s["beat"].strip(),
                         "kind": s["kind"], "voice": s["speaker"].strip() if s["kind"] == "speaking" else NARRATOR}
                        for ci, ch in enumerate(chapters, 1) for si, s in enumerate(ch["shots"], 1)]}
 
-    return _generate(_script_system(body.look, body.format), user, "shot_list", _script_schema(), check, attempts=3)
+    return _generate(_script_system(body.look, body.format, bool(library)), user, "shot_list", _script_schema(), check, attempts=3)
 
 
 # ------------------------------------------------------------------ 2. style + style sheet
@@ -442,8 +477,18 @@ REALISTIC_STYLE_EXAMPLE = {
 }
 
 
-def _style_system(look: str) -> str:
-    return STYLE_COMMON_HEAD + STYLE_LOOK[look] + STYLE_COMMON_TAIL
+STYLE_LIBRARY = """
+The characters are real people supplied as photographs, so the sheet must NOT contain any: return an empty
+`characters` list. Their clothing is fixed by their photos (described in the cast list): build the palette's wardrobe
+colours from it, and choose backgrounds and props that contrast with what they wear. The sheet shows props,
+backgrounds and the palette only. Never mention people, faces, clothing or wardrobe in the style paragraph or the
+palette (the sheet image would then draw people on it): write colours only as colours, and describe materials and
+light, not wearers. This overrides the ending rule above: the style paragraph ends with "keep the same objects in
+every frame" (no people, no clothing)."""
+
+
+def _style_system(look: str, library: bool = False) -> str:
+    return STYLE_COMMON_HEAD + STYLE_LOOK[look] + (STYLE_LIBRARY if library else "") + STYLE_COMMON_TAIL
 
 
 def _style_schema() -> dict:
@@ -461,15 +506,21 @@ def _cast_names(body: StyleIn) -> list[str]:
 
 @router.post("/style")
 def write_style(body: StyleIn) -> dict:
-    cast = _cast_names(body)
+    library = bool(body.characters)
+    cast = _library_names(body) if library else _cast_names(body)
     shots = [{"title": s.title, "kind": s.kind, "beat": s.beat} for s in body.shots]
     direction = body.visual_style.strip() or DEFAULT_DIRECTION[body.look]
     example = _example() if body.look == "illustrated" else REALISTIC_STYLE_EXAMPLE
+    if library:
+        example = {"style": example["style"].replace("the same people, clothing and objects", "the same objects"),
+                   "sheet": {**example["sheet"], "characters": [],
+                             "palette": re.sub(r"[^.]*\b(wardrobe|clothing)\b[^.]*\.\s*", "", example["sheet"]["palette"])}}
     roles = {c.name.strip(): c.role.strip() for c in body.cast}
     topic = "phishing emails" if body.look == "illustrated" else "running good meetings"
     user = (f"{_brief_block(body)}\n\nVisual direction: {direction}\n\n"
             + ("Cast (the sheet's characters, exactly these names):\n"
-               + "\n".join(f"- {n}" + (f": {roles[n]}" if roles.get(n) else "") for n in cast) + "\n\n" if cast else "")
+               + "\n".join(f"- {n}" + (f": {roles[n]}" if roles.get(n) else "") for n in cast) + "\n\n"
+               if cast and not library else "")
             + (f"Shot list the visuals must serve (props and settings should cover what these beats show):\n"
                f"{json.dumps(shots, indent=1)}\n\n" if shots else "")
             + f"Worked example of the required level of detail (a different video, about {topic}):\n"
@@ -484,13 +535,15 @@ def write_style(body: StyleIn) -> dict:
         problems = []
         if not data["style"].strip():
             problems.append("style is empty")
+        if library and sheet["characters"]:
+            problems.append("characters must be an empty list: the cast are real photographs, not drawn on the sheet")
         if len(sheet["characters"]) > 3:
             problems.append("at most 3 characters")
         for c in sheet["characters"]:
             if not re.match(r"^[^:,]{1,30}[:,]", c):
                 problems.append(f"character must start with its name followed by ':': {c[:60]!r}")
         have = {_norm(_character_name(c)) for c in sheet["characters"]}
-        for n in cast:
+        for n in ([] if library else cast):
             if _norm(n) not in have:
                 problems.append(f"the sheet has no character named {n!r}; the cast must appear exactly")
         for p in sheet["props"]:
@@ -504,7 +557,7 @@ def write_style(body: StyleIn) -> dict:
             raise ValueError("\n".join(problems))
         return {"style": data["style"].strip(), "sheet": sheet}
 
-    return _generate(_style_system(body.look), user, "style_sheet", _style_schema(), check, attempts=3)
+    return _generate(_style_system(body.look, library), user, "style_sheet", _style_schema(), check, attempts=3)
 
 
 # ------------------------------------------------------------------ 3. frame prompts
@@ -634,8 +687,8 @@ FRAMES_EXAMPLE = {
 }
 
 
-def _frames_system(look: str) -> str:
-    return FRAMES_CORE + "\n" + FRAMES_LOOK[look] + "\n" + FRAMES_KIND
+def _frames_system(look: str, library: bool = False) -> str:
+    return FRAMES_CORE + "\n" + FRAMES_LOOK[look] + ("\n" + LIBRARY_RULES if library else "") + "\n" + FRAMES_KIND
 
 
 def _frames_schema(keys: list[str]) -> dict:
@@ -652,7 +705,8 @@ def write_frames(body: FramesIn) -> dict:
         raise HTTPException(422, str(exc))
     if any(not s.beat.strip() for s in body.shots):
         raise HTTPException(422, "every shot needs its script (beat) first: generate the script, or write it")
-    phrases = _asset_phrases(body.sheet)
+    library = _library_names(body)
+    phrases = _asset_phrases(body.sheet, library)
     if not phrases:
         raise HTTPException(422, "the style sheet has no characters or props to draw from")
     ids = [s.id for s in body.shots]
@@ -703,9 +757,12 @@ def write_frames(body: FramesIn) -> dict:
                                         f"they speak to the other character")
         if problems:
             raise ValueError("\n".join(problems))
-        return {"scenes": [{k: v for k, v in g.items() if k != "uses"} for g in got]}
+        lib = {_norm(n): n for n in library}
+        return {"scenes": [{**{k: v for k, v in g.items() if k != "uses"},
+                            **({"characters": [lib[_norm(k)] for k in g["uses"] if _norm(k) in lib]} if library else {})}
+                           for g in got]}
 
-    return _generate(_frames_system(body.look), user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3)
+    return _generate(_frames_system(body.look, bool(library)), user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3)
 
 
 # ------------------------------------------------------------------ 4. lines (dialogue + narration)

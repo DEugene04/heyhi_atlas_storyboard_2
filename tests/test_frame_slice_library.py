@@ -1,0 +1,257 @@
+"""
+Casting real people from the character library: their photograph is attached to every start frame they
+appear in, the AI is told the cast is fixed and never describes them, and the project carries its own copies.
+No network, key or GPU.
+"""
+from __future__ import annotations
+
+import json
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app import frame_slice
+from app import frame_slice_ai as ai
+from bench import h3_three_frame_pipeline as h3
+from tests.test_frame_slice_ai import BRIEF, FakeOpenAI, _chapters
+from tests.test_h3_sheet_pipeline import FakeClient, _args
+
+LIB = {"Maya": "char_maya", "Leo": "char_leo"}
+
+
+def _scene(sid="scene1_shot1", **kw):
+    return {"id": sid, "start": "Maya stands in a bright office.", "middle": "Same office. Maya lifts a hand.",
+            "end": "Same office. Maya nods.", "motion_a": "Maya lifts a hand.", "motion_b": "Maya nods.", **kw}
+
+
+def _data(**kw):
+    return {"style": "photoreal", "look": "realistic", "library": dict(LIB), "scenes": [_scene()], **kw}
+
+
+def _photos(out: Path, names=("Maya", "Leo")):
+    for n in names:
+        p = h3.character_path(out, n)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"photo")
+
+
+def _manifest(tmp_path, data):
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(data))
+    return h3.load_manifest(path)
+
+
+# ------------------------------------------------------------------ the pipeline
+def test_start_frame_gets_the_sheet_then_each_photo_and_is_told_to_keep_them(tmp_path):
+    d = _data(scenes=[_scene(characters=["Maya", "Leo"])], sheet={"props": ["a plant pot"]})
+    _photos(tmp_path)
+    h3.sheet_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    h3.sheet_path(tmp_path).write_bytes(b"sheet")
+    client = FakeClient()
+    h3.generate_frames(_args(), d, d["scenes"], tmp_path, client)
+    (_, start, names), (_, middle, mnames), (_, end, enames) = client.images.calls
+    assert names == ["style_sheet.png", "maya.png", "leo.png"]
+    assert "Image 2 is a real photograph of Maya" in start and "Image 3 is a real photograph of Leo" in start
+    assert "EXACTLY as in that photograph" in start
+    assert mnames == ["scene1_shot1_start.png"] and enames == ["scene1_shot1_middle.png"]   # the end continues from the middle only
+    assert "keeps exactly the face, skin, hair, build and clothes" in middle and "keeps exactly" in end
+
+
+def test_without_a_sheet_the_photos_are_images_one_and_two(tmp_path):
+    d = _data(scenes=[_scene(characters=["Leo", "Maya"])])
+    _photos(tmp_path)
+    client = FakeClient()
+    h3.generate_frames(_args(), d, d["scenes"], tmp_path, client)
+    assert client.images.calls[0][2] == ["leo.png", "maya.png"]
+    assert "Image 1 is a real photograph of Leo" in client.images.calls[0][1]
+    assert "STYLE ONLY" not in client.images.calls[0][1]
+
+
+def test_a_speaker_in_the_library_is_in_their_own_frame_and_a_scene_can_have_nobody(tmp_path):
+    d = _data(scenes=[_scene(kind="speaking", voice="Leo"), _scene("scene1_shot2", characters=[])])
+    assert h3.scene_characters(d, d["scenes"][0]) == ["Leo"] and h3.scene_characters(d, d["scenes"][1]) == []
+    assert h3.scene_characters({"scenes": []}, d["scenes"][0]) == []        # no library: unchanged behaviour
+
+
+def test_a_project_without_a_library_prompts_exactly_as_before():
+    plain = {"style": "photoreal", "look": "realistic", "scenes": [_scene(kind="speaking", voice="Leo")]}
+    assert "photograph" not in h3.image_prompt(plain, plain["scenes"][0], "start")
+    assert "keeps exactly" not in h3.image_prompt(plain, plain["scenes"][0], "middle")
+
+
+def test_the_sheet_page_and_its_reuse_wording_contain_no_people_in_library_mode():
+    d = _data(sheet={"palette": "warm", "props": ["a plant pot"]})
+    assert "NO people at all" in h3.sheet_prompt(d)
+    start = h3.image_prompt(d, d["scenes"][0], "start")
+    assert "(it contains no people)" in start and "faces" not in start and "props and settings" in start
+    plain = {k: v for k, v in d.items() if k != "library"}                      # without a library: unchanged wording
+    assert "NO people" not in h3.sheet_prompt(plain) and "people's faces and clothing" in h3.image_prompt(plain, plain["scenes"][0], "start")
+
+
+def test_missing_photos_stop_before_any_paid_call(tmp_path):
+    d = _data(scenes=[_scene(characters=["Maya"])])
+    client = FakeClient()
+    with pytest.raises(FileNotFoundError, match="Character photographs missing"):
+        h3.generate_frames(_args(), d, d["scenes"], tmp_path, client)
+    assert not client.images.calls
+
+
+def test_a_style_reference_cannot_be_mixed_with_a_library(tmp_path):
+    ref = tmp_path / "s.png"
+    ref.write_bytes(b"x")
+    with pytest.raises(ValueError, match="library"):
+        h3.generate_frames(_args(style_reference=ref), _data(), _data()["scenes"], tmp_path, FakeClient())
+
+
+def test_manifest_checks_the_library_and_scene_characters(tmp_path):
+    assert _manifest(tmp_path, _data(scenes=[_scene(characters=["Maya"])]))["library"] == LIB
+    with pytest.raises(ValueError, match="library"):
+        _manifest(tmp_path, _data(library={"Maya": ""}))
+    with pytest.raises(ValueError, match="differ only"):
+        _manifest(tmp_path, _data(library={"Maya": "a", "maya": "b"}))
+    with pytest.raises(ValueError, match="characters"):
+        _manifest(tmp_path, _data(scenes=[_scene(characters=["Nobody"])]))
+    with pytest.raises(ValueError, match="characters"):
+        _manifest(tmp_path, _data(scenes=[_scene(characters=["Maya", "Maya"])]))
+
+
+# ------------------------------------------------------------------ the API
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    Image.new("RGB", (40, 30), (200, 100, 50)).save(lib / "maya.jpeg")           # a non-PNG source, as in the real library
+    Image.new("RGB", (40, 30), (50, 100, 200)).save(lib / "leo.png")
+    (lib / "index.json").write_text(json.dumps([
+        {"char_id": "char_maya", "name": "Maya", "description": "orange tee", "tags": ["female", "realism"], "image_path": "maya.jpeg"},
+        {"char_id": "char_leo", "name": "Leo", "description": "plaid shirt", "tags": ["male", "realism"], "image_path": "leo.png"}]))
+    monkeypatch.setenv("ATLAS_CHARACTER_LIBRARY", str(lib))
+    monkeypatch.setattr(frame_slice, "FS_ROOT", tmp_path / "projects")
+    (tmp_path / "projects").mkdir()
+    import main
+    return TestClient(main.app)
+
+
+def _project(**kw):
+    return {"style": "s", "look": "realistic", "library": dict(LIB), "scenes": [_scene(characters=["Maya"])], **kw}
+
+
+def test_the_library_is_listed_with_image_urls_and_served(client):
+    rows = client.get("/frame-slice/characters").json()
+    assert [r["char_id"] for r in rows] == ["char_maya", "char_leo"] and rows[0]["name"] == "Maya"
+    assert client.get(rows[0]["image_url"]).status_code == 200
+    assert client.get("/frame-slice/characters/nope/image").status_code == 404
+
+
+def test_saving_copies_each_photo_into_the_project_as_png(client, tmp_path):
+    r = client.post("/frame-slice/projects", json=_project())
+    assert r.status_code == 200, r.text
+    pid = r.json()["project_id"]
+    for name in LIB:
+        with Image.open(h3.character_path(tmp_path / "projects" / pid, name)) as im:
+            assert im.format == "PNG" and im.size == (40, 30)
+
+
+def test_an_unknown_library_id_is_refused_and_leaves_no_project(client, tmp_path):
+    r = client.post("/frame-slice/projects", json=_project(library={"Maya": "char_nope"}))
+    assert r.status_code == 422 and "char_nope" in r.json()["detail"]
+    assert not list((tmp_path / "projects").iterdir())
+
+
+def test_no_library_on_this_machine_is_a_clear_error(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("ATLAS_CHARACTER_LIBRARY", str(tmp_path / "empty"))
+    assert client.get("/frame-slice/characters").status_code == 503
+    assert client.post("/frame-slice/projects", json=_project()).status_code == 503
+
+
+# ------------------------------------------------------------------ the AI stages
+@pytest.fixture
+def ai_client(monkeypatch):
+    import main
+    c = TestClient(main.app)
+
+    def use(*replies):
+        fake = FakeOpenAI(*[r if isinstance(r, str) else json.dumps(r) for r in replies])
+        monkeypatch.setattr(ai, "_client", lambda: fake)
+        return fake
+    return c, use
+
+
+CAST = [{"name": "Maya", "description": "orange tee, wavy brown hair"}, {"name": "Leo", "description": "plaid shirt, beard"}]
+REAL = {"look": "realistic", "characters": CAST}
+
+
+def test_the_script_is_told_the_cast_is_fixed_and_may_not_invent_one(ai_client):
+    c, use = ai_client
+    fake = use(_chapters(1, 2, cast=[{"name": "Maya", "role": "host"}, {"name": "Leo", "role": "guest"}]))
+    r = c.post("/frame-slice/ai/script", json={**BRIEF, **REAL, "scenes": 1, "shots_per_scene": 2})
+    assert r.status_code == 200, r.text
+    assert [m["name"] for m in r.json()["cast"]] == ["Maya", "Leo"]
+    user, system = fake.calls[0]["messages"][1]["content"], fake.calls[0]["messages"][0]["content"]
+    assert "Maya: orange tee" in user and "Never describe a cast member's face" in system
+
+
+def test_an_invented_cast_member_is_sent_back(ai_client):
+    c, use = ai_client
+    fake = use(_chapters(1, 2, cast=[{"name": "Priya", "role": "x"}]),
+               _chapters(1, 2, cast=[{"name": "Maya", "role": "x"}]))
+    assert c.post("/frame-slice/ai/script", json={**BRIEF, **REAL, "scenes": 1, "shots_per_scene": 2}).status_code == 200
+    assert "'Priya' is not one of the given characters" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_a_dialogue_needs_two_library_characters(ai_client):
+    c, use = ai_client
+    use()
+    body = {**BRIEF, "look": "realistic", "format": "dialogue", "characters": CAST[:1], "scenes": 1, "shots_per_scene": 2}
+    assert c.post("/frame-slice/ai/script", json=body).status_code == 422
+
+
+def test_the_style_sheet_has_no_characters_when_the_cast_is_photographs(ai_client):
+    c, use = ai_client
+    sheet = {"palette": "warm", "characters": [], "props": ["a plant pot"], "backgrounds": ["a bright office"]}
+    fake = use({"style": "s", "sheet": {**sheet, "characters": ["Maya: drawn"]}}, {"style": "s", "sheet": sheet})
+    r = c.post("/frame-slice/ai/style", json={**BRIEF, **REAL})
+    assert r.status_code == 200 and r.json()["sheet"]["characters"] == []
+    assert "characters must be an empty list" in fake.calls[1]["messages"][-1]["content"]
+    assert "must NOT contain any" in fake.calls[0]["messages"][0]["content"]
+    assert "Priya:" not in fake.calls[0]["messages"][1]["content"]            # the worked example has no drawn cast
+    example = fake.calls[0]["messages"][1]["content"]
+    assert "the same people" not in example and "wardrobe" not in example     # nor any wording that would draw people
+
+
+def test_frames_list_the_cast_as_assets_and_return_who_is_in_each_shot(ai_client):
+    c, use = ai_client
+    sheet = {"palette": "warm", "props": ["a plant pot"], "backgrounds": ["a bright office"]}
+    frame = {"id": "scene1_shot1", "uses": ["Maya", "Leo", "a plant pot"],
+             "start": "A bright office. Maya on the left and Leo on the right, beside a plant pot.",
+             "middle": "Same office. Maya lifts a hand.", "end": "Same scene. Leo nods.",
+             "motion_a": "Maya lifts a hand while speaking to Leo.", "motion_b": "Leo nods."}
+    fake = use({"shots": [frame]})
+    body = {**BRIEF, **REAL, "format": "dialogue", "style": "s", "sheet": sheet,
+            "shots": [{"id": "scene1_shot1", "title": "t", "beat": "Idea.", "kind": "speaking", "voice": "Maya"}]}
+    r = c.post("/frame-slice/ai/frames", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["scenes"][0]["characters"] == ["Maya", "Leo"] and "uses" not in r.json()["scenes"][0]
+    enum = fake.calls[0]["response_format"]["json_schema"]["schema"]["properties"]["shots"]["items"]["properties"]["uses"]["items"]["enum"]
+    assert enum == ["Maya", "Leo", "a plant pot"]
+
+
+def test_frames_without_a_library_do_not_add_characters(ai_client):
+    c, use = ai_client
+    sheet = {"palette": "warm", "characters": ["Ava, a woman"], "props": ["a plant pot"], "backgrounds": ["b"]}
+    use({"shots": [{"id": "scene1_shot1", "uses": ["Ava"], "start": "B. Ava stands.", "middle": "Same b. Lift.",
+                    "end": "Same b. Nod.", "motion_a": "Ava lifts.", "motion_b": "Ava nods."}]})
+    r = c.post("/frame-slice/ai/frames", json={**BRIEF, "style": "s", "sheet": sheet,
+               "shots": [{"id": "scene1_shot1", "title": "t", "beat": "Idea."}]})
+    assert r.status_code == 200 and "characters" not in r.json()["scenes"][0]
+
+
+def test_a_dialogue_too_short_to_hold_two_speakers_is_refused_up_front(ai_client):
+    c, use = ai_client
+    use()
+    body = {**BRIEF, "look": "realistic", "format": "dialogue", "scenes": 1, "shots_per_scene": 3}
+    r = c.post("/frame-slice/ai/script", json=body)
+    assert r.status_code == 422 and "at least 4 shots" in r.json()["detail"]

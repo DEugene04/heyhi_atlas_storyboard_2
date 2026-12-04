@@ -176,6 +176,7 @@ function stage1() {
     h("div", { class: "panel" }, h("div", { class: "field" }, h("label", {}, "Open a saved project"),
       h("div", { class: "input-action" }, picker,
         h("button", { class: "button secondary", onclick: () => picker.value && setProject(picker.value) }, "Open")))),
+    castPanel(d),
     aiPanel(d),
     voicePanel(d),
     h("div", { class: "panel" }, h("h3", {}, "New storyboard"),
@@ -211,7 +212,8 @@ const aiShots = d => d.scenes.map(({ id, title, beat, kind, voice, motion_a, mot
 const hasContent = d => d.scenes.some(sc => (sc.start || sc.beat || "").trim());
 async function aiStage(stage, d) {
   const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English",
-    look: d.look || "illustrated", format: a.format };
+    look: d.look || "illustrated", format: a.format,
+    characters: (d.look || "illustrated") === "realistic" ? libraryCast(d) : [] };
   d.language = base.language; d.format = a.format;   // saved with the project: H3's speech tag and the speakers' gaze depend on them
   const merge = out => out.scenes.forEach(o => { const sc = d.scenes.find(x => x.id === o.id); if (sc) Object.assign(sc, o); });
   if (stage === "script") {
@@ -304,6 +306,39 @@ function voicePanel(d) {
       narrated && voicePicker(d, "narrator", "Narrator voice"),
       ...names.map(n => voicePicker(d, n, `Voice for ${n}`))));
 }
+// The character library: real photographs the video keeps exactly. Picked characters go to the AI as a fixed
+// cast, and their photos are attached to every start frame they appear in.
+async function loadCharacters() {
+  if (state.characters !== undefined) return;
+  state.characters = null;                               // loading
+  try { state.characters = await api("/characters"); } catch (e) { state.characters = []; state.charactersError = e.message; }
+  renderAll();
+}
+const castName = c => c.name || c.char_id.replace(/^char_/, "").split("_")[0].replace(/^./, m => m.toUpperCase());
+const libraryCast = d => Object.entries(d.library || {}).map(([name, id]) => ({ name,
+  description: state.characters?.find(c => c.char_id === id)?.description || "" }));
+function castPanel(d) {
+  if ((d.look || "illustrated") !== "realistic") return null;
+  loadCharacters();
+  d.library ??= {};
+  const list = (state.characters || []).filter(c => c.tags.includes("realism"));
+  const chosen = id => Object.values(d.library).includes(id);
+  const toggle = c => {
+    const name = castName(c);
+    if (chosen(c.char_id)) delete d.library[name];
+    else if (Object.keys(d.library).length >= 3) { notice("A video can cast at most 3 characters.", true); return; }
+    else d.library[name] = c.char_id;
+    renderAll();
+  };
+  return h("div", { class: "panel" }, h("h3", {}, "Cast from your character library"),
+    h("p", { class: "muted" }, "Pick the real people who appear in the video (up to 3). Each keeps the exact face, hair and clothes of their photo in every shot. " +
+      (state.characters === null ? "Loading the library…" : state.charactersError ? `Library unavailable (${state.charactersError}).` :
+        !list.length ? "No realistic characters in the library." : "Pick none to let the AI draw the cast instead.")),
+    h("div", { class: "cast-grid" }, ...list.map(c => h("button", { type: "button", class: "cast-card" + (chosen(c.char_id) ? " chosen" : ""),
+      title: c.description, onclick: () => toggle(c) },
+      h("img", { src: c.image_url, alt: castName(c), loading: "lazy" }),
+      h("span", {}, castName(c) + (chosen(c.char_id) ? " ✓" : ""))))));
+}
 function aiPanel(d) {
   const a = state.ai;
   const text = (k, label, rows, ph) => h("div", { class: "field span-2" }, h("label", {}, label),
@@ -356,6 +391,9 @@ function sceneEditor(d, sc, i) {
             .map(([v, l]) => h("option", { value: v, selected: (sc.kind || "action") === v }, l)))),
       h("div", { class: "field" }, h("label", {}, "Voice (narrator, or the speaking character's name)"),
         h("input", { value: sc.voice || "narrator", oninput: e => { sc.voice = e.target.value.trim(); } })),
+      Object.keys(d.library || {}).length > 0 && h("div", { class: "field" }, h("label", {}, "Library characters in the start frame (comma separated)"),
+        h("input", { value: (sc.characters || []).join(", "), placeholder: Object.keys(d.library).join(", "),
+          oninput: e => { sc.characters = e.target.value.split(",").map(x => x.trim()).filter(Boolean); } })),
       field("line_a", "Line, first half (spoken over start → middle)", 2),
       field("line_b", "Line, second half (spoken over middle → end)", 2),
       h("div", { class: "field span-2" },
@@ -384,6 +422,7 @@ function cleanDraft() {
   });
   d.style = (d.style || "").trim();
   if (d.voices && !Object.keys(d.voices).length) delete d.voices;
+  if (d.look !== "realistic" || !Object.keys(d.library || {}).length) { delete d.library; d.scenes.forEach(sc => delete sc.characters); }
   delete d.cast;                                   // authoring helper only: the sheet's characters carry it on
   return d;
 }
