@@ -215,6 +215,41 @@ def test_render_prints_a_counter_and_progress_per_clip(tmp_path, capsys, monkeyp
     assert "... generating, 0m 31s so far" in text
 
 
+def test_render_resumes_where_it_was_cut(tmp_path, monkeypatch, capsys):
+    data = {"style": "s", "scenes": [{"id": f"p{i}", "shape": "pair", "upload": ["start", "end"],
+                                      "video_prompt_a": "go"} for i in (1, 2, 3)]}
+    out = tmp_path / "out"
+    for sc in data["scenes"]:
+        for phase in ("start", "end"):
+            h3.frame_path(out, sc["id"], phase).parent.mkdir(parents=True, exist_ok=True)
+            h3.frame_path(out, sc["id"], phase).write_bytes(b"x")
+    h3.clip_path(out, "p1", "a").parent.mkdir(parents=True, exist_ok=True)
+    h3.clip_path(out, "p1", "a").write_bytes(b"finished")                       # rendered before the cut
+    stale = h3.clip_path(out, "p2", "a").with_name("p2_a.webm.part")
+    stale.write_bytes(b"half")                                                  # a write the cut interrupted
+    made = []
+
+    class FakeVideo:
+        def generate(self, prompt, refs, **kw):
+            made.append(kw["first_frame"].name)
+            if len(made) == 2:
+                raise RuntimeError("connection lost")                           # cut again, mid-run
+            return {"webm_bytes": b"webm", "generation_seconds": 1}
+
+    monkeypatch.setattr(h3, "h3_client", lambda *a, **k: FakeVideo())
+    args = Namespace(execute=True, seconds=5, server_url="http://gpu.invalid:8002", runner=Path("/none"),
+                     steps=12, resolution="768P", seed=900)
+    with pytest.raises(RuntimeError):
+        h3.render_video(args, data, data["scenes"], out)
+    assert made == ["p2_start.png", "p3_start.png"]                             # p1 skipped, p2 redone despite its .part
+    assert h3.clip_path(out, "p1", "a").read_bytes() == b"finished"             # never touched
+    assert h3.clip_path(out, "p2", "a").read_bytes() == b"webm" and not stale.exists()
+    assert not h3.clip_path(out, "p3", "a").exists()                            # the failed one left no half clip
+    made.clear()
+    h3.render_video(args, data, data["scenes"], out)                            # resume: only p3 is left
+    assert made == ["p3_start.png"] and "Keeping rendered clip" in capsys.readouterr().out
+
+
 def test_realistic_look_switches_the_wording_and_illustrated_is_unchanged(data):
     illustrated = {**data, "scenes": data["scenes"]}
     realistic = {**data, "look": "realistic"}

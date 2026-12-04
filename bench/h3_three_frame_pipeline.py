@@ -668,11 +668,14 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
                         prompt, [], first_frame=start_image, last_frame=end_image,
                         duration=round(args.seconds), seed=seed, on_status=_status_printer())
                     output.parent.mkdir(parents=True, exist_ok=True)
-                    output.write_bytes(result["webm_bytes"])
+                    partial = output.with_name(output.name + ".part")
+                    partial.write_bytes(result["webm_bytes"])
+                    os.replace(partial, output)          # a cut mid-write must never leave a half clip that counts as rendered
                     done += 1
                     print(f"Saved {output} ({result['generation_seconds']}s on the server)")
                     print(progress_line(done, total, time.monotonic() - began), flush=True)
                 continue
+            partial = output.with_name(output.name + ".part")
             command = [
                 sys.executable, str(args.runner), "--mode", "fl2va",
                 "--diffusion-model", str(args.model), "--lora", str(args.lora),
@@ -680,12 +683,13 @@ def render_video(args: argparse.Namespace, data: dict, scenes: list[dict], out: 
                 "--prompt-file", str(prompt_file), "--seconds", str(args.seconds),
                 "--steps", str(args.steps or LOCAL_STEPS), "--seed", str(seed),
                 "--backend", args.backend, "--max-vram", args.max_vram,
-                "--output", str(output),
+                "--output", str(partial),
             ]
             print(f"[{done + 1}/{total}] {shlex.join(command)}")
             if args.execute:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run(command + ["--run"], check=True)
+                os.replace(partial, output)              # same rule: only a finished clip gets the real name
                 done += 1
                 print(progress_line(done, total, time.monotonic() - began), flush=True)
     if not args.execute:
