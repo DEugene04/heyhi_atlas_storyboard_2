@@ -265,3 +265,35 @@ def test_the_library_folder_is_the_one_the_rest_of_the_app_uses(monkeypatch, tmp
     import main
     monkeypatch.setenv("ATLAS_CHAR_LIB", str(tmp_path / "custom"))
     assert character_library_root() == (tmp_path / "custom").resolve() and main.CHAR_LIB_ROOT.name == "character_library"
+
+
+# ------------------------------------------------------------------ slides: a presenter in a bubble
+def _slides(**kw):
+    scene = _scene(kind="speaking", voice="Maya", line_a="Look at this number.", line_b="It doubled.",
+                   start="Title slide: 'Sales' with a bar chart.", motion_a="A red circle is drawn round 73%.",
+                   motion_b="The circle fades.")
+    return {**_data(scenes=[scene]), "look": "slides", "library": {"Maya": "char_maya"}, **kw}
+
+
+def test_a_slides_video_needs_exactly_one_presenter(tmp_path):
+    _manifest(tmp_path, _slides())
+    with pytest.raises(ValueError, match="exactly one character"):
+        _manifest(tmp_path, _slides(library=dict(LIB)))
+
+
+def test_the_presenter_is_in_every_slide_and_the_bubble_is_asked_for(tmp_path):
+    d = _manifest(tmp_path, _slides(sheet={"props": ["bar chart"]}))
+    scene = d["scenes"][0]
+    assert h3.scene_characters(d, {**scene, "voice": "narrator", "kind": "action"}) == ["Maya"]
+    start = h3.image_prompt(d, scene, "start")
+    assert "circular bubble" in start and "chest-up" in start and "photograph of Maya" in start
+    assert "Title slide: 'Sales'" in start and "spelled exactly" in start
+    end = h3.image_prompt(d, scene, "end")
+    assert "every piece of text stay exactly as in Image 1" in end
+
+
+def test_the_presenter_clip_only_animates_the_bubble_and_the_slide_highlight(tmp_path):
+    d = _manifest(tmp_path, _slides())
+    prompt = h3.video_prompt(d, d["scenes"][0], "a")
+    assert "A red circle is drawn round 73%." in prompt and "bubble in the bottom-right corner" in prompt
+    assert "<d>[en] Look at this number.</d>" in prompt

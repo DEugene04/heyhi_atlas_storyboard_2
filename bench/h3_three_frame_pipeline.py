@@ -28,7 +28,7 @@ LOCAL_STEPS = 4   # sd-cli runs with the turbo LoRA; a normal sd-server defaults
 # The manifest's "look" picks the wording that is style-specific: an illustrated storyboard
 # is told to keep line weight and palette, a realistic one to keep faces, clothing and
 # lighting. "illustrated" is the default and its text is the original, unchanged.
-LOOKS = ("illustrated", "realistic")
+LOOKS = ("illustrated", "realistic", "slides")
 LOOK_TEXT = {
     "illustrated": {
         "art_rules": (
@@ -53,6 +53,8 @@ LOOK_TEXT = {
         "video_noun": "One continuous animated educational illustration. ",
         "video_keep": "Preserve identities, layout and palette. ",
         "take_noun": "One continuous animated take",
+        "speak_keep": "The room, its colors and lighting stay exactly the same.",
+        "edit_keep": "",
     },
     "realistic": {
         "art_rules": (
@@ -78,6 +80,39 @@ LOOK_TEXT = {
         "video_noun": "One continuous realistic video shot. ",
         "video_keep": "Preserve identities, faces, clothing, layout and lighting. ",
         "take_noun": "One continuous realistic take",
+        "speak_keep": "The room, its colors and lighting stay exactly the same.",
+        "edit_keep": "",
+    },
+    # A presentation: every frame is a finished slide (its text drawn by the image model) with the
+    # presenter chest-up in a round bubble. The video model only animates: the presenter speaking,
+    # and highlights on the slide (a circle drawn round a number, an arrow, a reveal).
+    "slides": {
+        "art_rules": (
+            "16:9 presentation slide with a clean modern design. Draw the slide's text as crisp, "
+            "correctly spelled, perfectly legible type, only where the scene description gives it, "
+            "spelled exactly as written there; no other, extra or garbled text, no logos, no "
+            "watermark. The presenter appears chest-up (head, shoulders and upper chest only) inside "
+            "a circular bubble with a thin border in the bottom-right corner, about a fifth of the "
+            "slide height, facing the camera. Slide content never goes under the bubble."),
+        "sheet_intro": "Create a 16:9 slide-design reference page for a presentation deck. ",
+        "sheet_items": (("props", "Icons, shapes, arrows, callouts and chart styles the slides may reuse, drawn separately"),
+                        ("backgrounds", "Slide layouts and background treatments, as small separate panels")),
+        "sheet_rules": (
+            "This is a design reference page, not a slide. Lay out the items in a clean grid with "
+            "generous spacing, each shown large and complete, nothing overlapping, all in exactly the "
+            "same design style, typography feel and palette. Show any text only as plain gray bars: no "
+            "readable words, letters, numbers, logos or watermark anywhere on the page."),
+        "start_reuse": "color palette, design style, typography feel, layout grid, icon and chart style",
+        "start_reuse_library": "color palette, design style, typography feel, layout grid, icon and chart style",
+        "scene_noun": "presentation slide",
+        "video_noun": "One continuous animated presentation slide. ",
+        "video_keep": "Keep the slide's layout, text and colors and the presenter's face exactly. ",
+        "take_noun": "One continuous presentation take",
+        "speak_keep": ("The slide's layout, text, colors and background stay exactly the same; only the animation "
+                       "described above moves on the slide. The presenter stays chest-up inside the circular "
+                       "bubble in the bottom-right corner."),
+        "edit_keep": (" The slide's layout, background and every piece of text stay exactly as in Image 1 and keep "
+                      "their position, except for the described change. The presenter bubble stays in place."),
     },
 }
 ART_RULES = LOOK_TEXT["illustrated"]["art_rules"]
@@ -201,6 +236,8 @@ def load_manifest(path: Path) -> dict:
         raise ValueError("'library' must map each character's name to its library character id")
     if len({character_slug(k) for k in library}) != len(library):
         raise ValueError("'library' has two names that differ only in punctuation or case")
+    if data.get("look") == "slides" and len(library) != 1:
+        raise ValueError("A 'slides' video needs exactly one character in 'library': the presenter in the bubble")
     seen = set()
     for scene in data["scenes"]:
         if not isinstance(scene, dict):
@@ -258,7 +295,9 @@ def scene_characters(data: dict, scene: dict) -> list[str]:
     if not library:
         return []
     names = scene.get("characters")
-    if names is None:
+    if names is None and data.get("look") == "slides":
+        names = list(library)          # the presenter is in the bubble of every slide
+    elif names is None:
         names = [scene["voice"]] if is_speaking(scene) and scene.get("voice") in library else []
     return list(names)
 
@@ -338,12 +377,12 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
     if phase == "middle":
         return (
             "Image 1 is the approved opening frame and the edit target. "
-            f"Create its middle action state.{keep} Style: {style}\n"
+            f"Create its middle action state.{keep}{look['edit_keep']} Style: {style}\n"
             f"Visible change: {description}\nMotion leading here: {scene['motion_a']}\n{ART_RULES}"
         )
     return (
         "Image 1 is the approved middle frame and the edit target. "
-        f"Create the closing action state, continuing from it.{keep} "
+        f"Create the closing action state, continuing from it.{keep}{look['edit_keep']} "
         f"Style: {style}\n"
         f"Visible change: {description}\nMotion leading here: {scene['motion_b']}\n{ART_RULES}"
     )
@@ -575,8 +614,8 @@ def speaking_prompt(data: dict, scene: dict, phase: str) -> str:
     to = "to the person they are facing" if data.get("format") == "dialogue" else "to camera"
     return (
         f"integrated_multimodal_description: [Shot 1] {look_text(data)['take_noun']} starting from the first frame "
-        f"and ending on the last frame. {motion} The camera is locked and static. The room, its colors and "
-        f"lighting stay exactly the same. (S1) {speaker} speaks {to} in calm, measured, clear {language} with "
+        f"and ending on the last frame. {motion} The camera is locked and static. "
+        f"{look_text(data)['speak_keep']} (S1) {speaker} speaks {to} in calm, measured, clear {language} with "
         f"natural lip-sync and small facial movements: <d>[{tag}] {line}</d> After the line ends, the lips stay "
         f"closed.\n\noverall_soundscape: Quiet, clean room tone.\n\nnon_diegetic_music: N/A"
     )
