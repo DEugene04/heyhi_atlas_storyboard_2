@@ -128,7 +128,7 @@ def client(tmp_path, monkeypatch):
     (lib / "index.json").write_text(json.dumps([
         {"char_id": "char_maya", "name": "Maya", "description": "orange tee", "tags": ["female", "realism"], "image_path": "maya.jpeg"},
         {"char_id": "char_leo", "name": "Leo", "description": "plaid shirt", "tags": ["male", "realism"], "image_path": "leo.png"}]))
-    monkeypatch.setenv("ATLAS_CHARACTER_LIBRARY", str(lib))
+    monkeypatch.setenv("ATLAS_CHAR_LIB", str(lib))
     monkeypatch.setattr(frame_slice, "FS_ROOT", tmp_path / "projects")
     (tmp_path / "projects").mkdir()
     import main
@@ -162,7 +162,7 @@ def test_an_unknown_library_id_is_refused_and_leaves_no_project(client, tmp_path
 
 
 def test_no_library_on_this_machine_is_a_clear_error(client, monkeypatch, tmp_path):
-    monkeypatch.setenv("ATLAS_CHARACTER_LIBRARY", str(tmp_path / "empty"))
+    monkeypatch.setenv("ATLAS_CHAR_LIB", str(tmp_path / "empty"))
     assert client.get("/frame-slice/characters").status_code == 503
     assert client.post("/frame-slice/projects", json=_project()).status_code == 503
 
@@ -255,3 +255,13 @@ def test_a_dialogue_too_short_to_hold_two_speakers_is_refused_up_front(ai_client
     body = {**BRIEF, "look": "realistic", "format": "dialogue", "scenes": 1, "shots_per_scene": 3}
     r = c.post("/frame-slice/ai/script", json=body)
     assert r.status_code == 422 and "at least 4 shots" in r.json()["detail"]
+
+
+def test_the_library_folder_is_the_one_the_rest_of_the_app_uses(monkeypatch, tmp_path):
+    from app.libraries import character_library_root
+    monkeypatch.delenv("ATLAS_CHAR_LIB", raising=False)
+    monkeypatch.setenv("ATLAS_STORAGE_ROOT", str(tmp_path / "_storage" / "atlas_storyboard"))
+    assert character_library_root() == (tmp_path / "_storage" / "character_library").resolve()
+    import main
+    monkeypatch.setenv("ATLAS_CHAR_LIB", str(tmp_path / "custom"))
+    assert character_library_root() == (tmp_path / "custom").resolve() and main.CHAR_LIB_ROOT.name == "character_library"

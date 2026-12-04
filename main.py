@@ -101,7 +101,7 @@ from app.schemas import (
     ScenesIn, ScenesOut, SelectIn, SelectOut, UploadOut, MusicIn, MusicOut,
     RenderIn, RenderOut, VoiceEntry
 )
-from app.libraries import CharacterEntry, load_audio_index, load_character_index
+from app.libraries import CharacterEntry, character_library_root, load_audio_index, load_character_index
 
 from app.pipeline.patch_blueprint import patch_run, PatchError
 from app.pdf_review import router as pdf_review_router
@@ -115,9 +115,7 @@ STORAGE_ROOT = Path(
 ).resolve()
 
 # libraries are GLOBAL (not per-run); siblings of the run tree by default
-CHAR_LIB_ROOT = Path(
-    os.environ.get("ATLAS_CHAR_LIB", str(STORAGE_ROOT.parent / "character_library"))
-).resolve()
+CHAR_LIB_ROOT = character_library_root()
 AUDIO_LIB_ROOT = Path(
     os.environ.get("ATLAS_AUDIO_LIB", str(STORAGE_ROOT.parent / "audio_library"))
 ).resolve()

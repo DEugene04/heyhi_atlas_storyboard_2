@@ -21,6 +21,7 @@ CLI:
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -28,6 +29,13 @@ from pydantic import BaseModel, Field
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")                               # validates a snake_case id
 _LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z][a-z]{3})?(-[A-Z]{2})?$")   # Ensure language codes (BCP-47 style)
+
+
+def character_library_root() -> Path:
+    """Where the character library lives: ATLAS_CHAR_LIB, else next to the run storage (ATLAS_STORAGE_ROOT's
+    parent, i.e. _storage/character_library from the repo root). The one definition every endpoint uses."""
+    storage = Path(os.environ.get("ATLAS_STORAGE_ROOT", "_storage/atlas_storyboard")).resolve()
+    return Path(os.environ.get("ATLAS_CHAR_LIB", str(storage.parent / "character_library"))).resolve()
 
 
 class CharacterEntry(BaseModel):

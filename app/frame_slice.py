@@ -275,7 +275,8 @@ def defaults() -> dict:
 
 
 def _character_library() -> Path:
-    return Path(os.getenv("ATLAS_CHARACTER_LIBRARY") or REPO_ROOT / "_storage" / "character_library")
+    from app.libraries import character_library_root
+    return character_library_root()
 
 
 def _library_entries() -> dict:
