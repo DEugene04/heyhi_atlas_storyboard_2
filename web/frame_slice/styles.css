@@ -20,3 +20,11 @@ label.button{cursor:pointer;display:inline-block}
 .fig-cap{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .button.small.disabled{opacity:.5;pointer-events:none}
 label.button{cursor:pointer;display:inline-block}
+
+/* Voice picker: hear a sample, then choose */
+.voice-list { display: flex; flex-direction: column; gap: 4px; max-height: 280px; overflow-y: auto; margin-top: 8px; }
+.voice-row { display: flex; align-items: center; gap: 10px; padding: 4px 6px; border-radius: 8px; }
+.voice-row.chosen { outline: 2px solid currentColor; }
+.voice-row .voice-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice-play { width: 36px; padding: 4px 0; }
+.voice-play.playing { font-weight: 700; }

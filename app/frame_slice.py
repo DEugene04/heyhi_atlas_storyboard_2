@@ -19,6 +19,7 @@ defaults to a free preview that returns the plan the script prints.
     POST /frame-slice/projects/{id}/render      stage 'render'   (MiniMax H3 FL2VA sd-server, with execute)
     POST /frame-slice/projects/{id}/voice       stage 'voice'    (ElevenLabs speech-to-speech on the speaking clips, with execute)
     GET  /frame-slice/voices                    the ElevenLabs voices to choose a character's voice from
+    POST /frame-slice/projects/{id}/narrate     stage 'narrate'   (ElevenLabs text-to-speech: the narrator's lines, with execute)
     POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, character voices + optional narration + music)
     GET  /frame-slice/files/{id}/{path}         generated PNG / WebM / MP4
 
@@ -62,7 +63,7 @@ _AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 # generous: the GPU stage is the slow one (two renders per scene, ~12 min each at 768P:
 # a 15-shot storyboard is 6-10 h)
-_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 14 * 3600, "voice": 30 * 60, "assemble": 15 * 60}
+_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 14 * 3600, "voice": 30 * 60, "narrate": 30 * 60, "assemble": 15 * 60}
 
 router = APIRouter(prefix="/frame-slice", tags=["Frame slice UI"])
 
@@ -100,6 +101,7 @@ def _status(project_id: str, d: Path) -> dict:
             "frames": {p: _exists(h3.frame_path(d, sid, p)) for p in h3.scene_frames(scene)},
             "clips": {p: _exists(h3.clip_path(d, sid, p)) for p, _, _ in h3.scene_halves(scene)},
             "voices": {p: _exists(h3.voice_path(d, sid, p)) for p in h3.speaking_halves(scene)},
+            "narration": {p: _exists(h3.narration_path(d, sid, p)) for p in h3.narrated_halves(scene)},
         })
     return {
         "project_id": project_id,
@@ -110,6 +112,8 @@ def _status(project_id: str, d: Path) -> dict:
         "clips_done": sum(all(s["clips"].values()) for s in scenes),
         "voices_done": sum(v for s in scenes for v in s["voices"].values()),
         "voices_total": sum(len(s["voices"]) for s in scenes),
+        "narration_done": sum(v for s in scenes for v in s["narration"].values()),
+        "narration_total": sum(len(s["narration"]) for s in scenes),
         "final": _exists(d / "final" / "video.mp4"),
         "has_voice": any((d / "inputs").glob("voice.*")),
         "has_music": any((d / "inputs").glob("music.*")),
@@ -427,7 +431,8 @@ def run_render(project_id: str, body: RenderIn) -> dict:
 
 @router.get("/voices")
 def list_voices() -> list[dict]:
-    """The ElevenLabs voices a speaking character can be given (id, name, gender, languages)."""
+    """The ElevenLabs voices a character or the narrator can be given (id, name, gender, languages,
+    preview_url: a free sample clip the front end plays before the user chooses)."""
     _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
     from dotenv import load_dotenv
     load_dotenv(REPO_ROOT / ".env")
@@ -436,7 +441,7 @@ def list_voices() -> list[dict]:
         voices = ElevenLabsSTSClient().list_voices()
     except STSError as exc:
         raise HTTPException(502, str(exc))
-    return sorted(({k: v[k] for k in ("voice_id", "name", "gender", "languages")} for v in voices),
+    return sorted(({k: v[k] for k in ("voice_id", "name", "gender", "languages", "preview_url")} for v in voices),
                   key=lambda v: (v["name"] or "").lower())
 
 
@@ -449,6 +454,20 @@ def run_voice(project_id: str, body: VoiceIn) -> dict:
         _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
         _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
     out = _run_stage(project_id, d, "voice",
+                     [*_scene_args(body.scene), "--clip-seconds", str(body.clip_seconds),
+                      *(["--execute"] if body.execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
+@router.post("/projects/{project_id}/narrate")
+def run_narrate(project_id: str, body: VoiceIn) -> dict:
+    """Stage 'narrate': the narrator voices the lines of every shot where no character speaks on screen
+    (ElevenLabs text-to-speech, paid with execute). Needs the narrator voice chosen and each line written."""
+    d = _project_dir(project_id)
+    if body.execute:
+        _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
+        _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
+    out = _run_stage(project_id, d, "narrate",
                      [*_scene_args(body.scene), "--clip-seconds", str(body.clip_seconds),
                       *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}

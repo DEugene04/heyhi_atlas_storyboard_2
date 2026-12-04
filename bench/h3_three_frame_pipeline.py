@@ -108,6 +108,7 @@ SHEET_LISTS = ("characters", "props", "backgrounds")
 PHASES = ("start", "middle", "end")
 KINDS = ("action", "visual", "speaking")
 NARRATOR = "narrator"
+MAX_FIT = 1.25                     # a narrator take may be sped up this much to fit its clip
 
 
 def scene_frames(scene: dict) -> tuple[str, ...]:
@@ -278,8 +279,8 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
         )
     return (
         "Image 1 is the approved middle frame and the edit target. "
-        "Image 2 is the opening frame for identity and layout continuity. "
-        f"Create the closing action state. Style: {style}\n"
+        "Create the closing action state, continuing from it. "
+        f"Style: {style}\n"
         f"Visible change: {description}\nMotion leading here: {scene['motion_b']}\n{ART_RULES}"
     )
 
@@ -354,7 +355,7 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             ([sheet_path(out)] if "sheet" in data else [args.style_reference] if args.style_reference else [])
             if phase == "start" else
             [frame_path(out, sid, "start")] if phase == "middle" else
-            [frame_path(out, sid, "middle"), frame_path(out, sid, "start")]
+            [frame_path(out, sid, "middle")]
         )
         call_image_api(client, args, image_prompt(data, scene, phase), references, target)
 
@@ -466,6 +467,21 @@ def voice_path(out: Path, sid: str, phase: str) -> Path:
 
 def speaking_halves(scene: dict) -> list[str]:
     return [phase for phase, _, _ in scene_halves(scene) if is_speaking(scene)]
+
+
+def narration_path(out: Path, sid: str, phase: str) -> Path:
+    return out / "narration" / f"{sid}_{phase}.wav"
+
+
+def narrated_halves(scene: dict) -> list[str]:
+    """Halves the narrator voices: every half of a shot where no character speaks on screen
+    (that shot's line_a / line_b, spoken by the narrator)."""
+    return [] if is_speaking(scene) else [phase for phase, _, _ in scene_halves(scene)]
+
+
+def audio_path(out: Path, scene: dict, phase: str) -> Path:
+    """The finished audio laid over this half: the character's converted voice or the narration."""
+    return voice_path(out, scene["id"], phase) if is_speaking(scene) else narration_path(out, scene["id"], phase)
 
 
 def speaking_prompt(data: dict, scene: dict, phase: str) -> str:
@@ -669,6 +685,61 @@ def voice_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: P
         print(f"Saved {target}{note}", flush=True)
 
 
+def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, tts=None) -> None:
+    """Voice the narrator's lines: one ElevenLabs text-to-speech take per narrated half, in the
+    narrator voice chosen for the project, saved as narration/<scene>_<half>.wav exactly --clip-seconds
+    long so assemble can place it at its clip's start. Each take is given its neighbouring lines as
+    context, so the separate takes sound like one continuous read. A take longer than its clip is
+    sped up to fit (up to MAX_FIT); beyond that the line is too long and must be shortened.
+    Existing narration files are kept (resumable)."""
+    sys.path.insert(0, str(ROOT))
+    from app.utils.ffmpeg_utils import get_duration, run_ffmpeg
+    voice_id = (data.get("voices") or {}).get(NARRATOR)
+    todo = [(scene, phase) for scene in scenes for phase in narrated_halves(scene)]
+    if todo and not voice_id:
+        raise ValueError("No narrator voice chosen: pick one in step 1")
+    for scene, phase in todo:
+        if not spoken_line(scene, phase):
+            raise ValueError(f"Scene {scene['id']} has no line_{phase} for the narrator: write its lines first")
+    # the whole narrator script in order, for neighbouring-line context
+    script = [(sc["id"], ph) for sc in data["scenes"] for ph in narrated_halves(sc)]
+    lines = {(sc["id"], ph): spoken_line(sc, ph) for sc in data["scenes"] for ph in narrated_halves(sc)}
+    pending = [(sc, ph) for sc, ph in todo if not _rendered(narration_path(out, sc["id"], ph))]
+    for scene, phase in pending:
+        print(f"Narration plan: {scene['id']} {phase}: {lines[(scene['id'], phase)]}")
+    if not todo:
+        print("No narrated scenes selected.")
+        return
+    if not pending:
+        print("All selected narration already exists; no ElevenLabs calls needed.")
+        return
+    if not args.execute:
+        print("Preview only. Add --execute to generate the narration.")
+        return
+    import tempfile
+    tts = tts or make_sts_client()
+    for scene, phase in pending:
+        key = (scene["id"], phase)
+        at = script.index(key)
+        before = lines[script[at - 1]] if at else None
+        after = lines[script[at + 1]] if at + 1 < len(script) else None
+        target = narration_path(out, scene["id"], phase)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            take = Path(tmp) / "take.wav"
+            take.write_bytes(tts.speak(lines[key], voice_id, previous_text=before, next_text=after))
+            length = get_duration(take)
+            tempo = max(length / args.clip_seconds, 1.0)
+            if tempo > MAX_FIT:
+                raise ValueError(f"Scene {scene['id']} line_{phase} runs {length:.1f}s but its clip is "
+                                 f"{args.clip_seconds:g}s: shorten the line ({len(lines[key].split())} words)")
+            speed = f"atempo={tempo:.4f}," if tempo > 1.0 else ""
+            run_ffmpeg(["-i", take, "-af", f"{speed}apad", "-t", f"{args.clip_seconds:g}", "-ac", "1",
+                        "-ar", "24000", target], expect=target, label="narration fit")
+        note = f" (sped up {tempo:.2f}x to fit)" if tempo > 1.0 else ""
+        print(f"Saved {target}{note}", flush=True)
+
+
 def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     if not 0 < args.clip_seconds <= args.seconds:
         raise ValueError("--clip-seconds must be positive and no longer than --seconds")
@@ -684,10 +755,11 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
         raise FileExistsError(f"Output exists; move it before reassembling: {output}")
     inputs = [item for path in clips for item in ("-i", str(path))]
     total_seconds = args.clip_seconds * len(clips)
-    # Converted character voices (voice stage), one per speaking half, placed at their clip's start.
-    placed = [(i, voice_path(out, scene["id"], phase))
+    # Converted character voices (voice stage) and the narrator's takes (narrate stage), one per half,
+    # placed at their clip's start.
+    placed = [(i, audio_path(out, scene, phase))
               for i, (scene, phase) in enumerate((sc, ph) for sc in data["scenes"] for ph, _, _ in scene_halves(sc))
-              if is_speaking(scene) and _rendered(voice_path(out, scene["id"], phase))]
+              if _rendered(audio_path(out, scene, phase))]
     filters = [f"[{i}:v]trim=duration={args.clip_seconds},setpts=PTS-STARTPTS,"
                f"fps=24,scale=1280:720:flags=lanczos,format=yuv420p[v{i}]"
                for i in range(len(clips))]
@@ -701,7 +773,7 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     if music and not music.is_file():
         raise FileNotFoundError(music)
     if music and not voice and not placed:
-        raise ValueError("Music requires --voice or voiced speaking scenes so the final audio has a defined length")
+        raise ValueError("Music requires --voice, narration or voiced speaking scenes so the final audio has a defined length")
     next_input = len(clips)
     speech = []                                   # labels of the speech tracks to mix
     if voice:
@@ -753,7 +825,7 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("validate", "sheet", "frames", "review", "render", "voice", "assemble"))
+    parser.add_argument("stage", choices=("validate", "sheet", "frames", "review", "render", "voice", "narrate", "assemble"))
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--scene", action="append", default=[], help="Process only this scene ID; repeatable")
@@ -796,6 +868,8 @@ def main() -> int:
             render_video(args, data, scenes, out)
         elif args.stage == "voice":
             voice_clips(args, data, scenes, out)
+        elif args.stage == "narrate":
+            narrate_clips(args, data, scenes, out)
         else:
             assemble_video(args, data, out)
         return 0

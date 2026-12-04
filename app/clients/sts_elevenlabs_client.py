@@ -15,6 +15,12 @@ from pathlib import Path
 
 STS_SAMPLE_RATE = 24000          # matches Azure's Riff24Khz16BitMonoPcm
 
+# A lively narrator, not a flat one: low stability lets the delivery vary, style adds expression,
+# speed 1.1 keeps the pace up. Picked by ear from the narrator auditions.
+NARRATOR_TTS_MODEL = "eleven_multilingual_v2"
+NARRATOR_SETTINGS = {"stability": 0.35, "similarity_boost": 0.75, "style": 0.5,
+                     "use_speaker_boost": True, "speed": 1.1}
+
 
 class STSError(RuntimeError):
     pass
@@ -76,6 +82,30 @@ class ElevenLabsSTSClient:
 
         if not pcm:
             raise STSError(f"ElevenLabs STS returned empty audio for '{voice_id}'")
+        return _pcm_to_wav(pcm)
+
+    def speak(self, text: str, voice_id: str, *, previous_text: str | None = None,
+              next_text: str | None = None) -> bytes:
+        """Narrate `text` in `voice_id`: 24kHz mono PCM WAV bytes. The neighbouring lines are passed
+        as context so separately generated takes keep one continuous tone."""
+        from elevenlabs.client import ElevenLabs
+        from elevenlabs import VoiceSettings
+
+        if self._client is None:
+            self._client = ElevenLabs(api_key=self.api_key)
+        if not text.strip():
+            raise STSError("nothing to narrate")
+        try:
+            stream = self._client.text_to_speech.convert(
+                voice_id=voice_id, text=text, model_id=NARRATOR_TTS_MODEL,
+                output_format=f"pcm_{STS_SAMPLE_RATE}",
+                voice_settings=VoiceSettings(**NARRATOR_SETTINGS),
+                previous_text=previous_text, next_text=next_text)
+            pcm = b"".join(stream)
+        except Exception as e:                     # quota, 5xx, network
+            raise STSError(f"ElevenLabs TTS failed for voice '{voice_id}': {e}") from e
+        if not pcm:
+            raise STSError(f"ElevenLabs TTS returned empty audio for '{voice_id}'")
         return _pcm_to_wav(pcm)
 
     def list_voices(self, page_size: int = 100,

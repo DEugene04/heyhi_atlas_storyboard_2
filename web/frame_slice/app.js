@@ -250,25 +250,59 @@ async function loadVoices() {
   renderAll();
 }
 const speakers = d => [...new Set(d.scenes.filter(sc => sc.kind === "speaking" && (sc.voice || "").trim() && sc.voice !== "narrator").map(sc => sc.voice.trim()))];
-function voicePanel(d) {
-  const names = speakers(d);
-  if (!names.length) return null;
-  loadVoices();
+// The narrator speaks every shot that is not a character speaking on screen.
+const hasNarration = d => d.scenes.some(sc => !(sc.kind === "speaking" && (sc.voice || "").trim() && sc.voice !== "narrator"));
+let previewAudio = null;                                 // one sample plays at a time
+function playPreview(url, button) {
+  const same = previewAudio && previewAudio.src === url && !previewAudio.paused;
+  if (previewAudio) { previewAudio.pause(); document.querySelectorAll(".voice-play.playing").forEach(b => { b.classList.remove("playing"); b.textContent = "▶"; }); }
+  if (same) { previewAudio = null; return; }
+  previewAudio = new Audio(url);
+  previewAudio.addEventListener("ended", () => { button.classList.remove("playing"); button.textContent = "▶"; });
+  button.classList.add("playing"); button.textContent = "■";
+  previewAudio.play().catch(() => { button.classList.remove("playing"); button.textContent = "▶"; notice("This sample could not be played.", true); });
+}
+// A voice you can hear before you pick it: search, play a free sample, press Use.
+function voicePicker(d, name, label) {
   d.voices ??= {};
-  const row = name => {
-    const choose = id => { if (id) d.voices[name] = id; else delete d.voices[name]; };
-    const control = Array.isArray(state.voices) && state.voices.length
-      ? h("select", { onchange: e => choose(e.target.value) }, h("option", { value: "" }, "Choose a voice…"),
-          ...state.voices.map(v => h("option", { value: v.voice_id, selected: d.voices[name] === v.voice_id },
-            `${v.name} · ${v.gender}${v.languages?.length ? " · " + v.languages.join(", ") : ""}`)),
-          d.voices[name] && !state.voices.some(v => v.voice_id === d.voices[name]) && h("option", { value: d.voices[name], selected: true }, d.voices[name]))
-      : h("input", { value: d.voices[name] || "", placeholder: "ElevenLabs voice id", oninput: e => choose(e.target.value.trim()) });
-    return h("div", { class: "field" }, h("label", {}, `Voice for ${name}`), control);
+  if (!(Array.isArray(state.voices) && state.voices.length)) {
+    return h("div", { class: "field" }, h("label", {}, label),
+      h("input", { value: d.voices[name] || "", placeholder: "ElevenLabs voice id",
+        oninput: e => { if (e.target.value.trim()) d.voices[name] = e.target.value.trim(); else delete d.voices[name]; } }));
+  }
+  const chosen = () => state.voices.find(v => v.voice_id === d.voices[name]);
+  const current = h("div", { class: "muted" });
+  const list = h("div", { class: "voice-list" });
+  const query = h("input", { type: "search", placeholder: "Search by name or feel: energetic, calm, British…" });
+  const draw = () => {
+    const c = chosen();
+    current.textContent = c ? `Chosen: ${c.name}` : d.voices[name] ? `Chosen: ${d.voices[name]}` : "No voice chosen yet.";
+    const words = query.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const lang = (d.language || "en").slice(0, 2).toLowerCase();
+    const shown = state.voices.filter(v => (!v.languages?.length || v.languages.includes(lang)) &&
+      words.every(w => `${v.name} ${v.gender}`.toLowerCase().includes(w))).slice(0, 40);
+    list.replaceChildren(...shown.map(v => h("div", { class: "voice-row" + (v.voice_id === d.voices[name] ? " chosen" : "") },
+      h("button", { class: "button secondary voice-play", type: "button", disabled: !v.preview_url, title: v.preview_url ? "Hear a sample" : "No sample available",
+        onclick: e => playPreview(v.preview_url, e.currentTarget) }, "▶"),
+      h("span", { class: "voice-name" }, `${v.name} · ${v.gender}`),
+      h("button", { class: "button", type: "button", onclick: () => { d.voices[name] = v.voice_id; draw(); } },
+        v.voice_id === d.voices[name] ? "Chosen" : "Use"))),
+      shown.length ? null : h("p", { class: "muted" }, "No voice matches."));
   };
-  return h("div", { class: "panel" }, h("h3", {}, "Character voices"),
-    h("p", { class: "muted" }, "Each speaking character gets one ElevenLabs voice, used in every shot they speak. " +
+  query.addEventListener("input", draw);
+  draw();
+  return h("div", { class: "field span-2" }, h("label", {}, label), current, query, list);
+}
+function voicePanel(d) {
+  const names = speakers(d), narrated = hasNarration(d);
+  if (!names.length && !narrated) return null;
+  loadVoices();
+  return h("div", { class: "panel" }, h("h3", {}, "Voices"),
+    h("p", { class: "muted" }, "Press ▶ to hear a voice, then Use to pick it. Each speaking character keeps one voice in every shot they speak; the narrator voices the other shots. " +
       (state.voices === null ? "Loading your voices…" : state.voicesError ? `Voice list unavailable (${state.voicesError}); paste a voice id instead.` : "")),
-    h("div", { class: "form-grid" }, ...names.map(row)));
+    h("div", { class: "form-grid" },
+      narrated && voicePicker(d, "narrator", "Narrator voice"),
+      ...names.map(n => voicePicker(d, n, `Voice for ${n}`))));
 }
 function aiPanel(d) {
   const a = state.ai;
@@ -545,6 +579,21 @@ function stage4() {
       state.log = out.log; state.bust = Date.now();
     });
   };
+  const doNarrate = async execute => {
+    if (execute && !await confirmAction(`Narrate ${s.narration_total - s.narration_done} line(s) with ElevenLabs?\nThis spends credits. Lines that already have narration are kept.`, "Narrate")) return;
+    return run(execute ? "Generating narration" : "Planning narration", "One take per narrated half-scene…", async () => {
+      const out = await post(`/projects/${state.id}/narrate`, { execute, clip_seconds: Number($("#aClip")?.value || 5) });
+      state.log = out.log; state.bust = Date.now();
+    });
+  };
+  const narrationPanel = s.narration_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Narration"),
+    h("p", { class: "muted" }, "The narrator reads line A and line B of every shot where no character speaks on screen, in the narrator voice chosen in step 1: lively and a little faster than a flat read. Each line is placed at the start of its clip and sped up slightly if it runs long."),
+    h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Narrated lines generated"), h("strong", {}, `${s.narration_done} / ${s.narration_total}`))),
+    h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free. Generating calls ElevenLabs once per line."),
+      h("div", { class: "actions" },
+        h("button", { class: "button secondary", disabled: state.working, onclick: () => doNarrate(false) }, "Preview plan"),
+        h("button", { class: "button primary", disabled: state.working || s.narration_done === s.narration_total || !state.caps.voice_api_key || !state.caps.ffmpeg,
+          title: state.caps.voice_api_key ? "" : "no ElevenLabs key on this machine", onclick: () => doNarrate(true) }, "Generate narration (paid)"))));
   const voicePanel4 = s.voices_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Character voices"),
     h("p", { class: "muted" }, "H3 speaks each line and lip-syncs it in its own voice. This step converts that audio into the character's chosen voice (same timing, so the lips still match) before assembly. Choose the voices in step 1."),
     h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Speaking clips with their voice"), h("strong", {}, `${s.voices_done} / ${s.voices_total}`))),
@@ -555,6 +604,7 @@ function stage4() {
           title: state.caps.voice_api_key ? "" : "no ElevenLabs key on this machine", onclick: () => doVoice(true) }, "Convert voices (paid)"))), logBox());
   root.replaceChildren(
     head(4, "Assemble", "Trims every clip, joins them with simple cuts, drops H3's own audio and lays the character voices, your narration and music over it. No subtitles or transitions yet."),
+    narrationPanel,
     voicePanel4,
     s.clips_done < s.scenes.length && h("div", { class: "callout" }, "Not every scene has both clips yet; assembly needs all of them."),
     h("div", { class: "panel" }, h("div", { class: "form-grid" },

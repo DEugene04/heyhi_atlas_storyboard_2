@@ -113,7 +113,7 @@ def test_reference_graph_and_parallel_scenes(tmp_path, data):
     assert by_name[("style_sheet.png",)] == 3                    # each start references only the sheet
     for sid in ("scene01", "scene02", "scene03"):
         assert by_name[(f"{sid}_start.png",)] == 1
-        assert by_name[(f"{sid}_middle.png", f"{sid}_start.png")] == 1
+        assert by_name[(f"{sid}_middle.png",)] == 1                # the end frame continues from the middle only
     assert all(h3.frame_path(tmp_path, s["id"], p).is_file()
                for s in data["scenes"] for p in ("start", "middle", "end"))
     start_prompt = next(p for _, p, n in calls if n == ["style_sheet.png"])
@@ -174,7 +174,7 @@ def test_partly_uploaded_scene_generates_only_what_is_missing(tmp_path):
     h3.frame_path(out, "s1", "start").write_bytes(b"mine")
     client = FakeClient()
     h3.generate_frames(_args(), data, data["scenes"], out, client)
-    assert [n for _, _, n in client.images.calls] == [["s1_start.png"], ["s1_middle.png", "s1_start.png"]]
+    assert [n for _, _, n in client.images.calls] == [["s1_start.png"], ["s1_middle.png"]]
     assert h3.frame_path(out, "s1", "start").read_bytes() == b"mine"
 
 
