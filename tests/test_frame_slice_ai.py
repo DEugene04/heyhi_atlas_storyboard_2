@@ -384,3 +384,17 @@ def test_realistic_look_and_scene_kinds_are_saved_with_the_project(api, tmp_path
     assert c.get(f"/frame-slice/projects/{pid}").json()["manifest"]["look"] == "realistic"
     r = c.post("/frame-slice/projects", json={**m, "look": "cartoonish"})
     assert r.status_code == 422 and "look" in r.json()["detail"]
+
+
+def test_a_dialogue_speaker_is_not_written_as_talking_to_camera(api):
+    c, use = api
+    to_camera = {**_frame(1), "motion_a": "Ava raises a hand while speaking to camera."}
+    fixed = {**_frame(1), "motion_a": "Ava raises a hand while speaking to Leo."}
+    speak = {"id": "scene1_shot1", "title": "t", "beat": "Idea.", "kind": "speaking", "voice": "Ava"}
+    body = {**BRIEF, "format": "dialogue", "style": "s", "sheet": SHEET, "shots": [speak]}
+    fake = use({"shots": [to_camera]}, {"shots": [fixed]})
+    assert c.post("/frame-slice/ai/frames", json=body).status_code == 200
+    assert "this is a dialogue" in fake.calls[1]["messages"][-1]["content"]
+    # a presenter really does talk to camera
+    use({"shots": [to_camera]})
+    assert c.post("/frame-slice/ai/frames", json={**body, "format": "presenter"}).status_code == 200

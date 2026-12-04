@@ -353,11 +353,27 @@ def list_projects() -> list[dict]:
     return sorted(rows, key=lambda r: r["mtime"], reverse=True)
 
 
+def _video_prompts(data: dict) -> dict:
+    """The exact prompt H3 will be sent for every half, built by the same function the render uses
+    (so a speaking half shows its <d>line</d>). A half that cannot be built shows why."""
+    out = {}
+    for scene in data["scenes"]:
+        row = {}
+        for phase, _, _ in h3.scene_halves(scene):
+            try:
+                row[phase] = {"prompt": h3.video_prompt(data, scene, phase)}
+            except (ValueError, KeyError) as exc:
+                row[phase] = {"error": str(exc)}
+        out[scene["id"]] = row
+    return out
+
+
 @router.get("/projects/{project_id}")
 def get_project(project_id: str) -> dict:
     d = _project_dir(project_id)
-    return {"manifest": _manifest(d), "status": _status(project_id, d),
-            "capabilities": _capabilities()}
+    data = _manifest(d)
+    return {"manifest": data, "status": _status(project_id, d), "capabilities": _capabilities(),
+            "video_prompts": _video_prompts(data)}
 
 
 @router.post("/projects/{project_id}/sheet")

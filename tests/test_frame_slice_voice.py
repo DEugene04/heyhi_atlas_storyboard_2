@@ -254,7 +254,7 @@ def _project(client, voices=None, **scene_kw):
     m = json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
     m["look"], m["format"], m["language"] = "realistic", "presenter", "English"
     m["voices"] = voices or {}
-    m["scenes"][0].update(kind="speaking", voice="Alex", line_a="One.", line_b="Two.", **scene_kw)
+    m["scenes"][0].update({**dict(kind="speaking", voice="Alex", line_a="One.", line_b="Two."), **scene_kw})
     r = client.post("/frame-slice/projects", json=m)
     assert r.status_code == 200, r.text
     return r.json()["project_id"]
@@ -308,3 +308,16 @@ def test_voices_endpoint_lists_the_account_voices_by_name(client, monkeypatch):
     monkeypatch.setattr(sts, "ElevenLabsSTSClient", Fake)
     rows = client.get("/frame-slice/voices").json()
     assert [r["name"] for r in rows] == ["adam", "Bella"] and set(rows[0]) == {"voice_id", "name", "gender", "languages"}
+
+
+def test_the_project_shows_the_exact_video_prompts_including_the_dialogue(client):
+    pid = _project(client, voices={"Alex": "v"})
+    vp = client.get(f"/frame-slice/projects/{pid}").json()["video_prompts"]
+    assert "<d>[en] One.</d>" in vp["scene01"]["a"]["prompt"] and "<d>[en] Two.</d>" in vp["scene01"]["b"]["prompt"]
+    assert "<d>" not in vp["scene02"]["a"]["prompt"]                      # a narrator shot has no speech tag
+
+
+def test_a_speaking_half_without_a_line_reports_why_instead_of_failing(client):
+    pid = _project(client, line_a="")
+    vp = client.get(f"/frame-slice/projects/{pid}").json()["video_prompts"]
+    assert "no line_a" in vp["scene01"]["a"]["error"] and "prompt" in vp["scene01"]["b"]

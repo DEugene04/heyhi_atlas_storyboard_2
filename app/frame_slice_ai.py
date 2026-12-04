@@ -561,6 +561,8 @@ Shot kinds (each shot says which it is):
   relaxed and closed in start. Middle and end change only small things: a hand gesture, a nod, a head tilt, raised
   eyebrows, a shift of weight. The speaker does NOT walk, turn away, leave the frame or handle new objects. motion_a
   and motion_b describe the gesture while speaking, e.g. "She raises one hand, palm up, while speaking to camera."
+  Who they speak to follows the format: to camera in a presenter video; in a dialogue, to the other character (name
+  them: "while speaking to Leo"), never "to camera" - the video model is also told they face their listener.
 - action: bigger movement is welcome, but the end frame must be a believable result of the start frame within 5 seconds.
 - visual: the subject itself; people are optional. Movement can be an object moving, light changing, or a slow
   camera push-in expressed as a closer framing in middle and end."""
@@ -694,6 +696,11 @@ def write_frames(body: FramesIn) -> dict:
             for k in ("middle", "end"):
                 if not g[k].lower().startswith("same"):
                     problems.append(f"{g['id']}: '{k}' must begin with 'Same ...' and describe only the change")
+            if body.format == "dialogue" and shot.kind == "speaking":
+                for k in ("motion_a", "motion_b"):
+                    if re.search(r"\bto (the )?camera\b", g[k], re.I):
+                        problems.append(f"{g['id']}: {k} says the speaker talks to camera, but this is a dialogue: "
+                                        f"they speak to the other character")
         if problems:
             raise ValueError("\n".join(problems))
         return {"scenes": [{k: v for k, v in g.items() if k != "uses"} for g in got]}

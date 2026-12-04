@@ -116,7 +116,7 @@ async function refresh() {
   if (state.id) {
     try {
       const p = await api(`/projects/${state.id}`);
-      state.manifest = p.manifest; state.status = p.status; state.caps = p.capabilities;
+      state.manifest = p.manifest; state.status = p.status; state.caps = p.capabilities; state.videoPrompts = p.video_prompts;
       if (state.draftFor === null) { state.draft = JSON.parse(JSON.stringify(p.manifest)); state.draftFor = state.id; }
     } catch (e) { notice(e.message, true); setProject(null); return; }
   }
@@ -460,8 +460,14 @@ function stage2() {
             h("label", { class: `button small${state.working ? " disabled" : ""}` }, st.frames[p] ? "Replace" : "Upload",
               h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", style: "display:none", disabled: state.working,
                 onchange: e => e.target.files[0] && uploadFrame(sc.id, p, e.target.files[0]) })))))),
-        ...Object.keys(st.clips).map(k => h("p", { class: "motion" }, h("b", {}, `Video prompt ${k.toUpperCase()}: `),
-          sc[`video_prompt_${k}`] || `(template) ${sc[k === "a" ? "motion_a" : "motion_b"]}`)));
+        // the prompt the server will really send to H3 (built by the render's own function), dialogue included
+        ...Object.keys(st.clips).map(k => {
+          const vp = state.videoPrompts?.[sc.id]?.[k], line = (sc[`line_${k}`] || "").trim();
+          return h("details", { class: "motion" },
+            h("summary", {}, h("b", {}, `Video prompt ${k.toUpperCase()}`),
+              sc.kind === "speaking" ? ` — ${sc.voice} says: “${line || "(no line yet)"}”` : ""),
+            h("pre", { class: "log" }, vp?.error ? `Cannot be built: ${vp.error}` : vp?.prompt || ""));
+        }));
     }));
 }
 function uploadFrame(sid, phase, file) {
