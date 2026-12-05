@@ -19,6 +19,9 @@ const state = { id: null, manifest: null, status: null, caps: null, defaults: nu
   ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated" } };
 
 // ------------------------------------------------------------------ helpers
+// Like replaceChildren, but a panel that is not shown (null or false) leaves nothing behind;
+// the native call would print the text "null".
+const swap = (el, ...kids) => el.replaceChildren(...kids.flat().filter(k => k != null && k !== false));
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -165,13 +168,13 @@ function stage1() {
   const root = $("#stage1");
   if (!state.draft && state.defaults) state.draft = JSON.parse(JSON.stringify(state.defaults.example));
   const d = state.draft;
-  if (!d) { root.replaceChildren(h("div", { class: "empty-state" }, "Loading…")); return; }
+  if (!d) { swap(root, h("div", { class: "empty-state" }, "Loading…")); return; }
   const picker = h("select", { id: "projPicker" }, h("option", { value: "" }, "Choose a project…"));
   api("/projects").then(rows => {
     picker.replaceChildren(h("option", { value: "" }, rows.length ? "Choose a project…" : "No saved projects"),
       ...rows.map(r => h("option", { value: r.project_id, selected: r.project_id === state.id }, `${r.project_id} · ${r.scenes} scene(s)`)));
   }).catch(() => {});
-  root.replaceChildren(
+  swap(root, 
     head(1, "Storyboard", "Hand-written for now (the Director layer will fill this in). Describe each scene to have its frames generated, or bring your own frames and video prompts and skip straight to rendering."),
     h("div", { class: "panel" }, h("div", { class: "field" }, h("label", {}, "Open a saved project"),
       h("div", { class: "input-action" }, picker,
@@ -471,7 +474,7 @@ const sceneArg = id => { const v = $(id)?.value; return v ? [v] : []; };
 // ------------------------------------------------------------------ step 2: frames
 function stage2() {
   const root = $("#stage2");
-  if (!state.id || !state.manifest) { root.replaceChildren(head(2, "Frames", ""), needProject()); return; }
+  if (!state.id || !state.manifest) { swap(root, head(2, "Frames", ""), needProject()); return; }
   const missing = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && !s.upload.includes(p)).length, 0);
   const awaiting = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && s.upload.includes(p)).length, 0);
   const doFrames = async execute => {
@@ -506,7 +509,7 @@ function stage2() {
         !sh.exists && h("button", { class: "button primary", disabled: state.working || !state.caps.image_api_key, onclick: () => doSheet(true) }, "Generate sheet (paid)"),
         sh.exists && h("button", { class: "button danger", disabled: state.working || anyFrame || !state.caps.image_api_key,
           title: anyFrame ? "Frames already exist from this sheet" : "", onclick: () => doSheet(true, true) }, "Replace sheet (paid)"))));
-  root.replaceChildren(
+  swap(root, 
     head(2, "Frames", "Start → middle → end per scene. The middle is an edit of the start; the end is an edit of the middle. With a style sheet, every start frame is generated from it, and scenes run in parallel. Review every frame before spending GPU time."),
     sheetPanel,
     h("div", { class: "panel" }, h("div", { class: "metric-row" },
@@ -559,7 +562,7 @@ function uploadFrame(sid, phase, file) {
 // ------------------------------------------------------------------ step 3: render
 function stage3() {
   const root = $("#stage3");
-  if (!state.id || !state.manifest) { root.replaceChildren(head(3, "Render", ""), needProject()); return; }
+  if (!state.id || !state.manifest) { swap(root, head(3, "Render", ""), needProject()); return; }
   const ready = state.status.scenes.every(s => Object.values(s.frames).every(Boolean));
   const doRender = async execute => {
     if (execute && !await confirmAction("Render with MiniMax H3 on the GPU box?\nOne render per clip; finished clips are kept and skipped unless you ticked replace.", "Render")) return;
@@ -572,7 +575,7 @@ function stage3() {
       } finally { stop(); }
     });
   };
-  root.replaceChildren(
+  swap(root, 
     head(3, "Render", "Two FL2VA renders per scene: start→middle, then middle→end. H3 only takes two boundary frames per render, so the middle frame is shared."),
     !ready && h("div", { class: "callout" }, "Some frames are missing. Rendering needs all three frames of each scene it renders."),
     !state.caps.gpu_render && h("div", { class: "callout" }, "No reachable MiniMax server: set MINIMAX_H3_FL2VA_URL in .env (the FL2VA sd-server, e.g. http://127.0.0.1:8002) and restart. Only the free preview works until then."),
@@ -600,7 +603,7 @@ function stage3() {
 // ------------------------------------------------------------------ step 4: assemble
 function stage4() {
   const root = $("#stage4");
-  if (!state.id || !state.manifest) { root.replaceChildren(head(4, "Assemble", ""), needProject()); return; }
+  if (!state.id || !state.manifest) { swap(root, head(4, "Assemble", ""), needProject()); return; }
   const doAssemble = async execute => {
     const fd = new FormData();
     fd.append("execute", execute); fd.append("replace", $("#aReplace").checked);
@@ -649,7 +652,7 @@ function stage4() {
         h("button", { class: "button secondary", disabled: state.working, onclick: () => doVoice(false) }, "Preview plan"),
         h("button", { class: "button primary", disabled: state.working || s.voices_done === s.voices_total || s.clips_done === 0 || !state.caps.voice_api_key || !state.caps.ffmpeg,
           title: state.caps.voice_api_key ? "" : "no ElevenLabs key on this machine", onclick: () => doVoice(true) }, "Convert voices (paid)"))), logBox());
-  root.replaceChildren(
+  swap(root, 
     head(4, "Assemble", "Trims every clip, joins them with simple cuts, drops H3's own audio and lays the character voices, your narration and music over it. No subtitles or transitions yet."),
     narrationPanel,
     voicePanel4,
@@ -673,7 +676,7 @@ function stage4() {
 
 // ------------------------------------------------------------------ step 5: gaps
 function stage5() {
-  $("#stage5").replaceChildren(
+  swap($("#stage5"), 
     head(5, "Not built yet", "What this page shows versus what the Atlas pipeline will need. Everything above is real backend behavior; these are the missing links."),
     h("div", { class: "panel" }, h("ul", { class: "gap-list" },
       h("li", {}, h("b", {}, "Storyboard authoring: "), "scene descriptions, motions and style are typed by hand. A Director step (Gemini) should produce this JSON from the source text and config."),
