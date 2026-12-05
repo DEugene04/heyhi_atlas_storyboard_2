@@ -146,6 +146,8 @@ PHASES = ("start", "middle", "end")
 KINDS = ("action", "visual", "speaking")
 NARRATOR = "narrator"
 MAX_FIT = 1.25                     # a narrator take may be sped up this much to fit its clip
+NARRATOR_LEAD = 0.5                # seconds of quiet before the narrator starts, so a shot opens before it is explained
+NARRATOR_TAIL = 0.3                # and after the line, so the narrator can breathe before the next one
 
 
 def scene_frames(scene: dict) -> tuple[str, ...]:
@@ -804,8 +806,9 @@ def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out:
     """Voice the narrator's lines: one ElevenLabs text-to-speech take per narrated half, in the
     narrator voice chosen for the project, saved as narration/<scene>_<half>.wav exactly --clip-seconds
     long so assemble can place it at its clip's start. Each take is given its neighbouring lines as
-    context, so the separate takes sound like one continuous read. A take longer than its clip is
-    sped up to fit (up to MAX_FIT); beyond that the line is too long and must be shortened.
+    context, so the separate takes sound like one continuous read. The line starts NARRATOR_LEAD into
+    its clip and leaves NARRATOR_TAIL at the end; a take longer than that is sped up to fit (up to
+    MAX_FIT); beyond that the line is too long and must be shortened.
     Existing narration files are kept (resumable)."""
     sys.path.insert(0, str(ROOT))
     from app.utils.ffmpeg_utils import get_duration, run_ffmpeg
@@ -844,12 +847,15 @@ def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out:
             take = Path(tmp) / "take.wav"
             take.write_bytes(tts.speak(lines[key], voice_id, previous_text=before, next_text=after))
             length = get_duration(take)
-            tempo = max(length / args.clip_seconds, 1.0)
+            room = args.clip_seconds - NARRATOR_LEAD - NARRATOR_TAIL
+            tempo = max(length / room, 1.0)
             if tempo > MAX_FIT:
-                raise ValueError(f"Scene {scene['id']} line_{phase} runs {length:.1f}s but its clip is "
-                                 f"{args.clip_seconds:g}s: shorten the line ({len(lines[key].split())} words)")
+                raise ValueError(f"Scene {scene['id']} line_{phase} runs {length:.1f}s but only {room:.1f}s of its "
+                                 f"{args.clip_seconds:g}s clip is free for speech: shorten the line "
+                                 f"({len(lines[key].split())} words)")
             speed = f"atempo={tempo:.4f}," if tempo > 1.0 else ""
-            run_ffmpeg(["-i", take, "-af", f"{speed}apad", "-t", f"{args.clip_seconds:g}", "-ac", "1",
+            run_ffmpeg(["-i", take, "-af", f"{speed}adelay={round(NARRATOR_LEAD * 1000)}:all=1,apad",
+                        "-t", f"{args.clip_seconds:g}", "-ac", "1",
                         "-ar", "24000", target], expect=target, label="narration fit")
         note = f" (sped up {tempo:.2f}x to fit)" if tempo > 1.0 else ""
         print(f"Saved {target}{note}", flush=True)

@@ -619,19 +619,24 @@ function stage4() {
     });
   };
   const doNarrate = async execute => {
-    if (execute && !await confirmAction(`Narrate ${s.narration_total - s.narration_done} line(s) with ElevenLabs?\nThis spends credits. Lines that already have narration are kept.`, "Narrate")) return;
+    const redo = execute && $("#aRedoNarr")?.checked;
+    if (execute && !await confirmAction(redo
+      ? `Voice all ${s.narration_total} narrated line(s) again with ElevenLabs?\nThis spends credits and replaces the current narration. Frames and clips are not touched; run Assemble afterwards.`
+      : `Narrate ${s.narration_total - s.narration_done} line(s) with ElevenLabs?\nThis spends credits. Lines that already have narration are kept.`, "Narrate")) return;
     return run(execute ? "Generating narration" : "Planning narration", "One take per narrated half-scene…", async () => {
-      const out = await post(`/projects/${state.id}/narrate`, { execute, clip_seconds: Number($("#aClip")?.value || 5) });
+      const out = await post(`/projects/${state.id}/narrate`, { execute, replace: redo, clip_seconds: Number($("#aClip")?.value || 5) });
       state.log = out.log; state.bust = Date.now();
     });
   };
   const narrationPanel = s.narration_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Narration"),
-    h("p", { class: "muted" }, "The narrator reads line A and line B of every shot where no character speaks on screen, in the narrator voice chosen in step 1: lively and a little faster than a flat read. Each line is placed at the start of its clip and sped up slightly if it runs long."),
+    h("p", { class: "muted" }, "The narrator reads line A and line B of every shot where no character speaks on screen, in the narrator voice chosen in step 1: lively and at a natural pace. Each line starts half a second into its clip and is sped up slightly only if it runs long."),
     h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Narrated lines generated"), h("strong", {}, `${s.narration_done} / ${s.narration_total}`))),
     h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free. Generating calls ElevenLabs once per line."),
       h("div", { class: "actions" },
         h("button", { class: "button secondary", disabled: state.working, onclick: () => doNarrate(false) }, "Preview plan"),
-        h("button", { class: "button primary", disabled: state.working || s.narration_done === s.narration_total || !state.caps.voice_api_key || !state.caps.ffmpeg,
+        h("label", { class: "muted", style: "display:flex;align-items:center;gap:6px" },
+          h("input", { type: "checkbox", id: "aRedoNarr", style: "width:auto" }), "Voice every line again"),
+        h("button", { class: "button primary", disabled: state.working || !state.caps.voice_api_key || !state.caps.ffmpeg,
           title: state.caps.voice_api_key ? "" : "no ElevenLabs key on this machine", onclick: () => doNarrate(true) }, "Generate narration (paid)"))));
   const voicePanel4 = s.voices_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Character voices"),
     h("p", { class: "muted" }, "H3 speaks each line and lip-syncs it in its own voice. This step converts that audio into the character's chosen voice (same timing, so the lips still match) before assembly. Choose the voices in step 1."),

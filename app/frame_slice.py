@@ -235,6 +235,10 @@ class VoiceIn(BaseModel):
     clip_seconds: float = Field(default=5.0, ge=1, le=15)
 
 
+class NarrateIn(VoiceIn):
+    replace: bool = False            # delete the selected scenes' narration first, to voice it again
+
+
 class RenderIn(BaseModel):
     execute: bool = False
     scene: list[str] = []
@@ -516,13 +520,18 @@ def run_voice(project_id: str, body: VoiceIn) -> dict:
 
 
 @router.post("/projects/{project_id}/narrate")
-def run_narrate(project_id: str, body: VoiceIn) -> dict:
+def run_narrate(project_id: str, body: NarrateIn) -> dict:
     """Stage 'narrate': the narrator voices the lines of every shot where no character speaks on screen
     (ElevenLabs text-to-speech, paid with execute). Needs the narrator voice chosen and each line written."""
     d = _project_dir(project_id)
     if body.execute:
         _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
         _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
+        if body.replace:                      # only the narration: frames and clips are untouched
+            data = _manifest(d)
+            for scene in h3.selected_scenes(data, body.scene) if _valid_scenes(data, body.scene) else []:
+                for phase in h3.narrated_halves(scene):
+                    h3.narration_path(d, scene["id"], phase).unlink(missing_ok=True)
     out = _run_stage(project_id, d, "narrate",
                      [*_scene_args(body.scene), "--clip-seconds", str(body.clip_seconds),
                       *(["--execute"] if body.execute else [])])

@@ -229,11 +229,25 @@ def test_narrator_reads_each_narrated_half_in_the_chosen_voice_with_neighbouring
 @needs_ffmpeg
 def test_a_long_take_is_sped_up_to_fit_but_a_far_too_long_line_is_refused(tmp_path):
     d = _data(scenes=[_narrated()], voices={"narrator": "v"})
-    h3.narrate_clips(_vargs(), d, d["scenes"], tmp_path, FakeTTS(tmp_path, seconds=5.5))     # 1.1x: fits
+    h3.narrate_clips(_vargs(), d, d["scenes"], tmp_path, FakeTTS(tmp_path, seconds=4.6))     # a little over the 4.2 s free: sped up, fits
     assert abs(ff.get_duration(h3.narration_path(tmp_path, "scene1_shot1", "a")) - 5.0) < 0.1
     d2 = _data(scenes=[_narrated(id="scene2_shot1")], voices={"narrator": "v"})
     with pytest.raises(ValueError, match="shorten the line"):
         h3.narrate_clips(_vargs(), d2, d2["scenes"], tmp_path, FakeTTS(tmp_path, seconds=8.0))
+
+
+@needs_ffmpeg
+def test_the_narrator_waits_before_speaking_and_stops_before_the_clip_ends(tmp_path):
+    import wave
+    import numpy as np
+    d = _data(scenes=[_narrated()], voices={"narrator": "v"})
+    h3.narrate_clips(_vargs(), d, d["scenes"], tmp_path, FakeTTS(tmp_path, seconds=3.0))
+    with wave.open(str(h3.narration_path(tmp_path, "scene1_shot1", "a"))) as w:
+        rate = w.getframerate()
+        pcm = np.abs(np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16))
+    loud = np.nonzero(pcm > 500)[0]
+    assert loud[0] / rate >= h3.NARRATOR_LEAD - 0.05          # a beat of quiet first
+    assert loud[-1] / rate <= 5.0 - h3.NARRATOR_TAIL + 0.05   # then a breath at the end
 
 
 @needs_ffmpeg
@@ -406,3 +420,21 @@ def test_narrate_endpoint_previews_and_status_counts_narrated_lines(client, monk
     assert "Narration plan" in r.json()["log"] and "Preview only" in r.json()["log"]
     monkeypatch.setattr(frame_slice, "_elevenlabs_key_configured", lambda: False)
     assert client.post(f"/frame-slice/projects/{pid}/narrate", json={"execute": True}).status_code == 503
+
+
+def test_replace_voices_the_narration_again_and_touches_nothing_else(client, monkeypatch):
+    pid = _project(client, voices={"narrator": "v"}, kind="action", voice="narrator", line_a="One.", line_b="Two.")
+    d = frame_slice._project_dir(pid)
+    first = client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]["id"]
+    for rel in (f"narration/{first}_a.wav", f"narration/{first}_b.wav", f"clips/{first}_a.webm", f"images/{first}_start.png"):
+        (d / rel).parent.mkdir(exist_ok=True)
+        (d / rel).write_bytes(b"x")
+    monkeypatch.setattr(frame_slice, "_elevenlabs_key_configured", lambda: True)
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"ffmpeg": True})
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda *a, **k: {"log": "ok"})
+    client.post(f"/frame-slice/projects/{pid}/narrate", json={"execute": True, "scene": [first]})
+    assert (d / f"narration/{first}_a.wav").exists()                      # kept: replace was not asked
+    assert client.post(f"/frame-slice/projects/{pid}/narrate",
+                       json={"execute": True, "replace": True, "scene": [first]}).status_code == 200
+    assert not (d / f"narration/{first}_a.wav").exists() and not (d / f"narration/{first}_b.wav").exists()
+    assert (d / f"clips/{first}_a.webm").exists() and (d / f"images/{first}_start.png").exists()
