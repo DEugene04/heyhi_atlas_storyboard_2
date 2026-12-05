@@ -205,10 +205,11 @@ const AI_STAGES = {
   style: { label: "Style sheet", busy: "Designing the style and style sheet…" },
   frames: { label: "Frame prompts", busy: "Writing the frame and motion prompts…" },
   lines: { label: "Lines", busy: "Writing the narration and dialogue…" },
+  narrator_lines: { label: "Narrator lines only", busy: "Rewriting the narrator's lines…" },
 };
-const aiShots = d => d.scenes.map(({ id, title, beat, kind, voice, motion_a, motion_b }) =>
+const aiShots = d => d.scenes.map(({ id, title, beat, kind, voice, motion_a, motion_b, line_a, line_b }) =>
   ({ id, title: title || "", beat: beat || "", kind: kind || "action", voice: voice || "narrator",
-     motion_a: motion_a || "", motion_b: motion_b || "" }));
+     motion_a: motion_a || "", motion_b: motion_b || "", line_a: line_a || "", line_b: line_b || "" }));
 const hasContent = d => d.scenes.some(sc => (sc.start || sc.beat || "").trim());
 async function aiStage(stage, d) {
   const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English",
@@ -227,7 +228,8 @@ async function aiStage(stage, d) {
     if (!d.style || !d.sheet) throw new Error("Write the style sheet first: the frame prompts reuse its characters and props.");
     merge(await post("/ai/frames", { ...base, style: d.style, sheet: d.sheet, shots: aiShots(d) }));
   } else {
-    merge(await post("/ai/lines", { ...base, shots: aiShots(d) }));
+    // narrator_lines keeps the characters' lines (already inside lip-synced clips) and rewrites only the narrator's
+    merge(await post("/ai/lines", { ...base, shots: aiShots(d), narrator_only: stage === "narrator_lines" }));
   }
 }
 async function aiRun(stages, d) {
@@ -362,7 +364,8 @@ function aiPanel(d) {
     h("div", { class: "approval-bar" },
       h("div", { class: "actions" },
         btn("script", "Step 1: the shot list"), btn("style", "Step 2: style and style sheet"),
-        btn("frames", "Step 3: needs the script and style sheet"), btn("lines", "Step 4: needs the frame prompts")),
+        btn("frames", "Step 3: needs the script and style sheet"), btn("lines", "Step 4: needs the frame prompts"),
+        btn("narrator_lines", "Rewrite only the narrator's lines; character lines and all frames and clips stay valid")),
       h("button", { class: "button primary", disabled: state.working, onclick: () => aiRun(["script", "style", "frames", "lines"], d) }, "Generate everything")));
 }
 const nextSceneId = (d, prefix = "scene") => {

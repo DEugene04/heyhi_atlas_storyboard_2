@@ -58,6 +58,11 @@ EXAMPLE = REPO_ROOT / "bench" / "examples" / "h3_vox_phishing_example.json"
 # line already fills a whole 5 s clip (speech ends at 5.04 s of 5.17 s), so 10 is the hard ceiling.
 WORDS_MIN, WORDS_MAX = 7, 10
 WORDS_ASK = "8 to 10"
+# The narrator's takes are not lip-synced, so they only have to fit the clip: a take starts 0.5 s in and leaves
+# 0.3 s at the end (4.2 s of speech room), and at the voice's natural pace (about 3.2 words a second) 11 to 13
+# words fill that room instead of leaving the clip half empty.
+NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX = 10, 13
+NARRATOR_WORDS_ASK = "11 to 13"
 NARRATOR = "narrator"
 KINDS = ("speaking", "action", "visual")
 Look = Literal["illustrated", "realistic"]
@@ -90,6 +95,8 @@ class Shot(BaseModel):
     voice: str = NARRATOR              # who says the lines: the narrator, or the speaking character
     motion_a: str = ""
     motion_b: str = ""
+    line_a: str = ""                 # the lines the shot has now (used as fixed context by narrator_only)
+    line_b: str = ""
 
 
 class CastMember(BaseModel):
@@ -116,6 +123,9 @@ class FramesIn(Brief):
 
 class LinesIn(Brief):
     shots: list[Shot] = Field(min_length=1)
+    # Write only the narrator's lines. A character's lines are already inside lip-synced clips, so they are kept
+    # as they are and only shown to the model so the narration still connects to them.
+    narrator_only: bool = False
 
 
 # ------------------------------------------------------------------ the model call
@@ -771,8 +781,9 @@ first 5 seconds, line two over the next 5 seconds, while the picture shows the m
 speaks (`voice`): "narrator" speaks over the picture; any other name is a character on screen speaking.
 
 Rules for ALL lines:
-- Exactly TWO lines per shot, each """ + WORDS_ASK + """ words (about 4 seconds spoken; NEVER more than 10: a longer line is cut off). Count them.
-  Short, spoken, conversational.
+- Exactly TWO lines per shot. Length depends on who speaks: a NARRATOR line is """ + NARRATOR_WORDS_ASK + """ words (about 4
+  seconds spoken, which fills its 5 second half; NEVER more than 13); a line spoken by a character on screen is
+  """ + WORDS_ASK + """ words (NEVER more than 10: a longer line is cut off). Count them. Short, spoken, conversational.
 - Each line is a complete, true, meaningful thought that makes sense on its own. Read each one as a listener would:
   if it is vague, awkward or says nothing, rewrite it with a real point. Do not pad with filler.
 - The video is one continuous piece: connect shots with natural transitions, vary the openings, never repeat a phrase.
@@ -793,10 +804,10 @@ A speaking line must work when spoken aloud with its gesture, so keep it direct.
 
 LINES_EXAMPLE = {
     "narrator": [
-        {"voice": "narrator", "kind": "action", "first": "Phishing starts with a tempting message that looks important.",
-         "second": "But a hidden hook is already waiting behind that envelope."},
-        {"voice": "narrator", "kind": "visual", "first": "One report protects more than your own inbox.",
-         "second": "It strengthens the whole workplace against future attacks."},
+        {"voice": "narrator", "kind": "action", "first": "Phishing starts with a tempting message that looks important and urgent.",
+         "second": "But a hidden hook is already waiting behind that harmless little envelope."},
+        {"voice": "narrator", "kind": "visual", "first": "One quick report protects far more than just your own inbox today.",
+         "second": "It strengthens the whole workplace against every future attack that comes along."},
     ],
     "presenter": [
         {"voice": "Priya", "kind": "speaking", "first": "Most meetings fail before anyone speaks a word.",
@@ -819,13 +830,23 @@ def _lines_schema() -> dict:
 def write_lines(body: LinesIn) -> dict:
     if any(not (s.motion_a.strip() and s.motion_b.strip()) for s in body.shots):
         raise HTTPException(422, "every shot needs its motion text first: generate the frame prompts, or write them")
-    ids = [s.id for s in body.shots]
+    speaking = {s.id for s in body.shots if s.kind == "speaking"}
+    fixed = speaking if body.narrator_only else set()
+    if body.narrator_only and fixed == {s.id for s in body.shots}:
+        raise HTTPException(422, "no narrator shots to write: every shot is spoken by a character")
+    if any(not (s.line_a.strip() and s.line_b.strip()) for s in body.shots if s.id in fixed):
+        raise HTTPException(422, "narrator_only needs each character shot's existing lines")
+    ids = [s.id for s in body.shots if s.id not in fixed]
     shots = [{"id": s.id, "title": s.title, "kind": s.kind, "voice": s.voice if s.kind == "speaking" else NARRATOR,
-              "idea_to_teach": s.beat, "first_half_shows": s.motion_a, "second_half_shows": s.motion_b}
+              "idea_to_teach": s.beat, "first_half_shows": s.motion_a, "second_half_shows": s.motion_b,
+              **({"already_recorded_do_not_write": [s.line_a.strip(), s.line_b.strip()]} if s.id in fixed else {})}
              for s in body.shots]
     examples = LINES_EXAMPLE["narrator"] + (LINES_EXAMPLE[body.format] if body.format != "narrated" else [])
     user = (f"{_brief_block(body)}\n\nShots, in order:\n{json.dumps(shots, indent=1, ensure_ascii=False)}\n\n"
-            "Worked example of the voice and length (different videos; never reuse their sentences):\n"
+            + ("Shots marked already_recorded_do_not_write are spoken by characters and cannot change: do not write "
+               "them and do not return them; write only the other shots so the narration connects to those lines.\n\n"
+               if fixed else "")
+            + "Worked example of the voice and length (different videos; never reuse their sentences):\n"
             + json.dumps(examples, indent=1, ensure_ascii=False))
 
     def check(data: dict) -> dict:
@@ -835,8 +856,10 @@ def write_lines(body: LinesIn) -> dict:
             for g in got:
                 for k in ("first", "second"):
                     n = _words(g[k])
-                    if not WORDS_MIN <= n <= WORDS_MAX:
-                        problems.append(f"{g['id']} {k} has {n} words, needs {WORDS_ASK}: \"{g[k]}\"")
+                    low, high, ask = ((WORDS_MIN, WORDS_MAX, WORDS_ASK) if g["id"] in speaking else
+                                      (NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX, NARRATOR_WORDS_ASK))
+                    if not low <= n <= high:
+                        problems.append(f"{g['id']} {k} has {n} words, needs {ask}: \"{g[k]}\"")
         if problems:
             raise ValueError("\n".join(problems))
         return {"scenes": [{"id": g["id"], "line_a": g["first"].strip(), "line_b": g["second"].strip()}
