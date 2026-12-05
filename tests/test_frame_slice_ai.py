@@ -403,7 +403,7 @@ def test_a_dialogue_speaker_is_not_written_as_talking_to_camera(api):
 def test_a_narrator_line_is_longer_than_a_line_a_character_speaks(api):
     c, use = api
     nine = "Early savings have more years to grow on."                     # 8 words: right for a character, too short for a narrator
-    narrator = "Early savings have more years to grow, so small amounts become large ones."   # 13 words (counted by the checker)
+    narrator = "Early savings have more years to grow, so small amounts compound."   # 11 words
     long_one = "Early savings have more years to grow, so small amounts become big."             # 12 words
     fake = use({"shots": [{"id": "scene1_shot1", "first": narrator, "second": narrator},
                           {"id": "scene1_shot2", "first": long_one, "second": long_one}]},
@@ -413,12 +413,12 @@ def test_a_narrator_line_is_longer_than_a_line_a_character_speaks(api):
     r = c.post("/frame-slice/ai/lines", json={**BRIEF, "format": "presenter", "shots": shots})
     assert r.status_code == 200 and r.json()["scenes"][1]["line_a"] == nine
     assert "scene1_shot2 first has 12 words, needs 8 to 10" in fake.calls[1]["messages"][-1]["content"]
-    assert "NARRATOR line is 11 to 13 words" in fake.calls[0]["messages"][0]["content"]
+    assert "NARRATOR line is 9 to 11 words" in fake.calls[0]["messages"][0]["content"]
 
 
 def test_narrator_only_rewrites_just_the_narrator_and_leaves_character_lines_alone(api):
     c, use = api
-    narrator = "Early savings have more years to grow, so small amounts become large ones."
+    narrator = "Early savings have more years to grow, so small amounts compound."
     fake = use({"shots": [{"id": "scene1_shot1", "first": narrator, "second": narrator}]})
     shots = [_shot(1, motion_a="a", motion_b="b"),
              _shot(2, motion_a="a", motion_b="b", kind="speaking", voice="Ava", line_a="Hi there friend.", line_b="Let us begin.")]

@@ -147,6 +147,7 @@ KINDS = ("action", "visual", "speaking")
 NARRATOR = "narrator"
 MAX_FIT = 1.25                     # a narrator take may be sped up this much to fit its clip
 NARRATOR_LEAD = 0.5                # seconds of quiet before the narrator starts, so a shot opens before it is explained
+NARRATOR_FADE = 0.12               # the line fades out over this long, so it never ends on a click or hiss
 NARRATOR_TAIL = 0.3                # and after the line, so the narrator can breathe before the next one
 
 
@@ -844,9 +845,12 @@ def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out:
         target = narration_path(out, scene["id"], phase)
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as tmp:
-            take = Path(tmp) / "take.wav"
+            take, trimmed = Path(tmp) / "take.wav", Path(tmp) / "trimmed.wav"
             take.write_bytes(tts.speak(lines[key], voice_id, previous_text=before, next_text=after))
-            length = get_duration(take)
+            # ElevenLabs ends a take with a breath or room noise; cut everything after the last word
+            run_ffmpeg(["-i", take, "-af", "areverse,silenceremove=start_periods=1:start_threshold=-42dB:"
+                        "start_silence=0.08,areverse", trimmed], expect=trimmed, label="narration trim")
+            length = get_duration(trimmed)
             room = args.clip_seconds - NARRATOR_LEAD - NARRATOR_TAIL
             tempo = max(length / room, 1.0)
             if tempo > MAX_FIT:
@@ -854,7 +858,9 @@ def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out:
                                  f"{args.clip_seconds:g}s clip is free for speech: shorten the line "
                                  f"({len(lines[key].split())} words)")
             speed = f"atempo={tempo:.4f}," if tempo > 1.0 else ""
-            run_ffmpeg(["-i", take, "-af", f"{speed}adelay={round(NARRATOR_LEAD * 1000)}:all=1,apad",
+            fade_at = max(length / tempo - NARRATOR_FADE, 0.0)
+            run_ffmpeg(["-i", trimmed, "-af", f"{speed}afade=t=out:st={fade_at:.3f}:d={NARRATOR_FADE},"
+                        f"adelay={round(NARRATOR_LEAD * 1000)}:all=1,apad",
                         "-t", f"{args.clip_seconds:g}", "-ac", "1",
                         "-ar", "24000", target], expect=target, label="narration fit")
         note = f" (sped up {tempo:.2f}x to fit)" if tempo > 1.0 else ""

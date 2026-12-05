@@ -15,11 +15,12 @@ from pathlib import Path
 
 STS_SAMPLE_RATE = 24000          # matches Azure's Riff24Khz16BitMonoPcm
 
-# A lively narrator, not a flat one: low stability lets the delivery vary, style adds expression,
-# speed 1.0 is the voice's natural pace (1.1 sounded rushed: no room to breathe between lines).
+# A warm narrator who is still a narrator. Measured: stability 0.35 with style 0.5 made some lines race (4 words
+# a second, where a calm read is about 2.5) and left a breath/noise tail at the end of the take; a steadier voice
+# (stability 0.5, style 0.3) at 0.9 speed reads at an even, unhurried pace.
 NARRATOR_TTS_MODEL = "eleven_multilingual_v2"
-NARRATOR_SETTINGS = {"stability": 0.35, "similarity_boost": 0.75, "style": 0.5,
-                     "use_speaker_boost": True, "speed": 1.0}
+NARRATOR_SETTINGS = {"stability": 0.5, "similarity_boost": 0.75, "style": 0.3,
+                     "use_speaker_boost": True, "speed": 0.9}
 
 
 class STSError(RuntimeError):

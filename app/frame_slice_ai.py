@@ -59,10 +59,10 @@ EXAMPLE = REPO_ROOT / "bench" / "examples" / "h3_vox_phishing_example.json"
 WORDS_MIN, WORDS_MAX = 7, 10
 WORDS_ASK = "8 to 10"
 # The narrator's takes are not lip-synced, so they only have to fit the clip: a take starts 0.5 s in and leaves
-# 0.3 s at the end (4.2 s of speech room), and at the voice's natural pace (about 3.2 words a second) 11 to 13
-# words fill that room instead of leaving the clip half empty.
-NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX = 10, 13
-NARRATOR_WORDS_ASK = "11 to 13"
+# 0.3 s at the end (4.2 s of speech room). The calm narrator reads about 2.5 words a second, so 9 to 11 words fill
+# that room without being sped up to fit.
+NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX = 8, 11
+NARRATOR_WORDS_ASK = "9 to 11"
 NARRATOR = "narrator"
 KINDS = ("speaking", "action", "visual")
 Look = Literal["illustrated", "realistic"]
@@ -782,7 +782,7 @@ speaks (`voice`): "narrator" speaks over the picture; any other name is a charac
 
 Rules for ALL lines:
 - Exactly TWO lines per shot. Length depends on who speaks: a NARRATOR line is """ + NARRATOR_WORDS_ASK + """ words (about 4
-  seconds spoken, which fills its 5 second half; NEVER more than 13); a line spoken by a character on screen is
+  seconds spoken, which fills its 5 second half; NEVER more than 11); a line spoken by a character on screen is
   """ + WORDS_ASK + """ words (NEVER more than 10: a longer line is cut off). Count them. Short, spoken, conversational.
 - Each line is a complete, true, meaningful thought that makes sense on its own. Read each one as a listener would:
   if it is vague, awkward or says nothing, rewrite it with a real point. Do not pad with filler.
@@ -804,10 +804,10 @@ A speaking line must work when spoken aloud with its gesture, so keep it direct.
 
 LINES_EXAMPLE = {
     "narrator": [
-        {"voice": "narrator", "kind": "action", "first": "Phishing starts with a tempting message that looks important and urgent.",
-         "second": "But a hidden hook is already waiting behind that harmless little envelope."},
-        {"voice": "narrator", "kind": "visual", "first": "One quick report protects far more than just your own inbox today.",
-         "second": "It strengthens the whole workplace against every future attack that comes along."},
+        {"voice": "narrator", "kind": "action", "first": "Phishing starts with a tempting message that looks important.",
+         "second": "But a hidden hook is already waiting behind that harmless envelope."},
+        {"voice": "narrator", "kind": "visual", "first": "One quick report protects far more than your own inbox.",
+         "second": "It strengthens the whole workplace against every future attack."},
     ],
     "presenter": [
         {"voice": "Priya", "kind": "speaking", "first": "Most meetings fail before anyone speaks a word.",
