@@ -438,3 +438,11 @@ def test_replace_voices_the_narration_again_and_touches_nothing_else(client, mon
                        json={"execute": True, "replace": True, "scene": [first]}).status_code == 200
     assert not (d / f"narration/{first}_a.wav").exists() and not (d / f"narration/{first}_b.wav").exists()
     assert (d / f"clips/{first}_a.webm").exists() and (d / f"images/{first}_start.png").exists()
+
+
+def test_the_video_description_is_saved_with_the_project(client):
+    m = json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
+    pid = client.post("/frame-slice/projects", json={**m, "brief": "Explain photosynthesis.", "audience": "students",
+                                                      "visual_style": "bright"}).json()["project_id"]
+    saved = client.get(f"/frame-slice/projects/{pid}").json()["manifest"]
+    assert (saved["brief"], saved["audience"], saved["visual_style"]) == ("Explain photosynthesis.", "students", "bright")

@@ -210,6 +210,9 @@ class ProjectIn(BaseModel):
     look: str = "illustrated"        # "illustrated" | "realistic": picks the image/video prompt vocabulary (validated by the loader)
     language: str = "English"        # the spoken language: named in the speech tag H3 is given
     format: str = "narrated"         # "narrated" | "presenter" | "dialogue": dialogue speakers address each other, not the camera
+    brief: str = ""                  # what the video explains, kept so the AI stages can be run again on a saved project
+    audience: str = ""
+    visual_style: str = ""           # the extra visual direction given to the style stage
     voices: dict[str, str] = Field(default_factory=dict)   # speaking character -> ElevenLabs voice id
     library: dict[str, str] = Field(default_factory=dict)  # character name -> character library id (a real photograph)
     scenes: list[dict] = Field(min_length=1)

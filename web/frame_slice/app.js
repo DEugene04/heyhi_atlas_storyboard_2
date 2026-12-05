@@ -120,10 +120,18 @@ async function refresh() {
     try {
       const p = await api(`/projects/${state.id}`);
       state.manifest = p.manifest; state.status = p.status; state.caps = p.capabilities; state.videoPrompts = p.video_prompts;
-      if (state.draftFor === null) { state.draft = JSON.parse(JSON.stringify(p.manifest)); state.draftFor = state.id; }
+      if (state.draftFor === null) {
+        state.draft = JSON.parse(JSON.stringify(p.manifest)); state.draftFor = state.id;
+        restoreBrief(p.manifest);
+      }
     } catch (e) { notice(e.message, true); setProject(null); return; }
   }
   renderAll();
+}
+// The video description and its settings are saved with a project, so opening it fills the AI panel again.
+function restoreBrief(m) {
+  Object.assign(state.ai, { brief: m.brief || "", audience: m.audience || "", visual_style: m.visual_style || "",
+    language: m.language || "English", format: m.format || "narrated" });
 }
 function setProject(id) {
   state.id = id; state.manifest = state.status = null; state.log = ""; state.bust = Date.now();
@@ -435,6 +443,7 @@ function cleanDraft() {
     if (!sc.voice || sc.voice === "narrator") delete sc.voice;
   });
   d.style = (d.style || "").trim();
+  for (const k of ["brief", "audience", "visual_style"]) { const v = (state.ai[k] || "").trim(); if (v) d[k] = v; else delete d[k]; }
   if (d.voices && !Object.keys(d.voices).length) delete d.voices;
   if (!usesLibrary(d) || !Object.keys(d.library || {}).length) { delete d.library; d.scenes.forEach(sc => delete sc.characters); }
   delete d.cast;                                   // authoring helper only: the sheet's characters carry it on
