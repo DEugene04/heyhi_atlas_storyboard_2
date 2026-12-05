@@ -446,3 +446,16 @@ def test_the_video_description_is_saved_with_the_project(client):
                                                       "visual_style": "bright"}).json()["project_id"]
     saved = client.get(f"/frame-slice/projects/{pid}").json()["manifest"]
     assert (saved["brief"], saved["audience"], saved["visual_style"]) == ("Explain photosynthesis.", "students", "bright")
+
+
+@needs_ffmpeg
+def test_a_stray_click_after_the_line_is_cut_but_the_last_word_is_kept(tmp_path):
+    take = _sound(tmp_path / "t.wav", [("tone", 2.0), ("silence", 0.3), ("tone", 0.08), ("silence", 0.2)])
+    assert abs(h3.speech_end(take) - 2.0) < 0.05                     # the 80 ms blip after the gap is dropped
+    word = _sound(tmp_path / "w.wav", [("tone", 2.0), ("silence", 0.05), ("tone", 0.3)])
+    assert abs(h3.speech_end(word) - 2.35) < 0.05                    # a real, longer ending right after is kept
+    plain = _sound(tmp_path / "p.wav", [("tone", 1.5)])
+    assert abs(h3.speech_end(plain) - 1.5) < 0.05
+    d = _data(scenes=[_narrated()], voices={"narrator": "v"})
+    h3.narrate_clips(_vargs(), d, d["scenes"], tmp_path, type("T", (), {"speak": lambda self, *a, **k: take.read_bytes()})())
+    assert abs(ff.get_duration(h3.narration_path(tmp_path, "scene1_shot1", "a")) - 5.0) < 0.1

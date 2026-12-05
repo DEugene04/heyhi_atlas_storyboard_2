@@ -803,6 +803,44 @@ def voice_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: P
         print(f"Saved {target}{note}", flush=True)
 
 
+BLIP_FLOOR_DB = -48.0              # quieter than this is not speech
+BLIP_MAX_S = 0.25                  # a sound this short ...
+BLIP_GAP_S = 0.12                  # ... after a gap this quiet is a stray click, not a word
+
+
+def speech_end(path: Path) -> float:
+    """Seconds into a take where its last word ends. ElevenLabs sometimes adds a short click or a "t" after the
+    line, a blip that comes back after a quiet gap; it is louder than the noise floor, so trimming silence leaves
+    it in. Any short sound after a gap is therefore dropped as well."""
+    import wave
+
+    import numpy as np
+    with wave.open(str(path)) as w:
+        rate, channels = w.getframerate(), w.getnchannels()
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float64) / 32768
+    if channels > 1:
+        samples = samples[: len(samples) // channels * channels].reshape(-1, channels).mean(axis=1)
+    hop = max(1, rate // 100)                                    # 10 ms frames
+    frames = samples[: len(samples) // hop * hop].reshape(-1, hop)
+    loud = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9) > BLIP_FLOOR_DB
+    runs, start = [], None                                       # [first frame, one past the last] of each sound
+    for i, on in enumerate(list(loud) + [False]):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            runs.append([start, i])
+            start = None
+    merged = []
+    for run in runs:                                             # sounds closer than the gap are one word group
+        if merged and (run[0] - merged[-1][1]) * 0.01 < BLIP_GAP_S:
+            merged[-1][1] = run[1]
+        else:
+            merged.append(run)
+    while len(merged) > 1 and (merged[-1][1] - merged[-1][0]) * 0.01 < BLIP_MAX_S:
+        merged.pop()
+    return merged[-1][1] * 0.01 if merged else len(samples) / rate
+
+
 def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, tts=None) -> None:
     """Voice the narrator's lines: one ElevenLabs text-to-speech take per narrated half, in the
     narrator voice chosen for the project, saved as narration/<scene>_<half>.wav exactly --clip-seconds
@@ -847,9 +885,8 @@ def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out:
         with tempfile.TemporaryDirectory() as tmp:
             take, trimmed = Path(tmp) / "take.wav", Path(tmp) / "trimmed.wav"
             take.write_bytes(tts.speak(lines[key], voice_id, previous_text=before, next_text=after))
-            # ElevenLabs ends a take with a breath or room noise; cut everything after the last word
-            run_ffmpeg(["-i", take, "-af", "areverse,silenceremove=start_periods=1:start_threshold=-42dB:"
-                        "start_silence=0.08,areverse", trimmed], expect=trimmed, label="narration trim")
+            # cut everything after the last word: ElevenLabs ends a take with a breath, room noise or a stray click
+            run_ffmpeg(["-i", take, "-t", f"{speech_end(take) + 0.05:.3f}", trimmed], expect=trimmed, label="narration trim")
             length = get_duration(trimmed)
             room = args.clip_seconds - NARRATOR_LEAD - NARRATOR_TAIL
             tempo = max(length / room, 1.0)
