@@ -216,9 +216,9 @@ const aiShots = d => d.scenes.map(({ id, title, beat, kind, voice, motion_a, mot
 const hasContent = d => d.scenes.some(sc => (sc.start || sc.beat || "").trim());
 async function aiStage(stage, d) {
   const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English",
-    look: d.look || "illustrated", format: a.format,
-    characters: (d.look || "illustrated") === "realistic" ? libraryCast(d) : [] };
-  d.language = base.language; d.format = a.format;   // saved with the project: H3's speech tag and the speakers' gaze depend on them
+    look: d.look || "illustrated", format: isSlides(d) ? "presenter" : a.format,
+    characters: usesLibrary(d) ? libraryCast(d) : [] };
+  d.language = base.language; d.format = base.format;   // saved with the project: H3's speech tag and the speakers' gaze depend on them
   const merge = out => out.scenes.forEach(o => { const sc = d.scenes.find(x => x.id === o.id); if (sc) Object.assign(sc, o); });
   if (stage === "script") {
     const out = await post("/ai/script", { ...base, scenes: Number(a.scenes), shots_per_scene: Number(a.shots_per_scene) });
@@ -319,11 +319,14 @@ async function loadCharacters() {
   try { state.characters = await api("/characters"); } catch (e) { state.characters = []; state.charactersError = e.message; }
   renderAll();
 }
+// Realistic videos may cast up to 3 real people; a presentation ("slides") has exactly one: its presenter.
+const isSlides = d => d.look === "slides";
+const usesLibrary = d => d.look === "realistic" || isSlides(d);
 const castName = c => c.name || c.char_id.replace(/^char_/, "").split("_")[0].replace(/^./, m => m.toUpperCase());
 const libraryCast = d => Object.entries(d.library || {}).map(([name, id]) => ({ name,
   description: state.characters?.find(c => c.char_id === id)?.description || "" }));
 function castPanel(d) {
-  if ((d.look || "illustrated") !== "realistic") return null;
+  if (!usesLibrary(d)) return null;
   loadCharacters();
   d.library ??= {};
   const list = (state.characters || []).filter(c => c.tags.includes("realism"));
@@ -331,14 +334,18 @@ function castPanel(d) {
   const toggle = c => {
     const name = castName(c);
     if (chosen(c.char_id)) delete d.library[name];
+    else if (isSlides(d)) d.library = { [name]: c.char_id };            // one presenter: choosing another replaces
     else if (Object.keys(d.library).length >= 3) { notice("A video can cast at most 3 characters.", true); return; }
     else d.library[name] = c.char_id;
     renderAll();
   };
-  return h("div", { class: "panel" }, h("h3", {}, "Cast from your character library"),
-    h("p", { class: "muted" }, "Pick the real people who appear in the video (up to 3). Each keeps the exact face, hair and clothes of their photo in every shot. " +
+  const lead = isSlides(d)
+    ? "Pick the presenter: one real person, shown chest-up in a round bubble in the bottom-right corner of every slide, keeping the exact face, hair and clothes of their photo. "
+    : "Pick the real people who appear in the video (up to 3). Each keeps the exact face, hair and clothes of their photo in every shot. ";
+  return h("div", { class: "panel" }, h("h3", {}, isSlides(d) ? "Presenter from your character library" : "Cast from your character library"),
+    h("p", { class: "muted" }, lead +
       (state.characters === null ? "Loading the library…" : state.charactersError ? `Library unavailable (${state.charactersError}).` :
-        !list.length ? "No realistic characters in the library." : "Pick none to let the AI draw the cast instead.")),
+        !list.length ? "No realistic characters in the library." : isSlides(d) ? "A presentation needs one." : "Pick none to let the AI draw the cast instead.")),
     h("div", { class: "cast-grid" }, ...list.map(c => h("button", { type: "button", class: "cast-card" + (chosen(c.char_id) ? " chosen" : ""),
       title: c.description, onclick: () => toggle(c) },
       h("img", { src: c.image_url, alt: castName(c), loading: "lazy" }),
@@ -357,9 +364,10 @@ function aiPanel(d) {
     h("p", { class: "muted" }, "Say what the video is about and what it should explain. GPT writes the script, style sheet, frame prompts and spoken lines below; you review and edit, then save. Nothing is spent on images or the GPU here."),
     h("div", { class: "form-grid" },
       text("brief", "What should the video explain?", 4, "e.g. A video for new employees about spotting phishing emails: check the sender, hover over links, don't trust urgency, report it."),
-      select("Look", d.look || "illustrated", [["illustrated", "Illustrated (flat collage, icons)"], ["realistic", "Realistic (real people and places)"]],
-        v => { d.look = v; renderAll(); }),
-      select("Who speaks?", a.format, [["narrated", "A narrator only"], ["presenter", "A presenter on screen, plus narration"], ["dialogue", "Characters talking to each other"]],
+      select("Look", d.look || "illustrated", [["illustrated", "Illustrated (flat collage, icons)"], ["realistic", "Realistic (real people and places)"],
+        ["slides", "Presentation (slides explained by a presenter)"]],
+        v => { d.look = v; if (v === "slides" && Object.keys(d.library || {}).length > 1) d.library = Object.fromEntries(Object.entries(d.library).slice(0, 1)); renderAll(); }),
+      !isSlides(d) && select("Who speaks?", a.format, [["narrated", "A narrator only"], ["presenter", "A presenter on screen, plus narration"], ["dialogue", "Characters talking to each other"]],
         v => { a.format = v; renderAll(); }),
       input("audience", "Audience (optional)"), input("language", "Spoken language"),
       input("scenes", "Chapters", "number", { min: 1, max: 8 }), input("shots_per_scene", "Shots per chapter (10 s each)", "number", { min: 1, max: 5 }),
@@ -397,7 +405,7 @@ function sceneEditor(d, sc, i) {
             .map(([v, l]) => h("option", { value: v, selected: (sc.kind || "action") === v }, l)))),
       h("div", { class: "field" }, h("label", {}, "Voice (narrator, or the speaking character's name)"),
         h("input", { value: sc.voice || "narrator", oninput: e => { sc.voice = e.target.value.trim(); } })),
-      Object.keys(d.library || {}).length > 0 && h("div", { class: "field" }, h("label", {}, "Library characters in the start frame (comma separated)"),
+      Object.keys(d.library || {}).length > 0 && !isSlides(d) && h("div", { class: "field" }, h("label", {}, "Library characters in the start frame (comma separated)"),
         h("input", { value: (sc.characters || []).join(", "), placeholder: Object.keys(d.library).join(", "),
           oninput: e => { sc.characters = e.target.value.split(",").map(x => x.trim()).filter(Boolean); } })),
       field("line_a", "Line, first half (spoken over start → middle)", 2),
@@ -428,7 +436,7 @@ function cleanDraft() {
   });
   d.style = (d.style || "").trim();
   if (d.voices && !Object.keys(d.voices).length) delete d.voices;
-  if (d.look !== "realistic" || !Object.keys(d.library || {}).length) { delete d.library; d.scenes.forEach(sc => delete sc.characters); }
+  if (!usesLibrary(d) || !Object.keys(d.library || {}).length) { delete d.library; d.scenes.forEach(sc => delete sc.characters); }
   delete d.cast;                                   // authoring helper only: the sheet's characters carry it on
   return d;
 }

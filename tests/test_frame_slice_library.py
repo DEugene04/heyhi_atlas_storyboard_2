@@ -264,7 +264,8 @@ def test_the_library_folder_is_the_one_the_rest_of_the_app_uses(monkeypatch, tmp
     assert character_library_root() == (tmp_path / "_storage" / "character_library").resolve()
     import main
     monkeypatch.setenv("ATLAS_CHAR_LIB", str(tmp_path / "custom"))
-    assert character_library_root() == (tmp_path / "custom").resolve() and main.CHAR_LIB_ROOT.name == "character_library"
+    assert character_library_root() == (tmp_path / "custom").resolve()
+    assert main.character_library_root is character_library_root       # the main app resolves it the same way
 
 
 # ------------------------------------------------------------------ slides: a presenter in a bubble
@@ -297,3 +298,68 @@ def test_the_presenter_clip_only_animates_the_bubble_and_the_slide_highlight(tmp
     prompt = h3.video_prompt(d, d["scenes"][0], "a")
     assert "A red circle is drawn round 73%." in prompt and "bubble in the bottom-right corner" in prompt
     assert "<d>[en] Look at this number.</d>" in prompt
+
+
+# ------------------------------------------------------------------ slides: the AI stages
+PRESENTER = {"characters": [{"name": "Maya", "description": "a woman in an orange top"}]}
+DECK = {**BRIEF, "look": "slides", **PRESENTER}
+DECK_SHEET = {"palette": "navy #1B2A49", "props": ["a flat bar chart with three navy bars"],
+              "backgrounds": ["a white slide with a navy title bar across the top"]}
+DECK_FRAME = {"id": "scene1_shot1", "uses": [], "start": "A white slide. Title in the bar: 'Sales'. A big '73%'.",
+              "middle": "Same slide. A red circle surrounds the '73%'.", "end": "Same slide. A red arrow points at the bar.",
+              "motion_a": "A red circle draws around 73%.", "motion_b": "An arrow draws to the bar."}
+
+
+def test_a_presentation_needs_exactly_one_presenter_and_is_always_the_presenter_format(ai_client):
+    c, use = ai_client
+    use()
+    assert c.post("/frame-slice/ai/script", json={**BRIEF, "look": "slides"}).status_code == 422
+    two = {"characters": PRESENTER["characters"] * 2}
+    assert c.post("/frame-slice/ai/script", json={**BRIEF, "look": "slides", **two}).status_code == 422
+
+
+def test_the_deck_script_is_all_slides_spoken_by_the_presenter(ai_client):
+    c, use = ai_client
+    cast = [{"name": "Maya", "role": "presenter"}]
+    fake = use(_chapters(1, 2, kinds=[("action", ""), ("speaking", "Maya")], cast=cast),
+               _chapters(1, 2, kinds=[("speaking", "Maya"), ("speaking", "Maya")], cast=cast))
+    r = c.post("/frame-slice/ai/script", json={**DECK, "scenes": 1, "shots_per_scene": 2})
+    assert r.status_code == 200, r.text
+    assert [(s["kind"], s["voice"]) for s in r.json()["scenes"]] == [("speaking", "Maya")] * 2
+    assert "every shot is a slide spoken by the presenter" in fake.calls[1]["messages"][-1]["content"]
+    assert "ONE slide" in fake.calls[0]["messages"][0]["content"]
+
+
+def test_the_deck_style_sheet_has_no_people_and_asks_for_slide_elements(ai_client):
+    c, use = ai_client
+    fake = use({"style": "s", "sheet": {**DECK_SHEET, "characters": []}})
+    r = c.post("/frame-slice/ai/style", json=DECK)
+    assert r.status_code == 200 and r.json()["sheet"]["characters"] == []
+    system = fake.calls[0]["messages"][0]["content"]
+    assert "presentation slide" in system and "ALWAYS an empty list" in system and "wardrobe" not in system
+    assert "wardrobe" not in fake.calls[0]["messages"][1]["content"]
+
+
+def test_deck_frames_need_the_exact_slide_text_and_never_list_the_presenter(ai_client):
+    c, use = ai_client
+    no_text = {**DECK_FRAME, "start": "A white slide with a title and a big number."}
+    fake = use({"shots": [no_text]}, {"shots": [DECK_FRAME]})
+    body = {**DECK, "style": "s", "sheet": DECK_SHEET,
+            "shots": [{"id": "scene1_shot1", "title": "t", "beat": "Idea.", "kind": "speaking", "voice": "Maya"}]}
+    r = c.post("/frame-slice/ai/frames", json=body)
+    assert r.status_code == 200, r.text
+    assert "exact text in single quotes" in fake.calls[1]["messages"][-1]["content"]
+    assert "characters" not in r.json()["scenes"][0] and "uses" not in r.json()["scenes"][0]
+    system = fake.calls[0]["messages"][0]["content"]
+    assert "FADE IN PLACE" in system and "Never slide or sweep" in system
+
+
+def test_deck_lines_are_the_presenter_explaining_the_highlight(ai_client):
+    c, use = ai_client
+    ok = "Early savings have more years to grow on their own."
+    fake = use({"shots": [{"id": "scene1_shot1", "first": ok, "second": ok}]})
+    shot = {"id": "scene1_shot1", "title": "t", "beat": "b", "kind": "speaking", "voice": "Maya",
+            "motion_a": "A circle draws.", "motion_b": "An arrow draws."}
+    r = c.post("/frame-slice/ai/lines", json={**DECK, "shots": [shot]})
+    assert r.status_code == 200, r.text
+    assert "Presentation (look slides)" in fake.calls[0]["messages"][0]["content"]

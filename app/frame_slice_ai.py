@@ -43,7 +43,7 @@ import re
 from typing import Callable, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.paths import REPO_ROOT
 from bench import h3_three_frame_pipeline as h3
@@ -65,7 +65,7 @@ NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX = 8, 11
 NARRATOR_WORDS_ASK = "9 to 11"
 NARRATOR = "narrator"
 KINDS = ("speaking", "action", "visual")
-Look = Literal["illustrated", "realistic"]
+Look = Literal["illustrated", "realistic", "slides"]
 Format = Literal["narrated", "presenter", "dialogue"]
 MAX_SPEAKING_SHARE = 0.6            # a presenter/dialogue video is not one person talking
 
@@ -85,6 +85,15 @@ class Brief(BaseModel):
     look: Look = "illustrated"
     format: Format = "narrated"
     characters: list[LibraryChar] = Field(default_factory=list, max_length=3)   # library cast; empty = AI-drawn cast
+
+    @model_validator(mode="after")
+    def _a_presentation_has_one_presenter(self):
+        """A 'slides' video is a deck explained by one presenter from the library: the format is fixed."""
+        if self.look == "slides":
+            if len(self.characters) != 1:
+                raise ValueError("a presentation needs exactly one presenter from the character library")
+            self.format = "presenter"
+        return self
 
 
 class Shot(BaseModel):
@@ -180,7 +189,8 @@ def _arr(item: dict) -> dict:
 
 def _brief_block(b: Brief) -> str:
     lines = [f"Video brief: {b.brief.strip()}", f"Language of all spoken lines: {b.language.strip() or 'English'}",
-             f"Look: {b.look}", f"Format: {FORMAT_NAME[b.format]}"]
+             f"Look: {b.look}", "Format: a presentation (every shot is one slide, explained by the presenter)"
+             if b.look == "slides" else f"Format: {FORMAT_NAME[b.format]}"]
     if b.audience.strip():
         lines.append(f"Audience: {b.audience.strip()}")
     if b.characters:
@@ -312,7 +322,29 @@ Rules:
 """
 
 
+SLIDES_SCRIPT_SYSTEM = """You are the story editor for short presentation videos. Every shot is ONE slide, shown for 10 seconds, while
+the presenter (a real person, shown chest-up in a round bubble in the bottom-right corner) explains it: two spoken lines
+per slide, one per 5 seconds. An image model draws each slide, text included; the video model only animates the
+presenter speaking and one highlight on the slide. Your job is the slide list: a title and a beat for each.
+
+Rules:
+- The presentation TEACHES. Every slide carries one clear idea, fact or step that serves the brief. Slide 1 opens with
+  a hook or title slide that makes the viewer care; the last slide closes with a concrete takeaway. In between, ideas
+  build in a logical order. A chapter (scene) is one topic; its slides go deeper step by step.
+- A beat is 2 to 4 sentences: first the idea being taught; then what the slide shows, with the EXACT on-slide text in
+  single quotes: a short headline, plus a big number with a caption, or two to four short bullet lines (at most 6 words
+  each), or the labels of a simple chart or diagram; then the one highlight the presenter points out while
+  speaking: a circle drawn round an item, an arrow pointing to an element, an underline, or a box round a line.
+- Slides carry few words: big numbers and short phrases, never paragraphs. One clear layout per slide: a title, a big
+  number with a chart, a short list, a two-column comparison, or a diagram of at most three boxes.
+- Use only facts and numbers the brief gives you. Never invent statistics, names or claims.
+- The cast is only the presenter you are given. Every shot is `speaking` and its `speaker` is the presenter.
+- Shot titles are 2 to 5 words, like a slide heading."""
+
+
 def _script_system(look: str, fmt: str, library: bool = False) -> str:
+    if look == "slides":
+        return SLIDES_SCRIPT_SYSTEM + "\n\nFor each shot return `kind` \"speaking\" and `speaker`: the presenter's name."
     return (SCRIPT_SYSTEM + SCRIPT_LOOK[look] + ("\n" + LIBRARY_RULES if library else "")
             + "\n\n" + KIND_RULES + "\n\nFormat rules:\n  " + FORMAT_RULES[fmt]
             + "\n\nFor each shot return `kind` and `speaker`: the cast member's name for a speaking shot, \"\" otherwise.")
@@ -334,7 +366,19 @@ SCRIPT_SAMPLE_REALISTIC = [
 ]
 
 
+SCRIPT_SAMPLE_SLIDES = [
+    {"title": "Q3 sales results", "kind": "speaking",
+     "beat": "Sales grew strongly last quarter. The slide shows the headline 'Q3 Sales Results', a big '73%' captioned "
+             "'growth vs Q2' and a bar chart with bars 'Jul', 'Aug', 'Sep'. The presenter circles the 73%."},
+    {"title": "Where it came from", "kind": "speaking",
+     "beat": "September drove most of the growth. The slide repeats the chart under the headline 'September Led'. "
+             "An arrow points to the tallest bar, 'Sep'."},
+]
+
+
 def _script_sample(look: str) -> list[dict]:
+    if look == "slides":
+        return SCRIPT_SAMPLE_SLIDES
     if look == "realistic":
         return SCRIPT_SAMPLE_REALISTIC
     return [{"title": s["title"], "kind": "action", "beat": s["motion_a"] + " " + s["motion_b"]}
@@ -380,9 +424,12 @@ def write_script(body: ScriptIn) -> dict:
                 elif s["speaker"].strip():
                     problems.append(f"{where} is {s['kind']}: speaker must be empty")
         total = sum(len(ch["shots"]) for ch in chapters)
-        if body.format == "narrated" and speaking:
+        if body.look == "slides":
+            if len(speaking) != total:
+                problems.append("every shot is a slide spoken by the presenter: kind must be speaking for all of them")
+        elif body.format == "narrated" and speaking:
             problems.append("format is narrated: no shot may be speaking")
-        if body.format != "narrated":
+        if body.look != "slides" and body.format != "narrated":
             if not speaking:
                 problems.append(f"format is {body.format}: some shots must be speaking")
             if total > 1 and len(speaking) > max(1, math.floor(total * MAX_SPEAKING_SHARE)):
@@ -445,6 +492,41 @@ STYLE_LOOK = {
      a background after a chapter or purpose.""",
 }
 
+STYLE_LOOK["slides"] = """1. style: one paragraph appended to EVERY image prompt. Name the design: a clean modern presentation slide, flat vector,
+   the type (bold geometric sans-serif headlines, regular body text), the palette in plain colour words, generous
+   margins, strong contrast between text and background, how charts and icons are drawn, how a highlight looks (a
+   hand-drawn circle, an arrow, an underline, a box), and end with the rules: slide text is crisp, correctly spelled
+   and only what the scene gives, no logos, no watermark, and "keep the same design, type and palette on every slide".
+2. sheet: the content of one design reference page that every start frame is generated from.
+   - palette: the named hex colours of the deck (5 to 7): background, title bar, text, two accents, the highlight
+     colour, a light gray for dimmed text.
+   - characters: ALWAYS an empty list. The presenter is a real photograph added later; the page shows no people.
+   - props: 5 to 8 reusable slide elements, each ONE short noun phrase of at most 12 words: chart styles, icons, boxes,
+     divider shapes, like "a flat bar chart with three navy bars" or "a rounded card with a navy number badge". No
+     text on them.
+   - backgrounds: 2 to 4 slide layouts, described purely visually, like "a white slide with a navy title bar across
+     the top". Never name one after a chapter or purpose."""
+
+STYLE_SLIDES_NO_PEOPLE = """
+The presenter is a real person supplied as a photograph, so the sheet must NOT contain any people: return an empty
+`characters` list, and never mention people, faces or clothing in the style paragraph or the palette."""
+
+SLIDES_STYLE_EXAMPLE = {
+    "style": ("Modern corporate presentation slide, flat vector design: bold geometric sans-serif headlines and regular "
+              "body text in navy on a white background, a navy title bar, red and yellow accents, generous margins, flat "
+              "charts with solid navy bars, highlights drawn as hand-drawn red circles and arrows. Slide text is crisp, "
+              "correctly spelled and only what the scene gives; no logos, no watermark. Keep the same design, type and "
+              "palette on every slide."),
+    "sheet": {
+        "palette": "Navy #1B2A49, white #FFFFFF, red #E63946, yellow #FFD60A, light gray #D9DEE7. Flat fills, no gradients.",
+        "characters": [],
+        "props": ["a flat bar chart with three navy bars", "a rounded card with a navy number badge",
+                  "a numbered list with round navy badges", "a thin navy divider line"],
+        "backgrounds": ["a white slide with a navy title bar across the top",
+                        "a full navy slide with a yellow triangle in the top-right corner"],
+    },
+}
+
 STYLE_COMMON_TAIL = """
 Everything must fit the topic and the audience. The characters are exactly the cast you are given (keep each name
 exactly), and a character who speaks on screen must be in the sheet. Do not copy the worked example's cast or props;
@@ -453,6 +535,8 @@ match its level of detail. Visual direction from the user always wins over the d
 DEFAULT_DIRECTION = {
     "illustrated": ("Vox-style flat editorial mixed-media collage animation: warm cream paper base, thick ink-black "
                     "outlines, flat fills, cutout paper characters, halftone dot shadows, doodle accents"),
+    "slides": ("clean modern corporate presentation: flat vector slides, navy and white with red and yellow accents, bold "
+               "sans-serif type, generous spacing, high contrast"),
     "realistic": ("photorealistic cinematic corporate video: natural soft daylight, shallow depth of field, clean "
                   "modern settings, neutral warm colour grade, natural skin texture"),
 }
@@ -498,7 +582,8 @@ every frame" (no people, no clothing)."""
 
 
 def _style_system(look: str, library: bool = False) -> str:
-    return STYLE_COMMON_HEAD + STYLE_LOOK[look] + (STYLE_LIBRARY if library else "") + STYLE_COMMON_TAIL
+    people = STYLE_SLIDES_NO_PEOPLE if look == "slides" else STYLE_LIBRARY if library else ""
+    return STYLE_COMMON_HEAD + STYLE_LOOK[look] + people + STYLE_COMMON_TAIL
 
 
 def _style_schema() -> dict:
@@ -520,13 +605,15 @@ def write_style(body: StyleIn) -> dict:
     cast = _library_names(body) if library else _cast_names(body)
     shots = [{"title": s.title, "kind": s.kind, "beat": s.beat} for s in body.shots]
     direction = body.visual_style.strip() or DEFAULT_DIRECTION[body.look]
-    example = _example() if body.look == "illustrated" else REALISTIC_STYLE_EXAMPLE
-    if library:
+    example = (_example() if body.look == "illustrated" else SLIDES_STYLE_EXAMPLE if body.look == "slides"
+               else REALISTIC_STYLE_EXAMPLE)
+    if library and body.look != "slides":
         example = {"style": example["style"].replace("the same people, clothing and objects", "the same objects"),
                    "sheet": {**example["sheet"], "characters": [],
                              "palette": re.sub(r"[^.]*\b(wardrobe|clothing)\b[^.]*\.\s*", "", example["sheet"]["palette"])}}
     roles = {c.name.strip(): c.role.strip() for c in body.cast}
-    topic = "phishing emails" if body.look == "illustrated" else "running good meetings"
+    topic = ("phishing emails" if body.look == "illustrated" else "quarterly sales results" if body.look == "slides"
+             else "running good meetings")
     user = (f"{_brief_block(body)}\n\nVisual direction: {direction}\n\n"
             + ("Cast (the sheet's characters, exactly these names):\n"
                + "\n".join(f"- {n}" + (f": {roles[n]}" if roles.get(n) else "") for n in cast) + "\n\n"
@@ -617,6 +704,55 @@ plausible within 5 seconds: a person walks a few steps, turns, raises a hand, pi
 slowly. Keep the camera locked unless the shot is a deliberate slow push-in.""",
 }
 
+SLIDES_FRAMES_SYSTEM = """You write the image and motion prompts for presentation slides. Each shot is ONE slide, made as three frames by
+an image model, in order, then two video clips (start to middle, middle to end) of 5 seconds each:
+  start  - the finished slide, drawn from the style sheet (design only) and a photo of the presenter;
+  middle - an EDIT of start: the same slide with ONE change;
+  end    - an EDIT of middle: the same slide with the next change.
+The image model draws the slide's text, so the text is exact. The video model then animates between the frames: the
+presenter speaking, and the change on the slide. The pipeline adds the presenter in a round bubble at the bottom
+right of every frame: never describe the presenter, the bubble or anyone's look.
+
+Rules:
+- start describes the whole slide: the layout (one of the sheet's backgrounds, described by its look), then EVERY text
+  item in single quotes, spelled exactly as it must appear (headline, numbers, captions, bullet lines, chart labels),
+  and where each sits. Few words, large type. Keep the lower-right corner empty: the bubble sits there. `uses` lists
+  the sheet elements that are visible in start (a chart, cards, a list), with the sheet's exact words; it may be empty.
+- middle and end begin with "Same slide" and say only the change. The text NEVER changes: do not reword, move,
+  recolour or restyle it. Everything else stays exactly where it was.
+- The change is one highlight the presenter points out: a hand-drawn circle or box drawn round an item, an arrow
+  pointing to an element, an underline, or a callout fading in. Choose what fits what the slide teaches.
+- An animation must APPEAR, DRAW or FADE IN PLACE. Never slide or sweep an element across text, never move text, and
+  never turn one element into another: moving things over small text makes it smear in the video. To highlight the
+  next item, fade out the previous mark and draw a new one at the next item rather than moving the old one.
+- middle shows the first highlight; end shows the next one (the first fades, a second appears). Both must be
+  clearly visible at thumbnail size.
+- motion_a is one sentence (under 28 words) of the visible change on the slide from start to middle; motion_b from
+  middle to end. Use concrete verbs: draws, fades in, fades out. Never mention the presenter.
+- No logos and no text beyond what start lists.
+Return one entry per shot, in the order and with the ids given."""
+
+SLIDES_FRAMES_EXAMPLE = [
+    {"id": "scene1_shot1", "title": "S1: Q3 sales results", "kind": "speaking", "voice": "Presenter",
+     "uses": ["a flat bar chart with three navy bars"],
+     "start": "A white slide with a navy title bar across the top. Title in the bar: 'Q3 Sales Results'. At the left a large "
+              "number '73%' in navy with the caption 'growth vs Q2' below it. At the right of it a flat bar chart with three "
+              "navy bars labelled 'Jul', 'Aug', 'Sep', rising in height. The lower-right corner is empty.",
+     "middle": "Same slide. A red hand-drawn circle surrounds the number '73%'.",
+     "end": "Same slide. The red circle is gone and a red arrow points from the number '73%' to the tallest bar, 'Sep'.",
+     "motion_a": "A red hand-drawn circle is drawn around the number 73% on the slide.",
+     "motion_b": "The circle fades out and a red arrow draws itself from the number 73% to the tallest bar."},
+    {"id": "scene1_shot2", "title": "S1: Next steps", "kind": "speaking", "voice": "Presenter",
+     "uses": ["a numbered list with round navy badges"],
+     "start": "A white slide with a navy title bar across the top. Title in the bar: 'Next Steps'. Below it a numbered "
+              "list with round navy badges and three lines: '1  Hire two sales reps', '2  Launch the partner program', "
+              "'3  Expand to Asia'. All three lines are navy. The lower-right corner is empty.",
+     "middle": "Same slide. A red hand-drawn box surrounds the line '2  Launch the partner program'.",
+     "end": "Same slide. The red box around line 2 is gone and a red underline runs under the line '3  Expand to Asia'.",
+     "motion_a": "A red hand-drawn box draws itself around the second list line.",
+     "motion_b": "The box fades out and a red underline draws itself beneath the third list line."},
+]
+
 FRAMES_KIND = """
 Shot kinds (each shot says which it is):
 - speaking: the speaker (named in `voice`) talks for the whole shot and MUST be in `uses`. Frame them from the waist
@@ -698,6 +834,8 @@ FRAMES_EXAMPLE = {
 
 
 def _frames_system(look: str, library: bool = False) -> str:
+    if look == "slides":
+        return SLIDES_FRAMES_SYSTEM
     return FRAMES_CORE + "\n" + FRAMES_LOOK[look] + ("\n" + LIBRARY_RULES if library else "") + "\n" + FRAMES_KIND
 
 
@@ -715,7 +853,8 @@ def write_frames(body: FramesIn) -> dict:
         raise HTTPException(422, str(exc))
     if any(not s.beat.strip() for s in body.shots):
         raise HTTPException(422, "every shot needs its script (beat) first: generate the script, or write it")
-    library = _library_names(body)
+    slides = body.look == "slides"
+    library = [] if slides else _library_names(body)       # a presenter is added to every slide by the pipeline
     phrases = _asset_phrases(body.sheet, library)
     if not phrases:
         raise HTTPException(422, "the style sheet has no characters or props to draw from")
@@ -723,7 +862,7 @@ def write_frames(body: FramesIn) -> dict:
     by_id = {s.id: s for s in body.shots}
     keys = {_norm(k) for k in phrases}
     for s in body.shots:
-        if s.kind == "speaking" and _norm(s.voice) not in keys:
+        if not slides and s.kind == "speaking" and _norm(s.voice) not in keys:
             raise HTTPException(422, f"{s.id} is spoken by {s.voice!r}, who is not a character on the style sheet")
     user = (f"{_brief_block(body)}\n\nStyle (appended to every image later; do not repeat it in the frames):\n{body.style}\n\n"
             f"Style sheet (the only characters, props and backgrounds available):\n{json.dumps(body.sheet, indent=1, ensure_ascii=False)}\n\n"
@@ -734,7 +873,7 @@ def write_frames(body: FramesIn) -> dict:
                           for s in body.shots], indent=1, ensure_ascii=False) + "\n\n"
             "Worked example of the expected prompts, written for a different video's sheet. Note how every asset in `uses` "
             "appears in start with the sheet's exact words, and how middle and end only move or transform what start "
-            "already contains:\n" + json.dumps(FRAMES_EXAMPLE[body.look], indent=1, ensure_ascii=False))
+            "already contains:\n" + json.dumps(SLIDES_FRAMES_EXAMPLE if slides else FRAMES_EXAMPLE[body.look], indent=1, ensure_ascii=False))
 
     def check(data: dict) -> dict:
         got = data["shots"]
@@ -743,14 +882,16 @@ def write_frames(body: FramesIn) -> dict:
             if problems:
                 break
             start = _norm(g["start"])
-            if not g["uses"] or len(g["uses"]) > MAX_ASSETS_PER_SHOT:
+            if (not g["uses"] and not slides) or len(g["uses"]) > MAX_ASSETS_PER_SHOT:
                 problems.append(f"{g['id']}: `uses` needs 1 to {MAX_ASSETS_PER_SHOT} assets, got {len(g['uses'])}")
             for key in g["uses"]:
                 if phrases[key] not in start:
                     problems.append(f"{g['id']}: start must contain \"{phrases[key]}\" exactly as the sheet words it "
                                     f"(every asset in `uses` has to be in the start frame)")
             shot = by_id[g["id"]]
-            if shot.kind == "speaking" and not any(_norm(k) == _norm(shot.voice) for k in g["uses"]):
+            if slides and not re.search(r"'[^']+'", g["start"]):
+                problems.append(f"{g['id']}: start must give the slide's exact text in single quotes")
+            if not slides and shot.kind == "speaking" and not any(_norm(k) == _norm(shot.voice) for k in g["uses"]):
                 problems.append(f"{g['id']}: the speaker {shot.voice!r} must be in `uses`")
             scene = {k: g[k] for k in ("id", "start", "middle", "end", "motion_a", "motion_b")}
             try:
@@ -801,6 +942,19 @@ talking, to the viewer (presenter) or to the other character (dialogue). Do not 
 not announce their own gestures. In a dialogue, consecutive speaking shots are one conversation: replies answer what
 was just said, people may react, ask, agree or push back, and names are used only the way people really use them.
 A speaking line must work when spoken aloud with its gesture, so keep it direct."""
+
+SLIDES_LINES = """
+
+Presentation (look slides): every shot is one slide explained by the presenter, who speaks both lines in first person to
+the viewer. Line one is said while the first highlight appears on the slide (first_half_shows), line two while the
+second does: refer to the highlighted item by its meaning and say numbers in words ("seventy three percent"). Do not
+read the whole slide aloud, do not describe the highlight or the presenter's gestures, and add the reason the item
+matters rather than repeating its label."""
+
+
+def _lines_system(look: str) -> str:
+    return LINES_SYSTEM + (SLIDES_LINES if look == "slides" else "")
+
 
 LINES_EXAMPLE = {
     "narrator": [
@@ -865,4 +1019,4 @@ def write_lines(body: LinesIn) -> dict:
         return {"scenes": [{"id": g["id"], "line_a": g["first"].strip(), "line_b": g["second"].strip()}
                            for g in got]}
 
-    return _generate(LINES_SYSTEM, user, "lines", _lines_schema(), check)
+    return _generate(_lines_system(body.look), user, "lines", _lines_schema(), check)
