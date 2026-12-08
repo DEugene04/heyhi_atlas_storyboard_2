@@ -952,8 +952,15 @@ Rules for ALL lines:
   """ + WORDS_ASK + """ words (NEVER more than 10: a longer line is cut off). Count them. Short, spoken, conversational.
 - Each line is a complete, true, meaningful thought that makes sense on its own. Read each one as a listener would:
   if it is vague, awkward or says nothing, rewrite it with a real point. Do not pad with filler.
-- The video is one continuous piece: connect shots with natural transitions, vary the openings, never repeat a phrase.
+- All the lines together are ONE continuous spoken piece, heard in order like a single person talking without a break.
+  Every line picks up the thought of the line before it: build on it, answer it, contrast it, or take its next step,
+  using a natural connector where it fits (so, but, now, that is why, here, even then, which means). Line two of a
+  shot continues line one; line one of the next shot continues line two of the previous shot, even when the slide or
+  topic changes, so the listener hears one train of thought and never a list of separate statements. Never restart
+  or re-introduce the topic, never open two lines in a row the same way, never repeat a phrase.
   Shot 1 opens with a hook; the last shot ends with a clear takeaway.
+- Before you answer, read every line in order as one speech. A line that could be moved to another place without
+  anyone noticing does not connect: rewrite it so it answers the line before it and sets up the line after it.
 - No stage directions, no quotation marks, no digits, no lists, no emoji. Write numbers as words.
 - Be accurate and stay inside the brief. Write in the requested language.
 
@@ -962,16 +969,18 @@ instruction that the picture illustrates and explains why it matters. Never narr
 lip"); explain what the image means. Line one fits what is on screen in the first half (motion_a) and line two the
 second half (motion_b): the viewer hears about the thing at the moment they see it. No character names.
 
-Speaking shots (voice is a character): the character says the lines, in first person, in their own natural way of
-talking, to the viewer (presenter) or to the other character (dialogue). Do not describe what they are doing, and do
+Speaking shots (voice is a character): the character says the lines in their own natural way of talking, to the
+viewer (presenter) or to the other character (dialogue). Do not describe what they are doing, and do
 not announce their own gestures. In a dialogue, consecutive speaking shots are one conversation: replies answer what
 was just said, people may react, ask, agree or push back, and names are used only the way people really use them.
 A speaking line must work when spoken aloud with its gesture, so keep it direct."""
 
 SLIDES_LINES = """
 
-Presentation (look slides): every shot is one slide explained by the presenter, who speaks both lines in first person to
-the viewer. Line one is said while the first highlight appears on the slide (first_half_shows), line two while the
+Presentation (look slides): every shot is one slide explained by the presenter, who speaks both lines to the viewer
+and teaches the idea; the presenter does not narrate their own work, so no "I show", "I use", "I treat", "I compare"
+and not a habit of starting lines with "I". When the slide's key item is an equation or formula, say it aloud in
+words, spelled out the way a person reads it ("E equals m c squared"), in the line that appears with it. Line one is said while the first highlight appears on the slide (first_half_shows), line two while the
 second does: refer to the highlighted item by its meaning and say numbers in words ("seventy three percent"). Do not
 read the whole slide aloud, do not describe the highlight or the presenter's gestures, and add the reason the item
 matters rather than repeating its label."""
@@ -991,6 +1000,8 @@ LINES_EXAMPLE = {
     "presenter": [
         {"voice": "Priya", "kind": "speaking", "first": "Most meetings fail before anyone speaks a word.",
          "second": "So start every meeting by stating its purpose."},
+        {"voice": "Priya", "kind": "speaking", "first": "Once everyone knows the goal, discussion stays focused.",
+         "second": "Then close by naming who does what, and by when."},
     ],
     "dialogue": [
         {"voice": "Priya", "kind": "speaking", "first": "Before we begin, what decision must this meeting make?",
@@ -1003,6 +1014,28 @@ LINES_EXAMPLE = {
 
 def _lines_schema() -> dict:
     return _obj(shots=_arr(_obj(id=_STR, first=_STR, second=_STR)))
+
+
+def _opening_word(line: str) -> str:
+    words = re.findall(r"\w+", line.lower())
+    return words[0] if words else ""
+
+
+def _same_openings(shots: list, written: dict[str, tuple[str, str]]) -> list[str]:
+    """Lines heard one after another must not open with the same word: a run of "I ..." lines or "Now ..." lines is
+    the sound of separate statements, not of one continuous piece. Reads every shot's lines in playing order,
+    with the lines being written replacing the old ones and recorded character lines kept."""
+    heard = []
+    for s in shots:
+        a, b = written.get(s.id, (s.line_a.strip(), s.line_b.strip()))
+        heard += [(s.id, "first", a), (s.id, "second", b)]
+    problems = []
+    for (sid0, k0, l0), (sid1, k1, l1) in zip(heard, heard[1:]):
+        word = _opening_word(l1)
+        if word and word == _opening_word(l0) and sid1 in written:
+            problems.append(f"{sid1} {k1} opens with \"{word}\" like the line before it ({sid0} {k0}); "
+                            f"open it differently and make it continue that line: \"{l1}\"")
+    return problems
 
 
 @router.post("/lines")
@@ -1047,6 +1080,7 @@ def write_lines(body: LinesIn) -> dict:
                                             f" to {round(high * THAI_CHARS_PER_WORD)}: \"{g[k]}\"")
                         else:
                             problems.append(f"{g['id']} {k} has {n} words, needs {ask}: \"{g[k]}\"")
+            problems += _same_openings(body.shots, {g["id"]: (g["first"], g["second"]) for g in got})
         if problems:
             raise ValueError("\n".join(problems))
         return {"scenes": [{"id": g["id"], "line_a": g["first"].strip(), "line_b": g["second"].strip()}

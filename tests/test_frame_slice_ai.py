@@ -160,16 +160,19 @@ def test_frames_with_wrong_ids_or_a_middle_that_redescribes_are_retried(api):
     assert "return exactly these ids" in fake.calls[1]["messages"][-1]["content"]
 
 
+OTHER = "Compound growth rewards patience, so begin as early as possible."
+
+
 def test_lines_enforce_sentence_length(api):
     c, use = api
     ok = "Early savings have more years to grow on their own."          # 10 words
     long = "This sentence rambles on for far too many words to fit inside five seconds of speech."
     fake = use({"shots": [{"id": "scene1_shot1", "first": long, "second": ok}]},
-               {"shots": [{"id": "scene1_shot1", "first": ok, "second": ok}]})
+               {"shots": [{"id": "scene1_shot1", "first": ok, "second": OTHER}]})
     body = {**BRIEF, "shots": [_shot(1, motion_a="a", motion_b="b")]}
     r = c.post("/frame-slice/ai/lines", json=body)
     assert r.status_code == 200
-    assert r.json()["scenes"] == [{"id": "scene1_shot1", "line_a": ok, "line_b": ok}]
+    assert r.json()["scenes"] == [{"id": "scene1_shot1", "line_a": ok, "line_b": OTHER}]
     assert "first has 16 words" in fake.calls[1]["messages"][-1]["content"]
 
 
@@ -366,8 +369,8 @@ def test_a_speaking_shot_needs_its_speaker_on_the_sheet_and_in_uses(api):
 def test_lines_show_the_model_who_speaks_each_shot(api):
     c, use = api
     ok = "Early savings have more years to grow on their own."
-    fake = use({"shots": [{"id": "scene1_shot1", "first": ok, "second": ok},
-                          {"id": "scene1_shot2", "first": ok, "second": ok}]})
+    fake = use({"shots": [{"id": "scene1_shot1", "first": ok, "second": OTHER},
+                          {"id": "scene1_shot2", "first": ok, "second": OTHER}]})
     shots = [_shot(1, motion_a="a", motion_b="b", kind="speaking", voice="Ava"), _shot(2, motion_a="a", motion_b="b")]
     r = c.post("/frame-slice/ai/lines", json={**BRIEF, "format": "dialogue", "shots": shots})
     assert r.status_code == 200
@@ -407,8 +410,8 @@ def test_a_narrator_line_is_longer_than_a_line_a_character_speaks(api):
     long_one = "Early savings have more years to grow, so small amounts become big."             # 12 words
     fake = use({"shots": [{"id": "scene1_shot1", "first": narrator, "second": narrator},
                           {"id": "scene1_shot2", "first": long_one, "second": long_one}]},
-               {"shots": [{"id": "scene1_shot1", "first": narrator, "second": narrator},
-                          {"id": "scene1_shot2", "first": nine, "second": nine}]})
+               {"shots": [{"id": "scene1_shot1", "first": narrator, "second": OTHER},
+                          {"id": "scene1_shot2", "first": nine, "second": "Patience rewards those who begin early and stay steady."}]})
     shots = [_shot(1, motion_a="a", motion_b="b"), _shot(2, motion_a="a", motion_b="b", kind="speaking", voice="Ava")]
     r = c.post("/frame-slice/ai/lines", json={**BRIEF, "format": "presenter", "shots": shots})
     assert r.status_code == 200 and r.json()["scenes"][1]["line_a"] == nine
@@ -419,7 +422,7 @@ def test_a_narrator_line_is_longer_than_a_line_a_character_speaks(api):
 def test_narrator_only_rewrites_just_the_narrator_and_leaves_character_lines_alone(api):
     c, use = api
     narrator = "Early savings have more years to grow, so small amounts compound."
-    fake = use({"shots": [{"id": "scene1_shot1", "first": narrator, "second": narrator}]})
+    fake = use({"shots": [{"id": "scene1_shot1", "first": narrator, "second": OTHER}]})
     shots = [_shot(1, motion_a="a", motion_b="b"),
              _shot(2, motion_a="a", motion_b="b", kind="speaking", voice="Ava", line_a="Hi there friend.", line_b="Let us begin.")]
     r = c.post("/frame-slice/ai/lines", json={**BRIEF, "format": "presenter", "narrator_only": True, "shots": shots})
@@ -444,3 +447,40 @@ def test_length_note_only_for_thai():
     from app import frame_slice_ai as ai
     assert ai._length_note("English") == ""
     assert "Thai letters" in ai._length_note("Thai")
+
+
+def test_the_lines_prompt_asks_for_one_continuous_speech_and_not_for_first_person_statements():
+    for look in ("illustrated", "slides"):
+        system = ai._lines_system(look)
+        assert "ONE continuous spoken piece" in system and "picks up the thought of the line before it" in system
+        assert "line one of the next shot continues line two of the previous shot" in system
+        assert "in first person" not in system
+    assert 'no "I show"' in ai._lines_system("slides")
+    assert "say it aloud in\nwords" in ai._lines_system("slides")
+
+
+def test_lines_that_open_alike_in_a_row_are_sent_back_to_be_rewritten(api):
+    c, use = api
+    a, b = "Early savings have more years to grow on their own.", "Early habits matter because time does the heavy lifting."
+    fake = use({"shots": [{"id": "scene1_shot1", "first": a, "second": OTHER},
+                          {"id": "scene1_shot2", "first": OTHER.replace("Compound", "Compound"), "second": b}]},
+               {"shots": [{"id": "scene1_shot1", "first": a, "second": OTHER},
+                          {"id": "scene1_shot2", "first": "That patience is why starting early beats saving more later.", "second": b}]})
+    shots = [_shot(1, motion_a="a", motion_b="b"), _shot(2, motion_a="a", motion_b="b")]
+    r = c.post("/frame-slice/ai/lines", json={**BRIEF, "shots": shots})
+    assert r.status_code == 200
+    assert r.json()["scenes"][1]["line_a"].startswith("That patience")
+    feedback = fake.calls[1]["messages"][-1]["content"]
+    assert 'scene1_shot2 first opens with "compound" like the line before it (scene1_shot1 second)' in feedback
+
+
+def test_recorded_character_lines_are_part_of_the_order_but_are_never_blamed(api):
+    c, use = api
+    narrator = "Early savings have more years to grow, so small amounts compound."
+    # the recorded line opens with "Compound" like OTHER; only the line being written can be asked to change
+    shots = [_shot(1, motion_a="a", motion_b="b"),
+             _shot(2, motion_a="a", motion_b="b", kind="speaking", voice="Ava",
+                   line_a="Compound interest is patient.", line_b="Let us begin the story.")]
+    fake = use({"shots": [{"id": "scene1_shot1", "first": narrator, "second": OTHER}]})
+    r = c.post("/frame-slice/ai/lines", json={**BRIEF, "format": "presenter", "narrator_only": True, "shots": shots})
+    assert r.status_code == 200 and len(fake.calls) == 1

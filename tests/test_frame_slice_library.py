@@ -357,7 +357,8 @@ def test_deck_frames_need_the_exact_slide_text_and_never_list_the_presenter(ai_c
 def test_deck_lines_are_the_presenter_explaining_the_highlight(ai_client):
     c, use = ai_client
     ok = "Early savings have more years to grow on their own."
-    fake = use({"shots": [{"id": "scene1_shot1", "first": ok, "second": ok}]})
+    fake = use({"shots": [{"id": "scene1_shot1", "first": ok,
+                           "second": "Compound growth rewards patience, so begin as early as possible."}]})
     shot = {"id": "scene1_shot1", "title": "t", "beat": "b", "kind": "speaking", "voice": "Maya",
             "motion_a": "A circle draws.", "motion_b": "An arrow draws."}
     r = c.post("/frame-slice/ai/lines", json={**DECK, "shots": [shot]})
