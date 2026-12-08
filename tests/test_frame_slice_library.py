@@ -363,3 +363,89 @@ def test_deck_lines_are_the_presenter_explaining_the_highlight(ai_client):
     r = c.post("/frame-slice/ai/lines", json={**DECK, "shots": [shot]})
     assert r.status_code == 200, r.text
     assert "Presentation (look slides)" in fake.calls[0]["messages"][0]["content"]
+
+
+def _frame_with_bubble(path: Path, box=(1302, 630, 1507, 834), size=(1536, 864), content=True):
+    """A white slide with a navy-bordered round 'photo' bubble in the corner (and slide content nearby)."""
+    from PIL import ImageDraw
+    img = Image.new("RGB", size, "white")
+    d = ImageDraw.Draw(img)
+    if content:
+        d.rounded_rectangle((60, 250, 1480, 580), 20, fill=(255, 200, 0))      # a wide card ending just above
+    d.ellipse(box, fill=(180, 120, 90), outline=(20, 30, 90), width=4)
+    img.save(path)
+
+
+def test_the_presenter_bubble_is_found_by_its_round_shape_not_the_slide_content(tmp_path):
+    f = tmp_path / "a.png"
+    _frame_with_bubble(f)
+    left, top, right, bottom = h3.find_presenter_bubble(Image.open(f))
+    assert abs(left - 1302) <= 2 and abs(top - 630) <= 2 and abs(right - 1507) <= 2 and abs(bottom - 834) <= 2
+    with pytest.raises(ValueError, match="no round presenter bubble"):
+        _frame_with_bubble(f, box=(1302, 630, 1507, 680))                      # a flat sliver is not a bubble
+        h3.find_presenter_bubble(Image.open(f))
+
+
+def test_pasting_puts_the_first_slides_bubble_at_the_same_place_on_a_slide_without_one(tmp_path):
+    anchor, target = tmp_path / "anchor.png", tmp_path / "later.png"
+    _frame_with_bubble(anchor)
+    Image.new("RGB", (1536, 864), "white").save(target)
+    h3.paste_presenter_bubble(anchor, target)
+    out = Image.open(target)
+    assert out.getpixel((1404, 732)) == (180, 120, 90)                           # the bubble's photo is there
+    assert out.getpixel((1304, 632)) == (255, 255, 255)                         # the corner outside the circle is untouched
+    assert out.getpixel((300, 300)) == (255, 255, 255)
+    Image.new("RGB", (800, 450), "white").save(target)
+    with pytest.raises(ValueError, match="is .* but the first slide is"):
+        h3.paste_presenter_bubble(anchor, target)
+
+
+def test_later_slides_are_drawn_without_the_presenter_and_get_no_photo(tmp_path):
+    first = _scene("scene1_shot1", kind="speaking", voice="Maya", line_a="Hi there.", line_b="Welcome.",
+                   start="Title slide: 'Sales'.")
+    second = {**first, "id": "scene2_shot1", "start": "Slide: 'Costs' with a pie chart."}
+    d = _manifest(tmp_path, {**_slides(sheet={"props": ["bar chart"]}), "scenes": [first, second]})
+    _photos(tmp_path, ("Maya",))
+    assert h3.pasted_presenter(d, second) and not h3.pasted_presenter(d, first)
+    assert h3.start_references(tmp_path, d, first) == [h3.character_path(tmp_path, "Maya")]
+    assert h3.start_references(tmp_path, d, second) == []
+    assert "photograph of Maya" in h3.image_prompt(d, first, "start")
+    later = h3.image_prompt(d, second, "start")
+    assert "photograph" not in later and "NO person" in later and "bottom-right corner" in later
+    assert "Slide: 'Costs'" in later
+    assert "circular bubble" not in later
+    assert not h3.pasted_presenter(_data(scenes=[first, second]), second)        # only a presentation does this
+
+
+def test_the_first_slide_is_made_first_and_its_bubble_is_pasted_on_the_others(tmp_path):
+    first = _scene("scene1_shot1", kind="speaking", voice="Maya", line_a="Hi there.", line_b="Welcome.",
+                   start="Title slide: 'Sales'.")
+    others = [{**first, "id": f"scene{i}_shot1", "start": f"Slide {i}."} for i in (2, 3)]
+    d = _manifest(tmp_path, {**_slides(sheet={"props": ["bar chart"]}), "scenes": [first, *others]})
+    _photos(tmp_path, ("Maya",))
+    h3.sheet_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    h3.sheet_path(tmp_path).write_bytes(b"sheet")
+    for sc in (first, *others):                       # only the start frames are missing work: keep the rest
+        for ph in ("middle", "end"):
+            h3.frame_path(tmp_path, sc["id"], ph).write_bytes(b"x")
+    pasted = []
+    client = FakeClient()
+    real = h3.paste_presenter_bubble
+    h3.paste_presenter_bubble = lambda a, t: pasted.append((a.name, t.name))
+    # the fake image API returns a stub, so the first slide gets a real bubble for the paste to find
+    orig_call = h3.call_image_api
+
+    def call(client_, args, prompt, refs, target):
+        orig_call(client_, args, prompt, refs, target)
+        if target.name == "scene1_shot1_start.png":
+            _frame_with_bubble(target)
+    h3.call_image_api = call
+    try:
+        h3.generate_frames(_args(workers=3), d, d["scenes"], tmp_path, client)
+    finally:
+        h3.paste_presenter_bubble, h3.call_image_api = real, orig_call
+    opening = [c for c in client.images.calls if "opening frame" in c[1]]
+    assert len(opening) == 3 and "Title slide" in opening[0][1]
+    assert not any("photograph" in c[1] for c in opening[1:])
+    assert sorted(pasted) == [("scene1_shot1_start.png", "scene2_shot1_start.png"),
+                              ("scene1_shot1_start.png", "scene3_shot1_start.png")]

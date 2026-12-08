@@ -17,6 +17,9 @@ import sys
 import time
 from html import escape
 
+import numpy as np
+from PIL import Image, ImageDraw
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RUNNER = ROOT / "bench/run_h3_bf16.py"
@@ -94,6 +97,15 @@ LOOK_TEXT = {
             "watermark. The presenter appears chest-up (head, shoulders and upper chest only) inside "
             "a circular bubble with a thin border in the bottom-right corner, about a fifth of the "
             "slide height, facing the camera. Slide content never goes under the bubble."),
+        # Slides after the first: drawn without the presenter; the first slide's bubble is pasted in by code.
+        "art_rules_no_presenter": (
+            "16:9 presentation slide with a clean modern design. Draw the slide's text as crisp, "
+            "correctly spelled, perfectly legible type, only where the scene description gives it, "
+            "spelled exactly as written there; no other, extra or garbled text, no logos, no "
+            "watermark. There is NO person anywhere on the slide: no face, head, hands, photo or avatar, "
+            "and no circle or bubble for one. Keep the bottom-right corner of the slide (a square about "
+            "a quarter of the slide's height) completely empty, in the plain slide background: "
+            "no content, shapes or text there."),
         "sheet_intro": "Create a 16:9 slide-design reference page for a presentation deck. ",
         "sheet_items": (("props", "Icons, shapes, arrows, callouts and chart styles the slides may reuse, drawn separately"),
                         ("backgrounds", "Slide layouts and background treatments, as small separate panels")),
@@ -307,8 +319,86 @@ def scene_characters(data: dict, scene: dict) -> list[str]:
 
 def start_references(out: Path, data: dict, scene: dict) -> list[Path]:
     """Images attached to a scene's start frame: the style sheet (or --style-reference), then each
-    on-screen library character's photograph, in the order the prompt numbers them."""
+    on-screen library character's photograph, in the order the prompt numbers them. A slide whose presenter
+    is pasted in afterwards has no photograph attached: the model draws no one."""
+    if pasted_presenter(data, scene):
+        return []
     return [character_path(out, name) for name in scene_characters(data, scene)]
+
+
+def anchor_scene(data: dict) -> dict | None:
+    """The scene whose start frame fixes where the presenter sits: the first slide of a presentation.
+    Every other slide's start frame is given it as a reference so the bubble never drifts between slides."""
+    if data.get("look") == "slides" and data.get("library") and data.get("scenes"):
+        return data["scenes"][0]
+    return None
+
+
+def pasted_presenter(data: dict, scene: dict) -> bool:
+    """True for every slide after the first: its start frame is drawn WITHOUT the presenter and the first
+    slide's bubble is pasted in, so the presenter sits in exactly the same place on every slide."""
+    anchor = anchor_scene(data)
+    return anchor is not None and anchor["id"] != scene["id"]
+
+
+def find_presenter_bubble(frame: Image.Image) -> tuple[int, int, int, int]:
+    """Box (left, top, right, bottom) of the round presenter bubble in the bottom-right corner of a frame.
+    The bubble is the roughly square, roughly circular blob that differs from the frame's background (read
+    from its very corner) and is separate from the slide content."""
+    rgb = np.asarray(frame.convert("RGB")).astype(int)
+    height, width = rgb.shape[:2]
+    differs = np.abs(rgb - rgb[-1, -1]).max(axis=2) > 24
+    step = 4
+    x0, y0 = int(width * 0.6), int(height * 0.55)
+    small = differs[y0:, x0:]
+    small = small[:small.shape[0] // step * step, :small.shape[1] // step * step]
+    small = small.reshape(small.shape[0] // step, step, small.shape[1] // step, step).any(axis=(1, 3))
+    grown = small.copy()                                   # close hairline gaps in the thin border
+    grown[1:] |= small[:-1]; grown[:-1] |= small[1:]; grown[:, 1:] |= small[:, :-1]; grown[:, :-1] |= small[:, 1:]
+    seen = np.zeros_like(grown)
+    best, best_area = None, 0
+    for sy, sx in zip(*np.nonzero(grown)):
+        if seen[sy, sx]:
+            continue
+        stack, cells = [(sy, sx)], []
+        seen[sy, sx] = True
+        while stack:
+            y, x = stack.pop()
+            cells.append((y, x))
+            for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= ny < grown.shape[0] and 0 <= nx < grown.shape[1] and grown[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        ys, xs = zip(*cells)
+        w, h = (max(xs) - min(xs) + 1) * step, (max(ys) - min(ys) + 1) * step
+        if 0.85 <= w / h <= 1.18 and 0.08 * height <= h <= 0.35 * height and len(cells) > best_area:
+            best_area = len(cells)
+            best = (x0 + min(xs) * step, y0 + min(ys) * step, x0 + (max(xs) + 1) * step, y0 + (max(ys) + 1) * step)
+    if best is None:
+        raise ValueError("no round presenter bubble found in the bottom-right corner of the first slide")
+    left, top, right, bottom = best                         # tighten to the exact pixels of the circle
+    window = differs[max(top - step, 0):bottom + step, max(left - step, 0):right + step]
+    ys, xs = np.nonzero(window)
+    left, top = max(left - step, 0), max(top - step, 0)
+    return left + int(xs.min()), top + int(ys.min()), left + int(xs.max()) + 1, top + int(ys.max()) + 1
+
+
+def paste_presenter_bubble(anchor_frame: Path, target: Path) -> None:
+    """Cut the round bubble out of the first slide's start frame and place it, at the same size and
+    position, on `target` (a slide drawn without the presenter), overwriting the file."""
+    with Image.open(anchor_frame) as src, Image.open(target) as dst:
+        src, dst = src.convert("RGB"), dst.convert("RGBA")
+        if src.size != dst.size:
+            raise ValueError(f"{target.name} is {dst.size} but the first slide is {src.size}")
+        box = find_presenter_bubble(src)
+        w, h = box[2] - box[0], box[3] - box[1]
+        scale = 4                                           # supersample so the circle's edge is smooth
+        mask = Image.new("L", (w * scale, h * scale), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, w * scale - 1, h * scale - 1), fill=255)
+        bubble = src.crop(box).convert("RGBA")
+        bubble.putalpha(mask.resize((w, h), Image.LANCZOS))
+        dst.alpha_composite(bubble, box[:2])
+        dst.convert("RGB").save(target)
 
 
 def clip_path(out: Path, sid: str, phase: str) -> Path:
@@ -351,6 +441,8 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
     look = look_text(data)
     ART_RULES = look["art_rules"]
     people = scene_characters(data, scene)
+    if phase == "start" and pasted_presenter(data, scene):
+        people, ART_RULES = [], look["art_rules_no_presenter"]       # the presenter is pasted in afterwards
     keep = (" Every person keeps exactly the face, skin, hair, build and clothes they have in Image 1."
             if people else "")
     if phase == "start" and "sheet" in data:
@@ -465,6 +557,8 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             [frame_path(out, sid, "middle")]
         )
         call_image_api(client, args, image_prompt(data, scene, phase), references, target)
+        if phase == "start" and pasted_presenter(data, scene):
+            paste_presenter_bubble(frame_path(out, anchor_scene(data)["id"], "start"), target)
 
 
 def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, client=None) -> None:
@@ -508,9 +602,19 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
         print("Preview only. Add --execute to call the image API.")
         return
     client = client or make_image_client()
-    workers = max(1, min(args.workers, len(pending)))
-    print(f"Generating {len(pending)} scene(s), {workers} at a time")
     failures: list[tuple[str, Exception]] = []
+    anchor = anchor_scene(data)
+    if anchor is not None and not frame_path(out, anchor["id"], "start").exists() \
+            and "start" not in uploaded(anchor):
+        # The other slides copy the presenter's place from this frame, so it is made first, alone.
+        print(f"Generating the anchor slide {anchor['id']} first: every other slide copies the presenter's place from it")
+        generate_scene_frames(client, args, data, anchor, out)
+        pending = [sc for sc in pending if sc["id"] != anchor["id"]]
+    if anchor is not None and pending and not frame_path(out, anchor["id"], "start").is_file():
+        raise FileNotFoundError(f"The first slide's start frame is the presenter's position reference for the "
+                                f"others: provide {frame_path(out, anchor['id'], 'start')} first")
+    workers = max(1, min(args.workers, len(pending) or 1))
+    print(f"Generating {len(pending)} scene(s), {workers} at a time")
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(generate_scene_frames, client, args, data, scene, out): scene["id"]
                    for scene in pending}
