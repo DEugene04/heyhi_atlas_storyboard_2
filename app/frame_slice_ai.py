@@ -217,6 +217,31 @@ def _words(text: str) -> int:
     return len(text.split())
 
 
+# Thai is written without spaces between words, so counting space-separated tokens reads a whole sentence as
+# one word. A spoken line's length is measured in word-equivalents instead: a spaced token is one word, and a
+# run of Thai letters counts as however many English words take the same time to say.
+THAI_CHARS_PER_WORD = 5.0
+_THAI_LETTER = re.compile(r"[\u0E01-\u0E5B]")
+_THAI_RUN = re.compile(r"[\u0E00-\u0E7F]+")
+
+
+def _spoken_words(text: str) -> int:
+    thai = len(_THAI_LETTER.findall(text))
+    return round(thai / THAI_CHARS_PER_WORD) + len(_THAI_RUN.sub(" ", text).split())
+
+
+def _length_note(language: str) -> str:
+    """Thai lines are asked for in letters, since the model cannot count words that have no spaces."""
+    if not _THAI_LETTER.search(language) and language.strip().lower() not in ("thai", "ไทย"):
+        return ""
+    c = THAI_CHARS_PER_WORD
+    return (f"\nThai has no spaces between words, so the length of a line is counted in Thai letters (vowel and tone "
+            f"marks included, spaces and punctuation not): a NARRATOR line is {round(c * NARRATOR_WORDS_MIN)} to "
+            f"{round(c * NARRATOR_WORDS_MAX)} letters (aim for {round(c * 9)} to {round(c * 11)}), a line spoken by a "
+            f"character is {round(c * WORDS_MIN)} to {round(c * WORDS_MAX)} letters (aim for {round(c * 8)} to "
+            f"{round(c * 10)}). This replaces the word counts above. Count the letters.\n")
+
+
 def _shot_id(chapter: int, shot: int) -> str:
     return f"scene{chapter}_shot{shot}"
 
@@ -1000,8 +1025,11 @@ def write_lines(body: LinesIn) -> dict:
             + ("Shots marked already_recorded_do_not_write are spoken by characters and cannot change: do not write "
                "them and do not return them; write only the other shots so the narration connects to those lines.\n\n"
                if fixed else "")
+            + _length_note(body.language)
             + "Worked example of the voice and length (different videos; never reuse their sentences):\n"
             + json.dumps(examples, indent=1, ensure_ascii=False))
+
+    thai = bool(_length_note(body.language))
 
     def check(data: dict) -> dict:
         got = data["shots"]
@@ -1009,11 +1037,16 @@ def write_lines(body: LinesIn) -> dict:
         if not problems:
             for g in got:
                 for k in ("first", "second"):
-                    n = _words(g[k])
+                    n = _spoken_words(g[k])
                     low, high, ask = ((WORDS_MIN, WORDS_MAX, WORDS_ASK) if g["id"] in speaking else
                                       (NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX, NARRATOR_WORDS_ASK))
                     if not low <= n <= high:
-                        problems.append(f"{g['id']} {k} has {n} words, needs {ask}: \"{g[k]}\"")
+                        if thai:
+                            letters = len(_THAI_LETTER.findall(g[k]))
+                            problems.append(f"{g['id']} {k} has {letters} letters, needs {round(low * THAI_CHARS_PER_WORD)}"
+                                            f" to {round(high * THAI_CHARS_PER_WORD)}: \"{g[k]}\"")
+                        else:
+                            problems.append(f"{g['id']} {k} has {n} words, needs {ask}: \"{g[k]}\"")
         if problems:
             raise ValueError("\n".join(problems))
         return {"scenes": [{"id": g["id"], "line_a": g["first"].strip(), "line_b": g["second"].strip()}

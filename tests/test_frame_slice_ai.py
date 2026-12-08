@@ -430,3 +430,17 @@ def test_narrator_only_rewrites_just_the_narrator_and_leaves_character_lines_alo
     assert c.post("/frame-slice/ai/lines", json={**BRIEF, "narrator_only": True, "shots": bare + [_shot(2, motion_a="a", motion_b="b")]}).status_code == 422
     allspeak = [_shot(1, motion_a="a", motion_b="b", kind="speaking", voice="Ava", line_a="x y", line_b="z w")]
     assert c.post("/frame-slice/ai/lines", json={**BRIEF, "narrator_only": True, "shots": allspeak}).status_code == 422
+
+
+def test_thai_line_length_is_counted_in_speech_not_spaces():
+    from app import frame_slice_ai as ai
+    line = "ยอดขายของเราเติบโตขึ้นเจ็ดสิบสามเปอร์เซ็นต์"          # one token without spaces
+    assert len(line.split()) == 1
+    assert 6 <= ai._spoken_words(line) <= 12
+    assert ai._spoken_words("Our sales grew seventy three percent") == 6      # spaced languages unchanged
+
+
+def test_length_note_only_for_thai():
+    from app import frame_slice_ai as ai
+    assert ai._length_note("English") == ""
+    assert "Thai letters" in ai._length_note("Thai")
