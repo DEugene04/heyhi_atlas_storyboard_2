@@ -3,14 +3,17 @@ app/clients/sfx_clip_client.py
 
 Decides the sound effects of a clip by looking at the clip itself, after it has been rendered.
 
-A vision model gets frames sampled from the rendered clip, each labelled with its time, and says what the clip sounds
-like: a steady ambience for the place (or nothing), and the one-off sounds of things that visibly happen, each with the
-time of the first frame in which it happens. Nothing is guessed from the script, so a sound is only asked for when the
-picture shows something that would make it, and its time comes from the same look that chose it.
+The WHEN is measured, not guessed: app/clients/sfx_motion.py finds every movement in the clip by comparing frames and
+gives each a start time, a length and the area it covers. A vision model is then shown each movement up close (the
+changed area before, during and after it, and the whole picture) plus three whole frames of the clip, and answers two
+things: what the place sounds like (an ambience, or nothing), and for each movement what it IS and what that movement
+would sound like, or no sound when it is not something a viewer expects to hear (a presenter's gestures, a camera
+drift). The model never gives a time: a sound is placed at the start of the movement it belongs to, and is as long as
+that movement.
 
-Only what can be trusted is kept. A one-off with low confidence, an unreadable time, a time outside the clip, or a
-description that is speech or music (or a cartoon sound in a photographic video) is dropped with its reason: a sound
-at the wrong time, or the wrong sound, is worse than none.
+Only what can be trusted is kept. A sound with low confidence, a movement the model said makes no sound, a description
+that is speech or music (or a cartoon sound in a photographic video) is dropped with its reason: a sound that does not
+fit is worse than none.
 
 The key and model follow the AI authoring stages (HEYHI_OPENAI_API_KEY / OPENAI_API_KEY; ATLAS_SFX_CLIP_MODEL, else
 ATLAS_FRAME_SLICE_LLM, else gpt-5.5).
@@ -26,7 +29,9 @@ from pathlib import Path
 from app.paths import REPO_ROOT
 
 SOUND_MIN_WORDS, SOUND_MAX_WORDS = 3, 18
-MAX_EFFECTS = 3                       # one-offs per clip: a clip that is all sound effects is noise
+MAX_EFFECTS = 6                       # one-offs per clip (a slide can animate several things in turn)
+EFFECT_TAIL = 0.25                    # seconds a sound rings on after its movement ends
+SOUND_SHORTEST, SOUND_LONGEST = 0.4, 2.0   # the shortest worth hearing; the longest the sound model is asked for
 CONFIDENCES = ("high", "medium", "low")
 
 # the sound model would put speech or music in if the words let it
@@ -35,52 +40,61 @@ NOT_SOUND = re.compile(r"\b(music\w*|songs?|melod\w*|sing(?:s|ing|ers?)?|lyrics?
 # a photographic video must not get cartoon sound design
 CARTOON_ONLY = re.compile(r"\b(cartoon\w*|boing\w*|slide whistle|sparkl\w*|comical|zany|playful)\b", re.I)
 
-SYSTEM = """You are the sound designer of a short explainer video. You are given frames from ONE rendered clip, in time
-order, each labelled with its time in seconds. You decide what this clip sounds like by looking at what is on screen.
-The speech, the narration and the music are made separately: you only decide effects and room sound.
+SYSTEM = """You are the sound designer of a short explainer video. You are given ONE rendered clip as: three whole
+frames (for the place), then a numbered list of MOVEMENTS that software measured in it. Each movement has when it starts,
+how long it lasts, how much of the picture changes, and frames of the area that changed (before it, during it, after
+it) and the whole picture during it. The timing is measured and is final: you never give a time. The speech, the
+narration and the music are made separately: you only decide room sound and the sound of movements.
 
 Return two things.
-1. "ambience": one steady sound that belongs to the place the clip shows, heard under the whole clip (a room hum, rain, a
-   street, a quiet office), or an empty string when the place has no sound worth adding.
-2. "effects": the one-off sounds of things that VISIBLY HAPPEN in these frames, each with "time" (the label of the FIRST
-   frame in which it has happened or just begun: the bulb is lit, the coin touches the jar), "sound", "see" (what you see
-   in that frame that makes it) and "confidence".
+1. "ambience": one steady sound that belongs to the place the clip shows, heard under the whole clip, or an empty string
+   when the place has no sound worth adding.
+2. "movements": one answer for EVERY movement in the list, each with:
+   - "movement": its number.
+   - "see": what actually moves, in plain words: what the thing is, its size and what it is made of, which way it moves
+     and how fast. Say it before you decide the sound. If it is a person talking or gesturing, say so.
+   - "sound": what that movement would sound like, or an empty string when it should have no sound.
+   - "confidence": "high" when you can tell what moves and the sound clearly fits it; "medium" when fairly sure; "low"
+     when unsure (low ones are thrown away).
 
-Rules for the effects:
-- Only what you can see happen. Never a sound for something that is not on screen, never a sound to fill the clip, and
-  never a guessed time. If you cannot tell which frame it first happens in, leave it out.
-- "confidence": "high" only when the frames before it clearly show it has not happened yet and the frame itself clearly
-  shows it has; "medium" when it is fairly clear; "low" when unsure (low ones are thrown away).
-- At most [[MAX_EFFECTS]], and fewer is better: pick the moments a viewer would notice a sound missing. Zero is a good answer.
-- "sound": [[MIN]] to [[MAX]] words describing only what is heard: the thing that makes it, its material or character, and
-  how it moves in time ("a single soft click"; "a heavy glass jar landing on wood"). A short, sudden sound, about two
-  seconds. Never music, a song, voices, speech, talking or narration, not even as background.
-- Never put an effect in the same place as another, and never one under the first 0.3 seconds (the picture is still
-  settling in) or in the last 0.5 seconds (the sound would be cut off).
+Deciding the sound of a movement.
+- No sound (empty string) for what a viewer does not expect to hear: a person or character talking, a mouth, a head, a
+  hand or body gesture, a blink, a camera drift, a light or colour shimmer, or a change you cannot make out. Never
+  invent a sound to fill the clip. A clip where no movement deserves a sound is a good answer.
+- Otherwise the sound is what THAT movement would sound like, with the same shape in time. Work it out from the thing
+  itself: its size sets how heavy and low or light and high the sound is; its speed sets how sudden or smooth it is; its
+  material sets the texture; its length sets how long the sound lasts; the direction it travels sets how the sound
+  moves. Something growing slowly swells for as long as it grows; something dropped lands once and decays; something
+  sliding sweeps across; something drawn is a trace that follows the line.
+- Describe it in [[MIN]] to [[MAX]] words: the thing, its character, and its shape in time, only what is heard. Never
+  music, a song, voices, speech, talking or narration, not even as background.
+- Movements that differ get sounds that differ. Never give the same sound to two movements unless they are the same
+  kind of motion. Do not fall back on a generic click or whoosh: a click is right only for something small and hard
+  snapping into place.
 
 What the sound is like, in this order.
 1. The look decides the style of every sound.
 [[LOOK]]
 2. The tone of the video comes next, whatever the look. A serious subject (security, safety, health, money, compliance, a
-   warning) gets restrained, low sounds and fewer of them, even in a cartoon look: no comic sounds. A light, playful
-   subject can have brighter, bigger ones.
+   warning) gets restrained, low sounds, even in a cartoon look: no comic sounds. A light, playful subject can have
+   brighter, bigger ones.
 3. Then what the shot is.
 [[KIND]]
 """
 
 LOOK_RULES = {
     "illustrated": """   The pictures are flat cartoon illustrations, so the sound is cartoon sound design: light, stylised, a little
-   exaggerated and clean (a bubbly pop, a springy boing, a quick slide-whistle swoosh, a glittering sparkle, a soft
-   rubbery thud, a squeak). It is not recorded real-world foley: a cartoon door does not creak like a real one. Put the
+   exaggerated and clean. It is not recorded real-world foley: a cartoon door does not creak like a real one. Put the
    word "cartoon" or "playful" in the sound where it helps the model.""",
-    "realistic": """   The pictures are photographs of real people and places, so the sound is natural recorded foley and room sound: real
-   materials in real spaces (a wooden door creaking, paper sliding on a desk, keys clicking on a keyboard, a quiet office
-   hum). Never cartoon sounds: no boing, pop, sparkle, slide whistle or exaggeration. Name the material and the place
-   where it matters ("a heavy wooden door", "a small tiled room").""",
-    "slides": """   The clip is a presentation slide explained by a presenter, so the sounds are subtle interface sounds that mark
-   what appears: a soft click, a gentle whoosh as an item slides in, a light tick or pop as a highlight appears, a
-   quiet rising tone for a reveal, a soft chime on the key point. Keep them sparse and quiet: the presenter carries the
-   shot, the effects only punctuate it. No ambience: return an empty string for it.""",
+    "realistic": """   The pictures are photographs of real people and places, so the sound is natural recorded foley: real materials in
+   real spaces. Never cartoon sounds: no boing, pop, sparkle, slide whistle or exaggeration. Name the material and the
+   place where it matters ("a heavy wooden door", "a small tiled room").""",
+    "slides": """   The clip is a presentation slide explained by a presenter. What moves on the slide is a graphic element: a panel, a
+   bar, a line, a number, a block of text, an icon, a highlight. Design a clean motion-graphics sound for each, from what
+   the element is and how it moves (a broad panel sliding in is a different sound from a small icon popping up, a bar
+   growing, a line being drawn, a word being underlined, or text fading in). These are for reasoning, not to copy; make
+   each sound fit its own element. Keep them clean and not loud: the presenter carries the shot. No ambience: return an
+   empty string for it.""",
 }
 
 KIND_RULES = {
@@ -91,14 +105,14 @@ KIND_RULES = {
     "visual": """   The topic itself is shown (an object, a place, a process, a screen): the sound that thing makes, or the quiet
    character of the place.""",
 }
-SLIDES_KIND = """   In a presentation the presenter speaks in every shot, so the kind of shot does not change anything: use the
-   interface sounds above."""
+SLIDES_KIND = """   In a presentation the presenter speaks in every shot, so the kind of shot does not change anything: the
+   movements to sound are the ones on the slide, never the presenter."""
 
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ambience", "effects"], "properties": {
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ambience", "movements"], "properties": {
     "ambience": {"type": "string"},
-    "effects": {"type": "array", "items": {
-        "type": "object", "additionalProperties": False, "required": ["time", "sound", "see", "confidence"],
-        "properties": {"time": {"type": "number"}, "sound": {"type": "string"}, "see": {"type": "string"},
+    "movements": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["movement", "see", "sound", "confidence"],
+        "properties": {"movement": {"type": "integer"}, "see": {"type": "string"}, "sound": {"type": "string"},
                        "confidence": {"type": "string", "enum": list(CONFIDENCES)}}}}}}
 
 
@@ -109,8 +123,7 @@ class ClipError(RuntimeError):
 def system_prompt(look: str, kind: str) -> str:
     kind_rules = SLIDES_KIND if look == "slides" else KIND_RULES[kind]
     return SYSTEM.replace("[[LOOK]]", LOOK_RULES[look]).replace("[[KIND]]", kind_rules) \
-        .replace("[[MIN]]", str(SOUND_MIN_WORDS)).replace("[[MAX]]", str(SOUND_MAX_WORDS)) \
-        .replace("[[MAX_EFFECTS]]", str(MAX_EFFECTS))
+        .replace("[[MIN]]", str(SOUND_MIN_WORDS)).replace("[[MAX]]", str(SOUND_MAX_WORDS))
 
 
 def problem_with_sound(look: str, sound: str) -> str | None:
@@ -125,10 +138,16 @@ def problem_with_sound(look: str, sound: str) -> str | None:
     return None
 
 
-def keep_trusted(answer: dict, look: str, first: float, last: float, seconds: float, min_room: float,
-                 min_gap: float) -> dict:
-    """What can be trusted of the model's answer: {"ambience": str, "effects": [{at, sound, see}], "dropped": [why]}.
-    Effects are kept in time order; one too close to an earlier one is dropped."""
+def sound_length(event: dict) -> float:
+    """How long the sound of a movement lasts: the movement and a short tail, never shorter than a blip or longer than
+    the sound model makes (SOUND_LONGEST)."""
+    return round(min(max(event["end"] - event["start"] + EFFECT_TAIL, SOUND_SHORTEST), SOUND_LONGEST), 2)
+
+
+def keep_trusted(answer: dict, look: str, events: list[dict], seconds: float, min_room: float, min_gap: float) -> dict:
+    """What can be trusted of the model's answer: {"ambience": str, "effects": [{at, sound, see, length}], "dropped": [why]}.
+    Each effect is at the START of the measured movement it answers (never a time of the model's own), in time order;
+    one too close to an earlier one is dropped."""
     dropped, effects = [], []
     ambience = (answer.get("ambience") or "").strip()
     if look == "slides" and ambience:
@@ -137,26 +156,47 @@ def keep_trusted(answer: dict, look: str, first: float, last: float, seconds: fl
     if ambience and (why := problem_with_sound(look, ambience)):
         dropped.append(f"ambience \"{ambience}\": {why}")
         ambience = ""
-    for item in sorted(answer.get("effects", []), key=lambda e: e["time"]):
-        sound, at = item["sound"].strip(), float(item["time"])
-        label = f"\"{sound}\" at {at:.2f} s"
-        if item["confidence"] == "low":
-            dropped.append(f"{label}: low confidence")
-        elif not first - 1e-6 <= at <= last + 1e-6:
-            dropped.append(f"{label}: no such frame")
+    answered = {}
+    for item in answer.get("movements", []):
+        answered.setdefault(item["movement"], item)
+    for number, event in enumerate(events, start=1):
+        item, at = answered.get(number), event["start"]
+        sound = (item["sound"] if item else "").strip()
+        seen = (item["see"] if item else "").strip()
+        label = f"movement {number} at {at:.2f} s ({seen or 'not answered'})"
+        if not item:
+            dropped.append(f"{label}: the model did not answer it")
+        elif not sound:
+            dropped.append(f"{label}: no sound for it")
+        elif item["confidence"] == "low":
+            dropped.append(f"{label}: low confidence in \"{sound}\"")
         elif at < 0.3:
             dropped.append(f"{label}: too early in the clip")
         elif at > seconds - min_room:
             dropped.append(f"{label}: too close to the end of the clip")
         elif (why := problem_with_sound(look, sound)):
-            dropped.append(f"{label}: {why}")
+            dropped.append(f"{label}: \"{sound}\" {why}")
         elif effects and at - effects[-1]["at"] < min_gap:
             dropped.append(f"{label}: too close to the sound before it")
         elif len(effects) >= MAX_EFFECTS:
             dropped.append(f"{label}: more than {MAX_EFFECTS} in one clip")
         else:
-            effects.append({"at": round(at, 2), "sound": sound, "see": item["see"].strip()})
+            effects.append({"at": round(at, 2), "sound": sound, "see": seen, "length": sound_length(event)})
     return {"ambience": ambience, "effects": effects, "dropped": dropped}
+
+
+def _png(path: Path) -> dict:
+    data = base64.b64encode(Path(path).read_bytes()).decode()
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}", "detail": "low"}}
+
+
+def describe(event: dict, number: int) -> str:
+    share = event["strength"] * 100
+    size = "a tiny part" if share < 1 else "a small part" if share < 5 else "a large part" if share < 20 else "most"
+    x0, y0, x1, y1 = event["box"]
+    return (f"Movement {number}: starts at {event['start']:.2f} s, lasts {event['end'] - event['start']:.2f} s, changes "
+            f"{size} of the picture (up to {share:.1f} %), in the area from {x0:.0%} to {x1:.0%} across and {y0:.0%} to "
+            f"{y1:.0%} down. Frames:")
 
 
 class OpenAISfxClipClient:
@@ -173,15 +213,21 @@ class OpenAISfxClipClient:
         self.model = model or os.environ.get("ATLAS_SFX_CLIP_MODEL") or os.environ.get("ATLAS_FRAME_SLICE_LLM", "gpt-5.5")
         self.reasoning = os.environ.get("ATLAS_FRAME_SLICE_REASONING", "medium")
 
-    def watch(self, frames: list[tuple[float, Path]], look: str, kind: str, context: str, seconds: float) -> dict:
-        """The model's raw answer for one clip: {"ambience": str, "effects": [{time, sound, see, confidence}]}."""
+    def watch(self, overview: list[tuple[float, Path]], events: list[dict], look: str, kind: str, context: str,
+              seconds: float) -> dict:
+        """The model's raw answer for one clip: {"ambience": str, "movements": [{movement, see, sound, confidence}]}.
+        `events` are the measured movements, each with its "frames": [(label, png)] (sfx_motion.event_frames)."""
         import openai
         from openai import OpenAI
-        content = [{"type": "text", "text": f"{context}\nThe clip is {seconds:g} seconds long. Frames:"}]
-        for at, path in frames:
-            content.append({"type": "text", "text": f"time {at:.2f} s:"})
-            data = base64.b64encode(Path(path).read_bytes()).decode()
-            content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}", "detail": "low"}})
+        content = [{"type": "text", "text": f"{context}\nThe clip is {seconds:g} seconds long. Whole frames of the clip:"}]
+        for at, path in overview:
+            content += [{"type": "text", "text": f"time {at:.2f} s:"}, _png(path)]
+        if not events:
+            content.append({"type": "text", "text": "No movement was measured in this clip: answer with an empty list of movements."})
+        for number, event in enumerate(events, start=1):
+            content.append({"type": "text", "text": describe(event, number)})
+            for label, path in event["frames"]:
+                content += [{"type": "text", "text": f"{label}:"}, _png(path)]
         extra = {"reasoning_effort": self.reasoning} if self.reasoning else {}
         try:
             resp = OpenAI(api_key=self.key, timeout=300).chat.completions.create(

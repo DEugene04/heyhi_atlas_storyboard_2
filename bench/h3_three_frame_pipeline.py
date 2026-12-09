@@ -170,13 +170,12 @@ SFX_FADE_OUT = 0.15
 # While anyone speaks the effects are pushed down by this compressor (the speech is its key), then come back up.
 SFX_DUCK = "threshold=0.03:ratio=6:attack=20:release=350"
 # What a clip sounds like is decided after it is rendered, by a vision model watching its frames (sfx_clip_client): an
-# ambience for the place and a few short one-offs for things that visibly happen, each at the time it happens. Only what
+# ambience for the place and short one-offs for the movements measured in the clip, each at the time it starts. Only what
 # it is confident about is kept; with nothing trusted a clip stays silent.
 SFX_ONE_SHOT_SECONDS = 2.0         # length of a one-off effect as the model makes it
 SFX_AMBIENCE_VOLUME = 0.5          # ambience sits under the one-offs
 SFX_MIN_ROOM = 0.5                 # a one-off needs at least this much clip left after its moment, or it is cut off
-SFX_MIN_GAP = 0.8                  # two one-offs closer than this are one moment seen twice
-SFX_FPS = 4                        # frames a second the vision model is shown
+SFX_MIN_GAP = 0.4                  # two one-offs closer than this are one movement seen twice
 SFX_ONSET_DB = -35.0               # a generated sound "starts" at the first 10 ms louder than this (and 30 dB under its peak)
 
 
@@ -1097,14 +1096,6 @@ def sound_start(path: Path) -> float | None:
     return float(loud[0] * hop / rate) if len(loud) else None
 
 
-def sfx_frames(clip: Path, seconds: float, folder: Path) -> list[tuple[float, Path]]:
-    """(time in the clip, small png) at SFX_FPS frames a second over the first `seconds` of the clip."""
-    from app.utils.ffmpeg_utils import run_ffmpeg
-    run_ffmpeg(["-i", clip, "-t", f"{seconds:g}", "-vf", f"fps={SFX_FPS},scale=384:-2", folder / "f%03d.png"],
-               label="sfx frames")
-    return [(n / SFX_FPS, f) for n, f in enumerate(sorted(folder.glob("f*.png")))]
-
-
 def sfx_context(data: dict, scene: dict, phase: str) -> str:
     """What the sound designer is told besides the frames: the video's style and what the script meant to show (the
     frames decide; the script text is only a hint) and the line spoken over the clip, so it is never sounded twice."""
@@ -1121,16 +1112,25 @@ def sfx_context(data: dict, scene: dict, phase: str) -> str:
 
 
 def watch_clip(client, data: dict, scene: dict, phase: str, clip: Path, seconds: float) -> dict:
-    """Have the vision model watch one rendered clip and keep what can be trusted of its sound design."""
+    """Decide the sound of one rendered clip. Software measures when things move in it (sfx_motion); the vision model
+    is shown each movement up close and says what it is and what it would sound like. A slide with no movement is
+    silent without asking the model anything."""
     import tempfile
     from app.clients import sfx_clip_client as designer
+    from app.clients import sfx_motion as motion
+    look = data.get("look", "illustrated")
+    events = motion.find_events(clip, seconds)
+    if look == "slides" and not events:
+        return {"ambience": "", "effects": [], "dropped": ["no movement on the slide: nothing to sound"], "events": []}
     with tempfile.TemporaryDirectory() as tmp:
-        frames = sfx_frames(clip, seconds, Path(tmp))
-        if not frames:
-            raise RuntimeError(f"No frames could be read from {clip}")
-        look = data.get("look", "illustrated")
-        answer = client.watch(frames, look, scene.get("kind", "action"), sfx_context(data, scene, phase), seconds)
-        return designer.keep_trusted(answer, look, frames[0][0], frames[-1][0], seconds, SFX_MIN_ROOM, SFX_MIN_GAP)
+        folder = Path(tmp)
+        overview = motion.overview_frames(clip, seconds, folder)
+        for number, event in enumerate(events):
+            event["frames"] = motion.event_frames(clip, event, seconds, folder, number)
+        answer = client.watch(overview, events, look, scene.get("kind", "action"), sfx_context(data, scene, phase), seconds)
+        plan = designer.keep_trusted(answer, look, events, seconds, SFX_MIN_ROOM, SFX_MIN_GAP)
+    plan["events"] = [{k: e[k] for k in ("start", "end", "strength")} for e in events]    # measured, kept to check the plan by
+    return plan
 
 
 def sfx_summary(plan: dict) -> str:
@@ -1143,13 +1143,15 @@ def sfx_summary(plan: dict) -> str:
 def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, sfx=None, watcher=None) -> None:
     """Make the sound effects of the rendered clips, in two steps that each resume where they stopped.
 
-    1. Watch. A vision model looks at the frames of every rendered clip (sfx_clip_client) and decides its sound: an
-       ambience for the place and a few one-offs for things that visibly happen, each with the time it happens. Only
-       what it is confident about is kept; a clip with nothing trusted stays silent. The decision is saved as
+    1. Watch. Software measures when things move in every rendered clip (sfx_motion), and a vision model is shown
+       each movement up close (sfx_clip_client): it says what moves and what that would sound like, or that it has no
+       sound (a presenter's gestures), and may add an ambience for the place. Each sound is placed at the START of its
+       measured movement and is as long as the movement; the model never gives a time. Only what it is confident
+       about is kept; a clip with nothing trusted stays silent. The decision is saved as
        sfx/<scene>_<half>.plan.json, so a clip is watched once.
     2. Make. Stable Audio Open (on this machine's GPU, app/clients/sfx_stable_audio_client.py) makes each sound, and
        they are mixed into sfx/<scene>_<half>.wav exactly --clip-seconds long: the ambience under the whole clip, each
-       one-off starting where its sound begins at the time it happens. Assemble lays that file over its clip.
+       one-off starting where its sound begins at the time of its movement. Assemble lays that file over its clip.
 
     Nothing is written in advance and nothing is guessed from the script: the effects come from the clip as rendered.
     H3's own audio is never used: the voice stage strips everything but speech from it."""
@@ -1182,17 +1184,17 @@ def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Pat
     import tempfile
     sfx = sfx or make_sfx_client(args.sfx_steps)
     with tempfile.TemporaryDirectory() as tmp:
-        parts = []                                   # (scene, phase, "ambience" | "effect", text, at, raw wav)
+        parts = []                                   # (scene, phase, "ambience" | "effect", text, at, length)
         for scene, phase, plan in todo:
             if plan["ambience"]:
-                parts.append((scene, phase, "ambience", plan["ambience"], 0.0))
-            parts += [(scene, phase, "effect", e["sound"], e["at"]) for e in plan["effects"]]
+                parts.append((scene, phase, "ambience", plan["ambience"], 0.0, args.clip_seconds))
+            parts += [(scene, phase, "effect", e["sound"], e["at"], e.get("length", SFX_ONE_SHOT_SECONDS)) for e in plan["effects"]]
         raws = [Path(tmp) / f"part{n}.wav" for n in range(len(parts))]
         sfx.generate([(text, raw, args.seed + n, args.clip_seconds if kind == "ambience" else SFX_ONE_SHOT_SECONDS)
-                      for n, ((_, _, kind, text, _), raw) in enumerate(zip(parts, raws))])
+                      for n, ((_, _, kind, text, _, _), raw) in enumerate(zip(parts, raws))])
         for scene, phase, plan in todo:
             inputs, graph, count = [], [], 0              # `inputs` is ffmpeg's "-i path" pairs; `count` the tracks in them
-            for n, ((sc, ph, kind, text, at), raw) in enumerate(zip(parts, raws)):
+            for n, ((sc, ph, kind, text, at, length_wanted), raw) in enumerate(zip(parts, raws)):
                 if sc is not scene or ph != phase:
                     continue
                 if kind == "ambience":
@@ -1206,9 +1208,12 @@ def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Pat
                     if onset is None:
                         print(f"Left out {scene['id']} {phase}: the sound model made silence for \"{text}\"")
                         continue
-                    length, ms = SFX_ONE_SHOT_SECONDS - onset, round(at * 1000)    # the sound itself, from where it starts
-                    shape = (f"atrim=start={onset:.3f},asetpts=PTS-STARTPTS,afade=t=in:d={SFX_FADE_IN:g},"
-                             f"afade=t=out:st={max(length - SFX_FADE_OUT, 0):.3f}:d={SFX_FADE_OUT:g},adelay={ms}|{ms},apad")
+                    # the sound itself, from where it starts, as long as the movement it belongs to
+                    length = min(length_wanted, SFX_ONE_SHOT_SECONDS - onset)
+                    fade = min(SFX_FADE_OUT, length / 2)
+                    ms = round(at * 1000)
+                    shape = (f"atrim=start={onset:.3f}:duration={length:.3f},asetpts=PTS-STARTPTS,afade=t=in:d={SFX_FADE_IN:g},"
+                             f"afade=t=out:st={max(length - fade, 0):.3f}:d={fade:.3f},adelay={ms}|{ms},apad")
                 graph.append(f"[{count}:a]{shape}[c{count}]")
                 inputs += ["-i", raw]
                 count += 1

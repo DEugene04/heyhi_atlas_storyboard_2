@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from app import frame_slice
 from app.clients import sfx_clip_client as designer
+from app.clients import sfx_motion as motion
 from app.clients import sfx_stable_audio_client as sfx_client
 from app.utils import ffmpeg_utils as ff
 from bench import h3_three_frame_pipeline as h3
@@ -47,21 +48,30 @@ def _wav(path: Path, seconds: float, frequency=900, channels=2, rate=44100) -> P
     return path
 
 
-def _clip(path: Path, seconds: float = 5.0) -> Path:
+def _clip(path: Path, seconds: float = 5.0, appears=()) -> Path:
+    """A real, tiny video: a black picture where a white block appears at each time in `appears` (a movement for the
+    detector to find); with none the picture never changes."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x180:rate=24",
-                    "-pix_fmt", "yuv420p", "-f", "webm", str(path)], check=True)
+    blocks = "".join(f",drawbox=x={20 + 70 * n}:y=50:w=60:h=60:color=white:t=fill:enable='gte(t,{at})'" for n, at in enumerate(appears))
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=black:size=320x180:rate=24:duration={seconds}",
+                    "-vf", "format=yuv420p" + blocks, "-f", "webm", str(path)], check=True)
     return path
 
 
-def _rendered(tmp_path, scene="scene1_shot1"):
-    for half in "ab":
-        _clip(h3.clip_path(tmp_path, scene, half))
+def _rendered(tmp_path, scene="scene1_shot1", a=(), b=()):
+    """Both halves of a scene rendered; `a` and `b` are the times a block appears in each."""
+    for half, appears in (("a", a), ("b", b)):
+        _clip(h3.clip_path(tmp_path, scene, half), appears=appears)
 
 
-def _answer(ambience="", *effects):
-    """What the vision model says; effects are (time, sound, confidence)."""
-    return {"ambience": ambience, "effects": [{"time": t, "sound": s, "see": "something", "confidence": c} for t, s, c in effects]}
+def _ev(start, length=0.5, strength=0.05):
+    """A measured movement, as sfx_motion finds it."""
+    return {"start": start, "end": round(start + length, 2), "strength": strength, "box": [0.0, 0.0, 1.0, 1.0]}
+
+
+def _answer(ambience="", *moves):
+    """What the vision model says; moves are (movement number, sound, confidence)."""
+    return {"ambience": ambience, "movements": [{"movement": n, "see": "something moves", "sound": s, "confidence": c} for n, s, c in moves]}
 
 
 COIN = "a single coin dropping into a glass jar"
@@ -74,8 +84,10 @@ class FakeWatcher:
     def __init__(self, *answers):
         self.answers, self.seen = list(answers), []
 
-    def watch(self, frames, look, kind, context, seconds):
-        self.seen.append({"times": [t for t, _ in frames], "look": look, "kind": kind, "context": context, "seconds": seconds})
+    def watch(self, overview, events, look, kind, context, seconds):
+        self.seen.append({"overview": [t for t, _ in overview], "events": [{k: e[k] for k in ("start", "end")} for e in events],
+                          "labels": [[label for label, _ in e["frames"]] for e in events], "look": look, "kind": kind,
+                          "context": context, "seconds": seconds})
         return self.answers.pop(0)
 
 
@@ -103,45 +115,125 @@ def _onset(path: Path) -> float:
 
 
 # ------------------------------------------------------------------ what is trusted of the vision model
-def _trusted(look="realistic", ambience="", effects=(), first=0.0, last=4.75, seconds=5.0):
-    return designer.keep_trusted(_answer(ambience, *effects), look, first, last, seconds, h3.SFX_MIN_ROOM, h3.SFX_MIN_GAP)
+def _trusted(look="realistic", ambience="", moves=(), events=(), seconds=5.0):
+    return designer.keep_trusted(_answer(ambience, *moves), look, list(events), seconds, h3.SFX_MIN_ROOM, h3.SFX_MIN_GAP)
 
 
-def test_a_confident_effect_at_a_frame_time_is_kept_in_time_order():
-    got = _trusted(ambience="a quiet office hum", effects=[(3.0, "a heavy wooden door closing", "medium"), (1.25, COIN, "high")])
+def test_a_confident_sound_is_placed_at_its_measured_movement_in_time_order():
+    got = _trusted(ambience="a quiet office hum", events=[_ev(1.25), _ev(3.0)],
+                   moves=[(2, "a heavy wooden door closing", "medium"), (1, COIN, "high")])
     assert got["ambience"] == "a quiet office hum" and got["dropped"] == []
     assert [(e["at"], e["sound"]) for e in got["effects"]] == [(1.25, COIN), (3.0, "a heavy wooden door closing")]
 
 
-def test_an_effect_that_cannot_be_trusted_is_dropped_with_its_reason():
-    got = _trusted(effects=[(2.0, COIN, "low"), (9.0, COIN, "high"), (0.1, COIN, "high"), (4.7, COIN, "high"),
-                            (1.0, "soft background music with a coin", "high"), (1.5, "pop", "high"),
-                            (2.5, "a springy boing as it lands", "high")])
+def test_a_time_never_comes_from_the_model():
+    answer = _answer("", (1, COIN, "high"))
+    answer["movements"][0]["time"] = 4.0                                   # a stray time of its own is ignored
+    got = designer.keep_trusted(answer, "realistic", [_ev(1.25)], 5.0, h3.SFX_MIN_ROOM, h3.SFX_MIN_GAP)
+    assert [e["at"] for e in got["effects"]] == [1.25]
+
+
+def test_a_sound_that_cannot_be_trusted_is_dropped_with_its_reason():
+    events = [_ev(t) for t in (0.1, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.7)]
+    got = _trusted(events=events, moves=[(1, COIN, "high"), (2, "soft background music with a coin", "high"), (3, "pop", "high"),
+                                         (4, COIN, "low"), (5, "a springy boing as it lands", "high"), (6, "", "high"),
+                                         (8, COIN, "high")])                    # 7 is not answered
     assert got["effects"] == []
     reasons = " | ".join(got["dropped"])
-    for expect in ("low confidence", "no such frame", "too early", "too close to the end", "music", "needs 3 to 18", "cartoon"):
+    for expect in ("too early", "music", "needs 3 to 18", "low confidence", "cartoon", "no sound for it", "did not answer",
+                   "too close to the end"):
         assert expect in reasons
+    assert len(got["dropped"]) == 8
 
 
 def test_the_same_cartoon_sound_is_fine_in_a_cartoon_and_slides_get_no_ambience():
-    assert _trusted(look="illustrated", effects=[(2.0, "a springy boing as the jar lands", "high")])["effects"]
-    got = _trusted(look="slides", ambience="a quiet room tone", effects=[(2.0, "a soft click and light whoosh", "high")])
+    assert _trusted(look="illustrated", events=[_ev(2.0)], moves=[(1, "a springy boing as the jar lands", "high")])["effects"]
+    got = _trusted(look="slides", ambience="a quiet room tone", events=[_ev(2.0)], moves=[(1, "a soft airy sweep across", "high")])
     assert got["ambience"] == "" and got["effects"] and "none in a presentation" in got["dropped"][0]
 
 
-def test_two_effects_on_one_moment_and_more_than_three_in_a_clip_are_thinned():
-    got = _trusted(effects=[(1.0, COIN, "high"), (1.5, "a coin landing on a table", "high")])
+def test_two_sounds_on_one_movement_and_too_many_in_a_clip_are_thinned():
+    got = _trusted(events=[_ev(1.0), _ev(1.2)], moves=[(1, COIN, "high"), (2, "a coin landing on a table", "high")])
     assert len(got["effects"]) == 1 and "too close" in got["dropped"][0]
-    many = _trusted(effects=[(t, f"a short sound number {n} of wood", "high") for n, t in enumerate((0.5, 1.5, 2.5, 3.5, 4.2))])
-    assert len(many["effects"]) == designer.MAX_EFFECTS
+    count = designer.MAX_EFFECTS + 1
+    many = _trusted(events=[_ev(0.5 + 0.6 * n, 0.2) for n in range(count)],
+                    moves=[(n + 1, f"a short sound number {n} of wood", "high") for n in range(count)])
+    assert len(many["effects"]) == designer.MAX_EFFECTS and "more than" in many["dropped"][0]
+
+
+def test_a_sound_is_as_long_as_its_movement_with_a_short_tail():
+    assert designer.sound_length(_ev(1.0, 0.5)) == 0.75
+    assert designer.sound_length(_ev(1.0, 0.05)) == designer.SOUND_SHORTEST        # never shorter than a blip
+    assert designer.sound_length(_ev(1.0, 4.0)) == designer.SOUND_LONGEST          # never longer than the model makes
+    assert _trusted(events=[_ev(1.0, 0.5)], moves=[(1, COIN, "high")])["effects"][0]["length"] == 0.75
 
 
 def test_the_prompt_is_written_for_the_look_and_the_kind_of_shot():
     cartoon, real = designer.system_prompt("illustrated", "action"), designer.system_prompt("realistic", "speaking")
+    slides = designer.system_prompt("slides", "speaking")
     assert "cartoon sound design" in cartoon and "Never cartoon sounds" not in cartoon
     assert "Never cartoon sounds" in real and "cartoon sound design" not in real
-    assert "talking on screen" in real and "VISIBLY HAPPEN" in real
-    assert "interface sounds" in designer.system_prompt("slides", "speaking") and "[[" not in cartoon
+    assert "talking on screen" in real and "you never give a time" in real and "[[" not in cartoon
+    assert "motion-graphics sound" in slides and "never the presenter" in slides
+    assert "soft click" not in slides and "Do not fall back on a generic click" in slides      # no first example to copy
+
+
+# ------------------------------------------------------------------ the sound of the start
+@needs_ffmpeg
+def test_the_start_of_a_sound_is_found_by_listening(tmp_path):
+    lead = tmp_path / "lead.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=800:duration=1", "-af", "adelay=700|700",
+                    "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", str(lead)], check=True)
+    assert 0.65 < h3.sound_start(lead) < 0.75
+    silent = tmp_path / "silent.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono", "-t", "1", "-c:a", "pcm_s16le",
+                    str(silent)], check=True)
+    assert h3.sound_start(silent) is None
+
+
+# ------------------------------------------------------------------ finding the movements
+def _frames_with(*moves, count=60):
+    """Grey frames at 12 fps: each (frame, y0, y1, x0, x1) turns a block white from that frame on."""
+    import numpy as np
+    frames = np.zeros((count, motion.HEIGHT, motion.WIDTH), np.uint8)
+    for frame, y0, y1, x0, x1 in moves:
+        frames[frame:, y0:y1, x0:x1] = 255
+    return frames
+
+
+def test_a_movement_starts_at_the_frame_where_its_change_shows():
+    got = motion.events_from_frames(_frames_with((36, 20, 60, 30, 90)))
+    assert len(got) == 1 and got[0]["start"] == 3.0 and got[0]["strength"] > 0.1
+    assert got[0]["box"][0] < 0.35 and got[0]["box"][2] > 0.55                     # the box is around the block
+
+
+def test_separate_movements_are_separate_and_a_pause_inside_one_does_not_split_it():
+    got = motion.events_from_frames(_frames_with((12, 10, 30, 10, 40), (40, 50, 80, 100, 150)))
+    assert [e["start"] for e in got] == [1.0, 3.33]
+    import numpy as np
+    fade = _frames_with((12, 10, 30, 10, 40), (14, 10, 30, 10, 40))                # a change, a beat of stillness, another
+    fade[12:14] = 128
+    assert len(motion.events_from_frames(fade)) == 1
+
+
+def test_a_lip_sized_flicker_is_not_a_movement_and_the_strongest_few_are_kept():
+    import numpy as np
+    still = np.zeros((60, motion.HEIGHT, motion.WIDTH), np.uint8)
+    still[::2, 40:42, 70:80] = 255                                                  # a few pixels flickering every frame
+    assert motion.events_from_frames(still) == []
+    many = motion.events_from_frames(_frames_with(*[(6 + 7 * n, 5, 10 + 6 * n, 5, 10 + 18 * n) for n in range(8)], count=70))
+    assert len(many) == motion.MAX_EVENTS and [e["start"] for e in many] == sorted(e["start"] for e in many)
+
+
+@needs_ffmpeg
+def test_a_real_clip_gives_the_time_a_block_appears_and_close_up_frames(tmp_path):
+    clip = _clip(tmp_path / "c.webm", appears=(3.0,))
+    got = motion.find_events(clip, 5.0)
+    assert len(got) == 1 and abs(got[0]["start"] - 3.0) < 0.2
+    assert motion.find_events(_clip(tmp_path / "still.webm"), 5.0) == []
+    frames = motion.event_frames(clip, got[0], 5.0, tmp_path, 0)
+    assert [label for label, _ in frames][:3] == ["before it starts", "in the middle of it", "after it"] and all(p.is_file() for _, p in frames)
+    assert len(motion.overview_frames(clip, 5.0, tmp_path)) == 3
 
 
 # ------------------------------------------------------------------ the sound of the start
@@ -159,48 +251,65 @@ def test_the_start_of_a_sound_is_found_by_listening(tmp_path):
 
 # ------------------------------------------------------------------ the sfx stage
 @needs_ffmpeg
-def test_the_stage_watches_each_rendered_clip_and_makes_what_it_decided(tmp_path):
+def test_the_stage_shows_the_model_each_measured_movement_and_makes_what_it_decided(tmp_path):
     d = _data(scenes=[_scene(kind="speaking", voice="Priya")])
-    _rendered(tmp_path)
-    watcher, fake = FakeWatcher(_answer("a quiet office hum", (3.0, COIN, "high")), SILENT), FakeSfx(extra=0.0)
+    _rendered(tmp_path, a=(3.0,))
+    watcher, fake = FakeWatcher(_answer("a quiet office hum", (1, COIN, "high")), SILENT), FakeSfx(extra=0.0)
     h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, watcher)
     first = watcher.seen[0]
-    assert len(watcher.seen) == 2 and first["times"][:3] == [0.0, 0.25, 0.5] and len(first["times"]) == 20   # 4 fps over the clip
+    assert len(watcher.seen) == 2 and len(first["overview"]) == 3 and len(first["events"]) == 1
+    assert abs(first["events"][0]["start"] - 3.0) < 0.2 and len(first["labels"][0]) == 4 and watcher.seen[1]["events"] == []
     assert first["look"] == "realistic" and first["kind"] == "speaking" and first["seconds"] == 5.0
     assert "photoreal" in first["context"] and "A coin drops into a jar." in first["context"] and "Saving starts small." in first["context"]
     assert [(j[0], j[3]) for j in fake.calls[0]] == [("a quiet office hum", 5.0), (COIN, 2.0)]   # the ambience fills a clip; a one-off is short
     target = h3.sfx_path(tmp_path, "scene1_shot1", "a")
     assert abs(ff.get_duration(target) - 5.0) < 0.1 and abs(_onset(target) - 0.0) < 0.1          # the ambience starts at once
     assert not h3.sfx_path(tmp_path, "scene1_shot1", "b").exists()                               # a silent clip has no file
-    assert h3.sfx_plan(tmp_path, "scene1_shot1", "b") == {"ambience": "", "effects": [], "dropped": []}
+    plan = h3.sfx_plan(tmp_path, "scene1_shot1", "a")
+    assert plan["effects"][0]["sound"] == COIN and plan["events"][0]["start"] == plan["effects"][0]["at"]   # the measurement is kept
+    assert h3.sfx_plan(tmp_path, "scene1_shot1", "b") == {"ambience": "", "effects": [], "dropped": [], "events": []}
 
 
 @needs_ffmpeg
-def test_a_one_off_starts_where_the_clip_shows_it_happen(tmp_path):
+def test_a_one_off_starts_with_its_movement_and_lasts_as_long_as_it(tmp_path):
     d = _data()
-    _rendered(tmp_path)
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(extra=0.0), FakeWatcher(_answer("", (3.0, COIN, "high")), SILENT))
+    _rendered(tmp_path, a=(3.0,))
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(extra=0.0), FakeWatcher(_answer("", (1, COIN, "high")), SILENT))
     target = h3.sfx_path(tmp_path, "scene1_shot1", "a")
-    assert abs(ff.get_duration(target) - 5.0) < 0.1 and abs(_onset(target) - 3.0) < 0.1
+    assert abs(ff.get_duration(target) - 5.0) < 0.1 and abs(_onset(target) - 3.0) < 0.2
+    assert _level(target, 3.0, 0.3) > -40 and _level(target, 3.7, 1.2) < -60       # the 2 s take is cut to the movement's length
 
 
 @needs_ffmpeg
 def test_nothing_trusted_means_a_silent_clip_and_no_sound_model_is_loaded(tmp_path, capsys):
     d = _data()
-    _rendered(tmp_path)
+    _rendered(tmp_path, a=(3.0,), b=(2.0,))
     fake = FakeSfx()
     h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake,
-                 FakeWatcher(_answer("", (3.0, COIN, "low")), _answer("", (9.0, COIN, "high"))))
+                 FakeWatcher(_answer("", (1, COIN, "low")), _answer("", (1, "", "high"))))
     out = capsys.readouterr().out
-    assert not fake.calls and "low confidence" in out and "no such frame" in out and "Nothing to generate" in out
+    assert not fake.calls and "low confidence" in out and "no sound for it" in out and "Nothing to generate" in out
     assert not list((tmp_path / "sfx").glob("*.wav"))
+
+
+@needs_ffmpeg
+def test_a_slide_with_no_movement_is_silent_without_asking_the_model(tmp_path, capsys):
+    d = _data(look="slides")
+    _rendered(tmp_path)
+    watcher = FakeWatcher()
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(), watcher)
+    assert not watcher.seen and "no movement on the slide" in capsys.readouterr().out
+    _rendered(tmp_path / "moving", a=(2.0,))
+    moving = FakeWatcher(_answer("", (1, "a broad airy sweep across the slide", "high")), SILENT)
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path / "moving", FakeSfx(), moving)
+    assert [w["look"] for w in moving.seen] == ["slides"]                           # only the clip that moves is asked about
 
 
 @needs_ffmpeg
 def test_the_stage_previews_for_free_and_never_watches_a_clip_twice(tmp_path, capsys):
     d, fake = _data(), FakeSfx(extra=0.0)
-    _rendered(tmp_path)
-    watcher = FakeWatcher(_answer("a quiet office hum"), _answer("", (3.0, COIN, "high")))
+    _rendered(tmp_path, b=(3.0,))
+    watcher = FakeWatcher(_answer("a quiet office hum"), _answer("", (1, COIN, "high")))
     h3.sfx_clips(_vargs(execute=False), d, d["scenes"], tmp_path, fake, watcher)
     assert not fake.calls and not watcher.seen and "will be watched" in capsys.readouterr().out
     h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, watcher)
@@ -260,8 +369,8 @@ def test_a_short_take_is_padded_and_the_mix_fades_so_a_clip_edge_never_clicks(tm
 @needs_ffmpeg
 def test_a_sound_the_model_made_silent_is_left_out(tmp_path, capsys):
     d = _data()
-    _rendered(tmp_path)
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(silent=True), FakeWatcher(_answer("", (3.0, COIN, "high")), SILENT))
+    _rendered(tmp_path, a=(3.0,))
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(silent=True), FakeWatcher(_answer("", (1, COIN, "high")), SILENT))
     assert "made silence" in capsys.readouterr().out and not h3.sfx_path(tmp_path, "scene1_shot1", "a").exists()
 
 
@@ -511,16 +620,20 @@ class _FakeOpenAI:
         return type("R", (), {"choices": [type("C", (), {"message": message})()]})()
 
 
-def _frames(tmp_path, n=4):
-    out = []
-    for i in range(n):
-        f = tmp_path / f"f{i}.png"
+def _shown(tmp_path, count=1):
+    """Three whole frames and `count` movements with their close-up frames, as the stage hands them over."""
+    def png(name):
+        f = tmp_path / name
         f.write_bytes(b"png")
-        out.append((i * 0.25, f))
-    return out
+        return f
+    overview = [(t, png(f"o{n}.png")) for n, t in enumerate((0.1, 2.5, 4.85))]
+    events = [{**_ev(3.0 + n), "frames": [(label, png(f"e{n}{i}.png")) for i, label in
+                                          enumerate(("before it starts", "in the middle of it", "after it", "the whole picture in the middle of it"))]}
+              for n in range(count)]
+    return overview, events
 
 
-def test_the_clip_client_needs_a_key_and_labels_every_frame_with_its_time(tmp_path, monkeypatch):
+def test_the_clip_client_needs_a_key_and_shows_every_movement_with_its_numbers(tmp_path, monkeypatch):
     for name in ("HEYHI_OPENAI_API_KEY", "OPENAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(designer, "REPO_ROOT", tmp_path)                    # no .env here to supply one
@@ -529,13 +642,27 @@ def test_the_clip_client_needs_a_key_and_labels_every_frame_with_its_time(tmp_pa
     monkeypatch.setenv("HEYHI_OPENAI_API_KEY", "k")
     import openai
     monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
-    _FakeOpenAI.answer = _answer("a quiet office hum", (0.5, COIN, "high"))
-    got = designer.OpenAISfxClipClient().watch(_frames(tmp_path), "realistic", "action", "Video style: photoreal", 1.0)
+    _FakeOpenAI.answer = _answer("a quiet office hum", (1, COIN, "high"))
+    overview, events = _shown(tmp_path, count=2)
+    got = designer.OpenAISfxClipClient().watch(overview, events, "realistic", "action", "Video style: photoreal", 5.0)
     assert got == _FakeOpenAI.answer
     sent = _FakeOpenAI.sent
-    texts = [c["text"] for c in sent["messages"][1]["content"] if c["type"] == "text"]
-    assert "time 0.75 s:" in texts and "Video style: photoreal" in texts[0]
+    content = sent["messages"][1]["content"]
+    texts = [c["text"] for c in content if c["type"] == "text"]
+    assert "time 2.50 s:" in texts and "Video style: photoreal" in texts[0]
+    assert any(t.startswith("Movement 1: starts at 3.00 s, lasts 0.50 s") for t in texts) and any(t.startswith("Movement 2: starts at 4.00 s") for t in texts)
+    assert texts.count("before it starts:") == 2 and sum(c["type"] == "image_url" for c in content) == 3 + 2 * 4
     assert "Never cartoon sounds" in sent["messages"][0]["content"] and sent["response_format"]["json_schema"]["strict"] is True
+    assert "movements" in sent["response_format"]["json_schema"]["schema"]["required"]
+
+
+def test_a_clip_with_no_movement_tells_the_model_so(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEYHI_OPENAI_API_KEY", "k")
+    import openai
+    monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
+    _FakeOpenAI.answer = SILENT
+    designer.OpenAISfxClipClient().watch(_shown(tmp_path, 0)[0], [], "realistic", "action", "x", 5.0)
+    assert any("No movement was measured" in c.get("text", "") for c in _FakeOpenAI.sent["messages"][1]["content"])
 
 
 def test_an_answer_that_is_not_json_is_an_error(tmp_path, monkeypatch):
@@ -544,4 +671,4 @@ def test_an_answer_that_is_not_json_is_an_error(tmp_path, monkeypatch):
     monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
     _FakeOpenAI.answer = "not json"
     with pytest.raises(designer.ClipError, match="JSON"):
-        designer.OpenAISfxClipClient().watch(_frames(tmp_path), "realistic", "action", "x", 1.0)
+        designer.OpenAISfxClipClient().watch(*_shown(tmp_path), "realistic", "action", "x", 5.0)

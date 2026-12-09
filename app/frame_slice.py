@@ -20,7 +20,7 @@ defaults to a free preview that returns the plan the script prints.
     POST /frame-slice/projects/{id}/voice       stage 'voice'    (ElevenLabs speech-to-speech on the speaking clips, with execute)
     GET  /frame-slice/voices                    the ElevenLabs voices to choose a character's voice from
     POST /frame-slice/projects/{id}/narrate     stage 'narrate'   (ElevenLabs text-to-speech: the narrator's lines, with execute)
-    POST /frame-slice/projects/{id}/sfx         stage 'sfx'      (a vision model watches each rendered clip and decides its sound effects; Stable Audio Open makes them on this machine's GPU)
+    POST /frame-slice/projects/{id}/sfx         stage 'sfx'      (motion is measured in each rendered clip and a vision model decides the sound of each movement; Stable Audio Open makes them on this machine's GPU)
     POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, character voices + optional narration + sound effects + music)
     GET  /frame-slice/files/{id}/{path}         generated PNG / WebM / MP4
 
@@ -568,8 +568,9 @@ def run_narrate(project_id: str, body: NarrateIn) -> dict:
 @router.post("/projects/{project_id}/sfx")
 def run_sfx(project_id: str, body: SfxIn) -> dict:
     """Stage 'sfx': decides the sound effects from the rendered clips and makes them. A vision model watches each
-    rendered clip (a few OpenAI calls, once per clip) and says what it sounds like: an ambience for the place and the
-    one-off sounds of what visibly happens, each at the time it happens; only what it is confident about is kept. Stable
+    rendered clip (a few OpenAI calls, once per clip): software measures when things move in it, and the model says what
+    each movement is and what it would sound like (or that it has no sound), plus an ambience for the place; each sound
+    is placed at the start of its measured movement, and only what the model is confident about is kept. Stable
     Audio Open then makes them on this machine's GPU (free, but it needs the model and a GPU here). Preview lists the
     plan without loading anything or calling anything."""
     d = _project_dir(project_id)
