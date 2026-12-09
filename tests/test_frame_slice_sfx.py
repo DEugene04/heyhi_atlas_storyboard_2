@@ -1,7 +1,8 @@
 """
-Sound effects in the frame slice pipeline, without a GPU, a key or the network: the scene fields, the sfx stage
-with a fake sound model, the effects' place in assemble's audio graph (checked on real ffmpeg audio), the Stable
-Audio Open client around its worker process, and the API.
+Sound effects in the frame slice pipeline, without a GPU, a key or the network: the sfx stage with a fake vision model
+and a fake sound model (the clips are real, tiny ffmpeg videos), what is trusted of the vision model's answer, the
+effects' place in assemble's audio graph (checked on real ffmpeg audio), the Stable Audio Open client around its worker
+process, the vision client, and the API.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import frame_slice
+from app.clients import sfx_clip_client as designer
 from app.clients import sfx_stable_audio_client as sfx_client
 from app.utils import ffmpeg_utils as ff
 from bench import h3_three_frame_pipeline as h3
@@ -26,8 +28,7 @@ needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not
 def _scene(**kw):
     scene = {"id": "scene1_shot1", "kind": "action", "voice": "narrator", "start": "s", "middle": "m", "end": "e",
              "motion_a": "A coin drops into a jar.", "motion_b": "The jar fills up.",
-             "line_a": "Saving starts small.", "line_b": "Then it grows.",
-             "sfx_a": "a single coin dropping into a glass jar", "sfx_b": ""}
+             "line_a": "Saving starts small.", "line_b": "Then it grows."}
     return {**scene, **kw}
 
 
@@ -46,140 +47,104 @@ def _wav(path: Path, seconds: float, frequency=900, channels=2, rate=44100) -> P
     return path
 
 
-# ------------------------------------------------------------------ the scene fields
-def test_a_scene_may_carry_sfx_text_and_only_text(tmp_path):
-    m = json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
-    m["scenes"][0].update({"sfx_a": "a soft click", "sfx_b": ""})
-    path = tmp_path / "m.json"
-    path.write_text(json.dumps(m))
-    assert h3.load_manifest(path)["scenes"][0]["sfx_a"] == "a soft click"
-    m["scenes"][0]["sfx_b"] = 3
-    path.write_text(json.dumps(m))
-    with pytest.raises(ValueError, match="sfx_b"):
-        h3.load_manifest(path)
+def _clip(path: Path, seconds: float = 5.0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x180:rate=24",
+                    "-pix_fmt", "yuv420p", "-f", "webm", str(path)], check=True)
+    return path
 
 
-def test_only_halves_with_a_prompt_have_an_effect():
-    scene = _scene()
-    assert h3.sfx_halves(scene) == ["a"] and h3.sfx_text(scene, "a") == "a single coin dropping into a glass jar"
-    assert h3.sfx_halves(_scene(sfx_a="  ", sfx_b="")) == [] and h3.sfx_halves({"id": "x", "shape": "pair", "sfx_a": "a pop"}) == ["a"]
-    assert h3.sfx_path(Path("/p"), "scene1_shot1", "a") == Path("/p/sfx/scene1_shot1_a.wav")
+def _rendered(tmp_path, scene="scene1_shot1"):
+    for half in "ab":
+        _clip(h3.clip_path(tmp_path, scene, half))
 
 
-# ------------------------------------------------------------------ the sfx stage
+def _answer(ambience="", *effects):
+    """What the vision model says; effects are (time, sound, confidence)."""
+    return {"ambience": ambience, "effects": [{"time": t, "sound": s, "see": "something", "confidence": c} for t, s, c in effects]}
+
+
+COIN = "a single coin dropping into a glass jar"
+SILENT = _answer()
+
+
+class FakeWatcher:
+    """Stands in for the vision model: answers in turn and remembers what it was shown."""
+
+    def __init__(self, *answers):
+        self.answers, self.seen = list(answers), []
+
+    def watch(self, frames, look, kind, context, seconds):
+        self.seen.append({"times": [t for t, _ in frames], "look": look, "kind": kind, "context": context, "seconds": seconds})
+        return self.answers.pop(0)
+
+
 class FakeSfx:
     """Stands in for Stable Audio Open: writes a tone of the asked length (a little long, like a real take)."""
 
-    def __init__(self, extra=0.4):
-        self.calls, self.extra = [], extra
+    def __init__(self, extra=0.4, silent=False):
+        self.calls, self.extra, self.silent = [], extra, silent
 
     def generate(self, jobs):
         self.calls.append(jobs)
         for _, out, _, seconds in jobs:
-            _wav(out, seconds + self.extra)
-
-
-class FakeCue:
-    """Stands in for the vision model: answers (time, confidence, note) in turn and remembers what it was asked."""
-
-    def __init__(self, *answers):
-        self.answers, self.asked = list(answers), []
-
-    def find_moment(self, frames, moment, sound, seconds):
-        self.asked.append((len(frames), moment, sound, seconds))
-        return self.answers.pop(0)
-
-
-def _clip(path: Path, seconds: float = 5.0) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x180:rate=24",
-                    "-pix_fmt", "yuv420p", str(path)], check=True)
-    return path
-
-
-def _moment_scene(**kw):
-    return _scene(sfx_a="a single coin dropping into a glass jar", sfx_a_moment="the coin lands in the jar", **kw)
+            if self.silent:
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t",
+                                f"{seconds}", str(out)], check=True)
+            else:
+                _wav(out, seconds + self.extra)
 
 
 def _onset(path: Path) -> float:
-    """Where the sound in a finished effect file starts, by listening."""
+    """Where the sound in a finished effects file starts, by listening."""
     mono = path.with_suffix(".mono.wav")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", str(mono)], check=True)
     return h3.sound_start(mono)
 
 
-@needs_ffmpeg
-def test_each_effect_is_made_from_its_prompt_and_fitted_to_one_clip_slot(tmp_path):
-    d = _data(scenes=[_scene(), _scene(id="scene1_shot2", sfx_a="rain on a tin roof", sfx_b="a distant door closing")])
-    fake = FakeSfx()
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake)
-    jobs = fake.calls[0]
-    assert [j[0] for j in jobs] == ["a single coin dropping into a glass jar", "rain on a tin roof", "a distant door closing"]
-    assert {j[3] for j in jobs} == {5.0} and len({j[2] for j in jobs}) == 3                     # different seeds: the same words are not the same sound
-    for sid, phase in [("scene1_shot1", "a"), ("scene1_shot2", "a"), ("scene1_shot2", "b")]:
-        assert abs(ff.get_duration(h3.sfx_path(tmp_path, sid, phase)) - 5.0) < 0.1
-    assert not h3.sfx_path(tmp_path, "scene1_shot1", "b").exists()               # no prompt, no effect
+# ------------------------------------------------------------------ what is trusted of the vision model
+def _trusted(look="realistic", ambience="", effects=(), first=0.0, last=4.75, seconds=5.0):
+    return designer.keep_trusted(_answer(ambience, *effects), look, first, last, seconds, h3.SFX_MIN_ROOM, h3.SFX_MIN_GAP)
 
 
-@needs_ffmpeg
-def test_a_short_take_is_padded_and_the_effect_fades_so_a_slot_edge_never_clicks(tmp_path):
-    d = _data()
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(extra=-2.0))        # the model came back 3 s long
-    target = h3.sfx_path(tmp_path, "scene1_shot1", "a")
-    assert abs(ff.get_duration(target) - 5.0) < 0.1
-    tail = subprocess.run(["ffmpeg", "-hide_banner", "-ss", "4.8", "-i", str(target), "-af", "volumedetect", "-f", "null", "-"],
-                          capture_output=True, text=True).stderr
-    assert float(re.search(r"max_volume: (-?[\d.]+) dB", tail).group(1)) < -60       # silent at the very end
+def test_a_confident_effect_at_a_frame_time_is_kept_in_time_order():
+    got = _trusted(ambience="a quiet office hum", effects=[(3.0, "a heavy wooden door closing", "medium"), (1.25, COIN, "high")])
+    assert got["ambience"] == "a quiet office hum" and got["dropped"] == []
+    assert [(e["at"], e["sound"]) for e in got["effects"]] == [(1.25, COIN), (3.0, "a heavy wooden door closing")]
 
 
-@needs_ffmpeg
-def test_sfx_stage_is_resumable_and_previews_for_free(tmp_path, capsys):
-    d, fake = _data(), FakeSfx()
-    h3.sfx_clips(_vargs(execute=False), d, d["scenes"], tmp_path, fake)
-    assert not fake.calls and "Preview only" in capsys.readouterr().out
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake)
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake)
-    assert len(fake.calls) == 1 and "already exist" in capsys.readouterr().out
+def test_an_effect_that_cannot_be_trusted_is_dropped_with_its_reason():
+    got = _trusted(effects=[(2.0, COIN, "low"), (9.0, COIN, "high"), (0.1, COIN, "high"), (4.7, COIN, "high"),
+                            (1.0, "soft background music with a coin", "high"), (1.5, "pop", "high"),
+                            (2.5, "a springy boing as it lands", "high")])
+    assert got["effects"] == []
+    reasons = " | ".join(got["dropped"])
+    for expect in ("low confidence", "no such frame", "too early", "too close to the end", "music", "needs 3 to 18", "cartoon"):
+        assert expect in reasons
 
 
-def test_sfx_stage_with_nothing_written_says_so_and_loads_nothing(tmp_path, capsys):
-    d = _data(scenes=[_scene(sfx_a="")])
-    fake = FakeSfx()
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake)
-    assert not fake.calls and "write them first" in capsys.readouterr().out
+def test_the_same_cartoon_sound_is_fine_in_a_cartoon_and_slides_get_no_ambience():
+    assert _trusted(look="illustrated", effects=[(2.0, "a springy boing as the jar lands", "high")])["effects"]
+    got = _trusted(look="slides", ambience="a quiet room tone", effects=[(2.0, "a soft click and light whoosh", "high")])
+    assert got["ambience"] == "" and got["effects"] and "none in a presentation" in got["dropped"][0]
 
 
-# ------------------------------------------------------------------ when a one-off happens
-def test_moments_and_given_times_are_checked(tmp_path):
-    m = json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
-    m["scenes"][0].update({"sfx_a": "a click", "sfx_a_moment": "the bulb lights up", "sfx_a_at": 2.5})
-    path = tmp_path / "m.json"
-    path.write_text(json.dumps(m))
-    assert h3.load_manifest(path)["scenes"][0]["sfx_a_at"] == 2.5
-    for key, bad, match in [("sfx_a_moment", 3, "sfx_a_moment"), ("sfx_a_at", -1, "sfx_a_at"), ("sfx_a_at", "soon", "sfx_a_at"),
-                            ("sfx_a_at", 99, "sfx_a_at")]:
-        broken = json.loads(json.dumps(m))
-        broken["scenes"][0][key] = bad
-        path.write_text(json.dumps(broken))
-        with pytest.raises(ValueError, match=match):
-            h3.load_manifest(path)
+def test_two_effects_on_one_moment_and_more_than_three_in_a_clip_are_thinned():
+    got = _trusted(effects=[(1.0, COIN, "high"), (1.5, "a coin landing on a table", "high")])
+    assert len(got["effects"]) == 1 and "too close" in got["dropped"][0]
+    many = _trusted(effects=[(t, f"a short sound number {n} of wood", "high") for n, t in enumerate((0.5, 1.5, 2.5, 3.5, 4.2))])
+    assert len(many["effects"]) == designer.MAX_EFFECTS
 
 
-def test_what_is_known_about_a_moment_without_searching(tmp_path):
-    scene = _moment_scene()
-    assert h3.sfx_cue(scene, "a", tmp_path) == ("unsearched", None)
-    assert h3.sfx_cue({**scene, "sfx_a_at": 2.5}, "a", tmp_path) == ("manual", 2.5)      # a given time needs no search
-    cue = h3.sfx_cue_path(tmp_path, scene["id"], "a")
-    cue.parent.mkdir(parents=True)
-    cue.write_text(json.dumps({"moment": "the coin lands in the jar", "at": 3.1, "why": "x"}))
-    assert h3.sfx_cue(scene, "a", tmp_path) == ("found", 3.1)
-    assert h3.sfx_cue({**scene, "sfx_a_moment": "the jar tips over"}, "a", tmp_path) == ("unsearched", None)   # reworded: look again
-    cue.write_text(json.dumps({"moment": "the coin lands in the jar", "at": None, "why": "x"}))
-    assert h3.sfx_cue(scene, "a", tmp_path) == ("none", None)
-    cue.write_text("not json")
-    assert h3.sfx_cue(scene, "a", tmp_path) == ("unsearched", None)
+def test_the_prompt_is_written_for_the_look_and_the_kind_of_shot():
+    cartoon, real = designer.system_prompt("illustrated", "action"), designer.system_prompt("realistic", "speaking")
+    assert "cartoon sound design" in cartoon and "Never cartoon sounds" not in cartoon
+    assert "Never cartoon sounds" in real and "cartoon sound design" not in real
+    assert "talking on screen" in real and "VISIBLY HAPPEN" in real
+    assert "interface sounds" in designer.system_prompt("slides", "speaking") and "[[" not in cartoon
 
 
+# ------------------------------------------------------------------ the sound of the start
 @needs_ffmpeg
 def test_the_start_of_a_sound_is_found_by_listening(tmp_path):
     lead = tmp_path / "lead.wav"
@@ -192,89 +157,112 @@ def test_the_start_of_a_sound_is_found_by_listening(tmp_path):
     assert h3.sound_start(silent) is None
 
 
+# ------------------------------------------------------------------ the sfx stage
 @needs_ffmpeg
-def test_a_time_is_taken_only_when_both_looks_find_it_with_confidence_and_agree(tmp_path):
-    clip = _clip(tmp_path / "c.webm")
-    at, why = h3.find_sfx_time(FakeCue((3.0, "high", "ok"), (3.1, "medium", "ok")), clip, "the coin lands", "a coin", 5.0)
-    assert at == 3.05 and "agree" in why
-    for answers, expect in [([(3.0, "high", ""), (4.0, "high", "")], "disagree"),
-                            ([(3.0, "low", "blurry"), (3.0, "high", "")], "blurry"),
-                            ([(3.0, "high", ""), (None, "high", "never appears")], "never appears")]:
-        at, why = h3.find_sfx_time(FakeCue(*answers), clip, "the coin lands", "a coin", 5.0)
-        assert at is None and expect in why
-    cue = FakeCue((3.0, "high", ""), (3.0, "high", ""))
-    h3.find_sfx_time(cue, clip, "m", "s", 5.0)
-    assert [a[0] for a in cue.asked] == [20, 19] and cue.asked[0][1:] == ("m", "s", 5.0)   # 4 fps over 5 s; the second look is 0.125 s in
-
-
-@needs_ffmpeg
-def test_a_one_off_is_made_short_and_starts_where_its_moment_happens(tmp_path):
-    d = _data(scenes=[_moment_scene()])
-    _clip(h3.clip_path(tmp_path, "scene1_shot1", "a"))
-    fake, cue = FakeSfx(extra=0.0), FakeCue((3.0, "high", "ok"), (3.0, "high", "ok"))
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, cue)
-    assert fake.calls[0][0][3] == h3.SFX_ONE_SHOT_SECONDS                              # about two seconds, not a whole clip
+def test_the_stage_watches_each_rendered_clip_and_makes_what_it_decided(tmp_path):
+    d = _data(scenes=[_scene(kind="speaking", voice="Priya")])
+    _rendered(tmp_path)
+    watcher, fake = FakeWatcher(_answer("a quiet office hum", (3.0, COIN, "high")), SILENT), FakeSfx(extra=0.0)
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, watcher)
+    first = watcher.seen[0]
+    assert len(watcher.seen) == 2 and first["times"][:3] == [0.0, 0.25, 0.5] and len(first["times"]) == 20   # 4 fps over the clip
+    assert first["look"] == "realistic" and first["kind"] == "speaking" and first["seconds"] == 5.0
+    assert "photoreal" in first["context"] and "A coin drops into a jar." in first["context"] and "Saving starts small." in first["context"]
+    assert [(j[0], j[3]) for j in fake.calls[0]] == [("a quiet office hum", 5.0), (COIN, 2.0)]   # the ambience fills a clip; a one-off is short
     target = h3.sfx_path(tmp_path, "scene1_shot1", "a")
-    assert abs(ff.get_duration(target) - 5.0) < 0.1
-    assert abs(_onset(target) - 3.0) < 0.1                                             # the sound begins at the found time
-    assert json.loads(h3.sfx_cue_path(tmp_path, "scene1_shot1", "a").read_text())["at"] == 3.0
+    assert abs(ff.get_duration(target) - 5.0) < 0.1 and abs(_onset(target) - 0.0) < 0.1          # the ambience starts at once
+    assert not h3.sfx_path(tmp_path, "scene1_shot1", "b").exists()                               # a silent clip has no file
+    assert h3.sfx_plan(tmp_path, "scene1_shot1", "b") == {"ambience": "", "effects": [], "dropped": []}
 
 
 @needs_ffmpeg
-def test_a_given_time_needs_no_search_and_no_key(tmp_path):
-    d = _data(scenes=[_moment_scene(sfx_a_at=1.5)])
-    fake = FakeSfx(extra=0.0)
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake)                              # no clip, no cue client: not needed
-    assert abs(_onset(h3.sfx_path(tmp_path, "scene1_shot1", "a")) - 1.5) < 0.1
+def test_a_one_off_starts_where_the_clip_shows_it_happen(tmp_path):
+    d = _data()
+    _rendered(tmp_path)
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(extra=0.0), FakeWatcher(_answer("", (3.0, COIN, "high")), SILENT))
+    target = h3.sfx_path(tmp_path, "scene1_shot1", "a")
+    assert abs(ff.get_duration(target) - 5.0) < 0.1 and abs(_onset(target) - 3.0) < 0.1
 
 
 @needs_ffmpeg
-def test_a_one_off_whose_time_is_not_found_is_left_out_and_not_searched_again(tmp_path, capsys):
-    d = _data(scenes=[_moment_scene(), _scene(id="scene1_shot2", sfx_a="rain on a tin roof")])
-    for sid in ("scene1_shot1",):
-        _clip(h3.clip_path(tmp_path, sid, "a"))
-    fake, cue = FakeSfx(), FakeCue((None, "high", "no coin is visible"), (None, "high", "no coin is visible"))
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, cue)
-    assert [j[0] for j in fake.calls[0]] == ["rain on a tin roof"]                      # only the ambience was made
-    assert not h3.sfx_path(tmp_path, "scene1_shot1", "a").exists()
-    assert "left out" in capsys.readouterr().out
-    assert h3.sfx_cue(d["scenes"][0], "a", tmp_path) == ("none", None)
-    cue2 = FakeCue()
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, cue2)                        # again: nothing asked, nothing made
-    assert not cue2.asked and len(fake.calls) == 1 and not h3.sfx_path(tmp_path, "scene1_shot1", "a").exists()
-
-
-@needs_ffmpeg
-def test_nothing_placeable_loads_no_sound_model(tmp_path):
-    d = _data(scenes=[_moment_scene()])
-    _clip(h3.clip_path(tmp_path, "scene1_shot1", "a"))
+def test_nothing_trusted_means_a_silent_clip_and_no_sound_model_is_loaded(tmp_path, capsys):
+    d = _data()
+    _rendered(tmp_path)
     fake = FakeSfx()
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, FakeCue((None, "high", ""), (None, "high", "")))
-    assert not fake.calls
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake,
+                 FakeWatcher(_answer("", (3.0, COIN, "low")), _answer("", (9.0, COIN, "high"))))
+    out = capsys.readouterr().out
+    assert not fake.calls and "low confidence" in out and "no such frame" in out and "Nothing to generate" in out
+    assert not list((tmp_path / "sfx").glob("*.wav"))
 
 
 @needs_ffmpeg
-def test_a_moment_too_close_to_the_end_of_the_clip_is_left_out(tmp_path, capsys):
-    d = _data(scenes=[_moment_scene(sfx_a_at=4.9)])
+def test_the_stage_previews_for_free_and_never_watches_a_clip_twice(tmp_path, capsys):
+    d, fake = _data(), FakeSfx(extra=0.0)
+    _rendered(tmp_path)
+    watcher = FakeWatcher(_answer("a quiet office hum"), _answer("", (3.0, COIN, "high")))
+    h3.sfx_clips(_vargs(execute=False), d, d["scenes"], tmp_path, fake, watcher)
+    assert not fake.calls and not watcher.seen and "will be watched" in capsys.readouterr().out
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, watcher)
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, FakeWatcher())                # nothing left to ask, nothing left to make
+    assert len(watcher.seen) == 2 and len(fake.calls) == 1 and "Nothing to generate" in capsys.readouterr().out
+
+
+@needs_ffmpeg
+def test_a_watched_clip_whose_effects_were_not_made_yet_is_made_without_watching_again(tmp_path):
+    d = _data()
+    _rendered(tmp_path)
+
+    class Broken(FakeSfx):
+        def generate(self, jobs):
+            raise sfx_client.SfxError("no GPU")
+    with pytest.raises(sfx_client.SfxError):
+        h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, Broken(), FakeWatcher(_answer("a quiet office hum"), SILENT))
     fake = FakeSfx()
-    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake)
-    assert not fake.calls and "too close to the end" in capsys.readouterr().out
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, fake, FakeWatcher())                # no answers left: it must not ask
+    assert h3.sfx_path(tmp_path, "scene1_shot1", "a").is_file() and len(fake.calls) == 1
+
+
+@needs_ffmpeg
+def test_a_damaged_plan_is_watched_again(tmp_path):
+    d = _data()
+    _rendered(tmp_path)
+    plan = h3.sfx_plan_path(tmp_path, "scene1_shot1", "a")
+    plan.parent.mkdir(parents=True)
+    plan.write_text("{not json")
+    assert h3.sfx_plan(tmp_path, "scene1_shot1", "a") is None
+    watcher = FakeWatcher(SILENT, SILENT)
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(), watcher)
+    assert len(watcher.seen) == 2 and h3.sfx_plan(tmp_path, "scene1_shot1", "a")["effects"] == []
 
 
 def test_a_missing_clip_is_an_error_before_any_paid_call(tmp_path):
-    d = _data(scenes=[_moment_scene()])
-    cue = FakeCue()
+    d = _data()
+    _clip(h3.clip_path(tmp_path, "scene1_shot1", "a"))                                      # b is not rendered
+    watcher = FakeWatcher(SILENT, SILENT)
     with pytest.raises(FileNotFoundError, match="Render the clip first"):
-        h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(), cue)
-    assert not cue.asked
+        h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(), watcher)
+    assert not watcher.seen
 
 
-def test_the_preview_says_how_each_one_off_will_be_timed_and_searches_nothing(tmp_path, capsys):
-    d = _data(scenes=[_moment_scene(), _scene(id="scene1_shot2", sfx_a="a click", sfx_a_moment="the icon appears", sfx_a_at=2.0)])
-    cue = FakeCue()
-    h3.sfx_clips(_vargs(execute=False), d, d["scenes"], tmp_path, FakeSfx(), cue)
-    out = capsys.readouterr().out
-    assert "will be searched" in out and "2.00 s, given" in out and "ambience" not in out and not cue.asked
+@needs_ffmpeg
+def test_a_short_take_is_padded_and_the_mix_fades_so_a_clip_edge_never_clicks(tmp_path):
+    d = _data()
+    _rendered(tmp_path)
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(extra=-2.0), FakeWatcher(_answer("rain on a tin roof"), SILENT))   # 3 s of rain
+    target = h3.sfx_path(tmp_path, "scene1_shot1", "a")
+    assert abs(ff.get_duration(target) - 5.0) < 0.1
+    tail = subprocess.run(["ffmpeg", "-hide_banner", "-ss", "4.8", "-i", str(target), "-af", "volumedetect", "-f", "null", "-"],
+                          capture_output=True, text=True).stderr
+    assert float(re.search(r"max_volume: (-?[\d.]+) dB", tail).group(1)) < -60
+
+
+@needs_ffmpeg
+def test_a_sound_the_model_made_silent_is_left_out(tmp_path, capsys):
+    d = _data()
+    _rendered(tmp_path)
+    h3.sfx_clips(_vargs(), d, d["scenes"], tmp_path, FakeSfx(silent=True), FakeWatcher(_answer("", (3.0, COIN, "high")), SILENT))
+    assert "made silence" in capsys.readouterr().out and not h3.sfx_path(tmp_path, "scene1_shot1", "a").exists()
 
 
 # ------------------------------------------------------------------ assemble's audio graph
@@ -422,80 +410,85 @@ def client(tmp_path, monkeypatch):
     return TestClient(main.app)
 
 
-def _project(client, **scene_kw):
+def _project(client):
     m = json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
-    m["scenes"][0].update({**dict(sfx_a="a single coin dropping into a glass jar", sfx_b="a soft rubbery thud"), **scene_kw})
     r = client.post("/frame-slice/projects", json=m)
     assert r.status_code == 200, r.text
-    return r.json()["project_id"]
+    pid = r.json()["project_id"]
+    return pid, client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]["id"]
 
 
-def test_status_counts_the_effects_and_the_ones_already_made(client, tmp_path):
-    pid = _project(client)
-    st = client.get(f"/frame-slice/projects/{pid}").json()["status"]
-    assert st["sfx_total"] == 2 and st["sfx_done"] == 0 and st["scenes"][0]["sfx"] == {"a": False, "b": False}
-    assert st["sfx_left_out"] == 0 and st["scenes"][0]["sfx_cues"] == {}               # ambience has no cue
-    (tmp_path / pid / "sfx").mkdir()
-    (tmp_path / pid / "sfx" / "scene01_a.wav").write_bytes(b"w")
-    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["sfx_done"] == 1
+def _fake_render(d: Path, sid: str):
+    for rel in (f"clips/{sid}_a.webm", f"clips/{sid}_b.webm"):
+        (d / rel).parent.mkdir(exist_ok=True)
+        (d / rel).write_bytes(b"x")
 
 
-def test_status_shows_each_ones_time_and_counts_those_left_out(client):
-    pid = _project(client, sfx_a_moment="the coin lands in the jar", sfx_b_moment="the jar thuds")
+def _plan(d: Path, sid: str, half: str, **plan):
+    path = h3.sfx_plan_path(d, sid, half)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"ambience": "", "effects": [], "dropped": [], **plan}))
+
+
+def test_status_has_nothing_to_watch_until_clips_are_rendered_then_shows_what_was_decided(client):
+    pid, sid = _project(client)
     d = frame_slice._project_dir(pid)
-    first = client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]["id"]
-    (d / "sfx").mkdir()
-    (d / "sfx" / f"{first}_a.cue.json").write_text(json.dumps({"moment": "the coin lands in the jar", "at": None, "why": "x"}))
     st = client.get(f"/frame-slice/projects/{pid}").json()["status"]
-    assert st["sfx_left_out"] == 1
-    assert st["scenes"][0]["sfx_cues"]["a"]["state"] == "none" and st["scenes"][0]["sfx_cues"]["b"]["state"] == "unsearched"
+    assert st["sfx_total"] == 0 and st["scenes"][0]["sfx"] == {}
+    _fake_render(d, sid)
+    st = client.get(f"/frame-slice/projects/{pid}").json()["status"]
+    assert st["scenes"][0]["sfx"] == {"a": None, "b": None} and st["sfx_total"] >= 2 and st["sfx_watched"] == 0
+    _plan(d, sid, "a", ambience="a quiet office hum", effects=[{"at": 3.0, "sound": COIN}], dropped=["x: low confidence"])
+    _plan(d, sid, "b")
+    st = client.get(f"/frame-slice/projects/{pid}").json()["status"]
+    a = st["scenes"][0]["sfx"]["a"]
+    assert a["effects"] == [{"at": 3.0, "sound": COIN}] and a["ambience"] == "a quiet office hum" and a["made"] is False
+    assert st["sfx_watched"] == 2 and st["sfx_sounds"] == 2 and st["scenes"][0]["sfx"]["b"]["effects"] == []
 
 
-def test_searching_for_moments_needs_the_openai_key_but_ambience_does_not(client, monkeypatch):
-    monkeypatch.setattr(frame_slice.sfx_stable_audio_client, "model_ready", lambda: True)
-    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"ffmpeg": True})
-    monkeypatch.setattr(frame_slice, "_run_stage", lambda *a, **k: {"log": "ok"})
-    monkeypatch.setattr(frame_slice, "_openai_key_configured", lambda: False)
-    ambience = _project(client)
-    assert client.post(f"/frame-slice/projects/{ambience}/sfx", json={"execute": True}).status_code == 200
-    one_off = _project(client, sfx_a_moment="the coin lands in the jar")
-    r = client.post(f"/frame-slice/projects/{one_off}/sfx", json={"execute": True})
-    assert r.status_code == 503 and "OpenAI" in r.json()["detail"]
-
-
-def test_sfx_preview_is_free_and_lists_the_prompts(client):
-    pid = _project(client)
+def test_sfx_preview_is_free_and_says_what_will_be_watched(client):
+    pid, sid = _project(client)
+    _fake_render(frame_slice._project_dir(pid), sid)
     r = client.post(f"/frame-slice/projects/{pid}/sfx", json={})
     assert r.status_code == 200, r.text
-    log = r.json()["log"]
-    assert "Sound effect plan" in log and "a single coin dropping" in log and "Preview only" in log
+    assert "Sound effect plan" in r.json()["log"] and "will be watched" in r.json()["log"] and "Preview only" in r.json()["log"]
 
 
-def test_sfx_execute_needs_the_model_and_the_project_keeps_the_prompts(client, monkeypatch):
-    pid = _project(client)
-    assert client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]["sfx_b"] == "a soft rubbery thud"
-    monkeypatch.setattr(frame_slice.sfx_stable_audio_client, "model_ready", lambda: False)
-    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"ffmpeg": True})
-    r = client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True})
-    assert r.status_code == 503 and "Stable Audio Open" in r.json()["detail"]
-
-
-def test_replace_makes_the_effects_again_and_touches_nothing_else(client, monkeypatch):
-    pid = _project(client)
+def test_sfx_execute_needs_the_sound_model_and_the_openai_key_to_watch(client, monkeypatch):
+    pid, sid = _project(client)
     d = frame_slice._project_dir(pid)
-    first = client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]["id"]
-    for rel in (f"sfx/{first}_a.wav", f"sfx/{first}_b.wav", f"sfx/{first}_a.cue.json", f"voice/{first}_a.wav", f"clips/{first}_a.webm"):
+    _fake_render(d, sid)
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"ffmpeg": True})
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda *a, **k: {"log": "ok"})
+    monkeypatch.setattr(frame_slice.sfx_stable_audio_client, "model_ready", lambda: False)
+    r = client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "scene": [sid]})
+    assert r.status_code == 503 and "Stable Audio Open" in r.json()["detail"]
+    monkeypatch.setattr(frame_slice.sfx_stable_audio_client, "model_ready", lambda: True)
+    monkeypatch.setattr(frame_slice, "_openai_key_configured", lambda: False)
+    r = client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "scene": [sid]})
+    assert r.status_code == 503 and "OpenAI" in r.json()["detail"]
+    _plan(d, sid, "a")
+    _plan(d, sid, "b")                                                       # everything is already watched: no key needed
+    assert client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "scene": [sid]}).status_code == 200
+
+
+def test_replace_decides_and_makes_the_effects_again_and_touches_nothing_else(client, monkeypatch):
+    pid, sid = _project(client)
+    d = frame_slice._project_dir(pid)
+    _fake_render(d, sid)
+    _plan(d, sid, "a", ambience="a quiet office hum")
+    for rel in (f"sfx/{sid}_a.wav", f"sfx/{sid}_b.wav", f"voice/{sid}_a.wav"):
         (d / rel).parent.mkdir(exist_ok=True)
         (d / rel).write_bytes(b"x")
     monkeypatch.setattr(frame_slice.sfx_stable_audio_client, "model_ready", lambda: True)
     monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"ffmpeg": True})
     monkeypatch.setattr(frame_slice, "_run_stage", lambda *a, **k: {"log": "ok"})
-    client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "scene": [first]})
-    assert (d / f"sfx/{first}_a.wav").exists()                            # kept: replace was not asked
-    assert client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "replace": True, "scene": [first]}).status_code == 200
-    assert not (d / f"sfx/{first}_a.wav").exists() and not (d / f"sfx/{first}_b.wav").exists()
-    assert not (d / f"sfx/{first}_a.cue.json").exists()                  # the time is looked for again too
-    assert (d / f"voice/{first}_a.wav").exists() and (d / f"clips/{first}_a.webm").exists()
+    monkeypatch.setattr(frame_slice, "_openai_key_configured", lambda: True)
+    client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "scene": [sid]})
+    assert (d / f"sfx/{sid}_a.wav").exists() and h3.sfx_plan_path(d, sid, "a").exists()    # kept: replace was not asked
+    assert client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "replace": True, "scene": [sid]}).status_code == 200
+    assert not (d / f"sfx/{sid}_a.wav").exists() and not (d / f"sfx/{sid}_b.wav").exists() and not h3.sfx_plan_path(d, sid, "a").exists()
+    assert (d / f"voice/{sid}_a.wav").exists() and (d / f"clips/{sid}_a.webm").exists()
 
 
 def test_the_defaults_report_whether_the_sound_model_is_here(client, monkeypatch):
@@ -503,7 +496,7 @@ def test_the_defaults_report_whether_the_sound_model_is_here(client, monkeypatch
     assert client.get("/frame-slice/defaults").json()["capabilities"]["sfx_model"] is True
 
 
-# ------------------------------------------------------------------ the vision model client
+# ------------------------------------------------------------------ the vision client
 class _FakeOpenAI:
     answer: dict = {}
     sent: dict = {}
@@ -514,7 +507,7 @@ class _FakeOpenAI:
 
     def create(self, **kw):
         type(self).sent = kw
-        message = type("M", (), {"content": json.dumps(type(self).answer)})()
+        message = type("M", (), {"content": json.dumps(type(self).answer) if isinstance(type(self).answer, dict) else type(self).answer})()
         return type("R", (), {"choices": [type("C", (), {"message": message})()]})()
 
 
@@ -527,30 +520,28 @@ def _frames(tmp_path, n=4):
     return out
 
 
-def test_the_cue_client_needs_a_key_and_labels_every_frame_with_its_time(tmp_path, monkeypatch):
-    from app.clients import sfx_cue_client as cue
+def test_the_clip_client_needs_a_key_and_labels_every_frame_with_its_time(tmp_path, monkeypatch):
     for name in ("HEYHI_OPENAI_API_KEY", "OPENAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(cue, "REPO_ROOT", tmp_path)                       # no .env here to supply one
-    with pytest.raises(cue.CueError, match="OpenAI API key"):
-        cue.OpenAISfxCueClient()
+    monkeypatch.setattr(designer, "REPO_ROOT", tmp_path)                    # no .env here to supply one
+    with pytest.raises(designer.ClipError, match="OpenAI API key"):
+        designer.OpenAISfxClipClient()
     monkeypatch.setenv("HEYHI_OPENAI_API_KEY", "k")
     import openai
     monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
-    _FakeOpenAI.answer = {"found": True, "time": 0.5, "confidence": "high", "note": "lit"}
-    assert cue.OpenAISfxCueClient().find_moment(_frames(tmp_path), "the bulb lights up", "a click", 1.0) == (0.5, "high", "lit")
-    texts = [c["text"] for c in _FakeOpenAI.sent["messages"][1]["content"] if c["type"] == "text"]
-    assert "time 0.75 s:" in texts and "the bulb lights up" in texts[0]
-    assert _FakeOpenAI.sent["response_format"]["json_schema"]["strict"] is True
+    _FakeOpenAI.answer = _answer("a quiet office hum", (0.5, COIN, "high"))
+    got = designer.OpenAISfxClipClient().watch(_frames(tmp_path), "realistic", "action", "Video style: photoreal", 1.0)
+    assert got == _FakeOpenAI.answer
+    sent = _FakeOpenAI.sent
+    texts = [c["text"] for c in sent["messages"][1]["content"] if c["type"] == "text"]
+    assert "time 0.75 s:" in texts and "Video style: photoreal" in texts[0]
+    assert "Never cartoon sounds" in sent["messages"][0]["content"] and sent["response_format"]["json_schema"]["strict"] is True
 
 
-def test_the_cue_client_says_not_found_for_no_moment_or_a_time_outside_the_frames(tmp_path, monkeypatch):
-    from app.clients import sfx_cue_client as cue
+def test_an_answer_that_is_not_json_is_an_error(tmp_path, monkeypatch):
     monkeypatch.setenv("HEYHI_OPENAI_API_KEY", "k")
     import openai
     monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
-    client = cue.OpenAISfxCueClient()
-    _FakeOpenAI.answer = {"found": False, "time": 0.0, "confidence": "high", "note": ""}
-    assert client.find_moment(_frames(tmp_path), "m", "s", 1.0)[0] is None
-    _FakeOpenAI.answer = {"found": True, "time": 9.0, "confidence": "high", "note": "x"}    # a time that was never offered
-    assert client.find_moment(_frames(tmp_path), "m", "s", 1.0)[0] is None
+    _FakeOpenAI.answer = "not json"
+    with pytest.raises(designer.ClipError, match="JSON"):
+        designer.OpenAISfxClipClient().watch(_frames(tmp_path), "realistic", "action", "x", 1.0)

@@ -155,36 +155,28 @@ For a different GPU placement, use `--backend` and `--max-vram`. The defaults mi
 
 ## 4c. Sound effects (optional, on the GPU box)
 
-H3's own sound never reaches the final video: the `voice` stage converts it to speech only (noise removal on), and `assemble` joins video only. So effects are a separate track, one short sound per half-scene, made from text with Stable Audio Open on the GPU.
+H3's own sound never reaches the final video: the `voice` stage converts it to speech only (noise removal on), and `assemble` joins video only. So effects are a separate track, made from text with Stable Audio Open on the GPU.
 
-**Writing the prompts.** Each scene may carry `sfx_a` and `sfx_b` (the first and second clip). Empty means silence, which is often right. In the UI, the **Sound effects** button (also part of *Generate everything*) asks the Director for them (`POST /frame-slice/ai/sfx`). The Director writes them for the video, not generically:
+**The effects are decided after the clips are rendered, from the clips.** Nothing is written in advance: a vision model watches each finished clip and decides what it sounds like, so a sound is only made for something the picture really shows, at the moment it shows it. Run the `sfx` stage once the clips exist (the UI's **Sound effects** panel appears under step 4 when they do).
+
+1. **Watch.** For every rendered clip the stage samples frames at 4 a second (each labelled with its time) and asks the OpenAI vision model (`ATLAS_SFX_CLIP_MODEL`, else `ATLAS_FRAME_SLICE_LLM`, else `gpt-5.5`; key `HEYHI_OPENAI_API_KEY`; a few cents per clip) for two things: one **ambience** for the place, and the **one-off sounds** of things that visibly happen, each with the time of the first frame where it has happened. It is also told the video's look and style, the kind of shot, what the script meant to show (only as a hint) and the line spoken over the clip. The decision is saved in `sfx/<scene>_<half>.plan.json`, so a clip is watched once.
+2. **Make.** Each sound is made by Stable Audio Open (an ambience as long as the clip, a one-off about 2 s), then mixed into `sfx/<scene>_<half>.wav`, exactly `--clip-seconds` long: the ambience under the whole clip at half level, each one-off starting where its sound begins (found by listening for the take's onset) at the time the model gave. Existing files are kept; one batch, one model load.
 
 | It looks at | What changes |
 | --- | --- |
 | `look: illustrated` | Cartoon sound design: bubbly pops, springy boings, slide-whistle swooshes, sparkles. Never realistic foley. |
-| `look: realistic` | Natural recorded foley and room sound: real materials in real spaces. Cartoon sounds are rejected and sent back. |
+| `look: realistic` | Natural recorded foley and room sound: real materials in real spaces. Cartoon sounds are dropped. |
 | `look: slides` | Sparse, quiet interface sounds that punctuate what appears: a click, a whoosh, a tick, a chime. No ambience. |
-| the brief and audience | A serious subject (security, safety, health, money, compliance) gets restrained, low sounds and fewer of them, even in a cartoon look. |
-| each shot's `kind` | `speaking`: only quiet room tone or nothing, never anything that competes with speech. `action`: the sound of the action, landing with it. `visual`: the sound of the thing shown. |
+| the style and subject | A serious subject (security, safety, health, money, compliance) gets restrained, low sounds and fewer of them, even in a cartoon look. |
+| each shot's `kind` | `speaking`: only quiet room tone or small physical sounds, never anything that competes with speech. `action`: the sounds of what happens, landing with it. `visual`: the sound of the thing shown. |
 
-Every prompt is 3 to 18 words describing only what is heard. Prompts that mention speech, singing or music are sent back, because the model would put them in.
-
-**When each effect plays.** An effect is one of two kinds, and the Director says which:
-
-- **Ambience** (a room hum, rain) has no `sfx_<half>_moment`. It is made as long as the clip and plays from the clip's start.
-- **A one-off** (a bulb lighting, a coin landing) has a `sfx_<half>_moment`: one visible instant in a few words ("the bulb lights up"). It is made about 2 s long and starts where that moment happens in the rendered clip.
-
-The time comes from `sfx_<half>_at` if you set it (seconds into the clip; the UI has a field), otherwise from the OpenAI vision model: the stage samples the rendered clip at 4 frames a second and asks twice, on frames 0.125 s apart. The time is only used when both looks find the moment, neither is low confidence, and they agree within 0.35 s. **If no time is found with confidence, the effect is left out: it is not generated and not placed.** No sound is better than a sound at the wrong time. A moment within 0.5 s of the clip's end is left out too. The answer is saved in `sfx/<scene>_<half>.cue.json` and not searched again unless the moment is reworded or the sounds are made again with *replace*. The status shows how many were left out (`sfx_left_out`).
-
-Finding times needs the clips rendered first and an OpenAI key (`HEYHI_OPENAI_API_KEY`); the model is `ATLAS_SFX_CUE_MODEL`, else `ATLAS_FRAME_SLICE_LLM`, else `gpt-5.5`. It costs a few cents per moment. The sound itself is lined up to the moment by listening for where it starts in the take, since the sound model never starts a click at exactly 0 s. How accurate the vision model is on real clips has not been measured: check the times in the log and the cue files on a first run, and set `sfx_<half>_at` by hand where one is wrong.
-
-**Making the sounds.**
+**Only what can be trusted is kept.** A one-off is dropped, with its reason saved in the plan and shown in the UI, when the model has low confidence, names a time that is not one of the frames or is within 0.3 s of the start or 0.5 s of the end, describes speech or music (the sound model would put them in) or, in a photographic video, a cartoon sound, sits within 0.8 s of another, or is a fourth in one clip. **A clip with nothing trusted stays silent**: no sound beats one at the wrong time or the wrong sound. How well the model times moments on real clips has not been measured, so check the plans (`sfx/*.plan.json`, or the panel's list) on a first run; to decide a clip again, use *Watch and make every effect again* (or delete its plan and effects file).
 
 ```bash
 python bench/h3_three_frame_pipeline.py sfx --manifest <manifest> --output-dir <run> --execute
 ```
 
-Without `--execute` it only lists the prompts. It writes `sfx/<scene>_<half>.wav`, exactly `--clip-seconds` long with a short fade at each end (a one-off is silence until its time), skips files that exist, and makes one batch in one model load. A second GPU is not needed: pin one with `CUDA_VISIBLE_DEVICES`. Measured on an RTX PRO 5000: about 2 s for a 5 s effect at the default 50 steps (`--sfx-steps`); 100 steps sounded the same.
+Without `--execute` it only lists what will be watched, or what was decided. It needs the clips rendered first and fails before any paid call when one is missing. A second GPU is not needed: pin one with `CUDA_VISIBLE_DEVICES`. Measured on an RTX PRO 5000: about 2 s for a 5 s sound at the default 50 steps (`--sfx-steps`); 100 steps sounded the same. You can add sound to a project that is already rendered without rendering anything again: run `sfx`, then `assemble` with *replace* (assemble refuses to overwrite an existing `final/video.mp4` otherwise).
 
 The model needs torch and diffusers, which the Atlas environment does not have, so the stage runs it in a worker process:
 
@@ -193,9 +185,9 @@ The model needs torch and diffusers, which the Atlas environment does not have, 
 | `STABLE_AUDIO_OPEN_DIR` | the model folder in diffusers layout, default `/srv/models/stable-audio-open` |
 | `STABLE_AUDIO_OPEN_PYTHON` | a Python with torch, diffusers, transformers 4.46.3, diffusers 0.32.2 and soundfile, default the app's own Python |
 
-The model is gated: accept its licence on Hugging Face (`stabilityai/stable-audio-open-1.0`) and `hf download` it. It is under the Stability AI Community License, free below US$1M yearly revenue.
+The model is gated: accept its licence on Hugging Face (`stabilityai/stable-audio-open-1.0`) and `hf download` it. It is under the Stability AI Community License, free below US$1M yearly revenue. The server process must be in the group that owns the model folder (`sharedfolder` on the box): a process started before the user was added to the group cannot read it, and the UI's button stays disabled (`capabilities.sfx_model` false).
 
-**In the cut.** `assemble --sfx-volume 0.35` (the UI has a field) places each effect file at its clip's start (a one-off's file already holds its delay), under the speech. While anyone speaks the effects are pushed down by a compressor keyed on the speech, then come back up. The effects need no speech to exist: music may ride on effects alone.
+**In the cut.** `assemble --sfx-volume 0.35` (the UI has a field) places each half's effects file at its clip's start, under the speech. While anyone speaks the effects are pushed down by a compressor keyed on the speech, then come back up. The effects need no speech to exist: music may ride on effects alone.
 
 ## 5. Assemble locally
 

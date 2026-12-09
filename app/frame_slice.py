@@ -20,7 +20,7 @@ defaults to a free preview that returns the plan the script prints.
     POST /frame-slice/projects/{id}/voice       stage 'voice'    (ElevenLabs speech-to-speech on the speaking clips, with execute)
     GET  /frame-slice/voices                    the ElevenLabs voices to choose a character's voice from
     POST /frame-slice/projects/{id}/narrate     stage 'narrate'   (ElevenLabs text-to-speech: the narrator's lines, with execute)
-    POST /frame-slice/projects/{id}/sfx         stage 'sfx'      (Stable Audio Open on this machine's GPU: one sound effect per half-scene that has a prompt)
+    POST /frame-slice/projects/{id}/sfx         stage 'sfx'      (a vision model watches each rendered clip and decides its sound effects; Stable Audio Open makes them on this machine's GPU)
     POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, character voices + optional narration + sound effects + music)
     GET  /frame-slice/files/{id}/{path}         generated PNG / WebM / MP4
 
@@ -91,15 +91,18 @@ def _exists(p: Path) -> bool:
     return p.is_file() and p.stat().st_size > 0
 
 
-def _sfx_cues(d: Path, scene: dict) -> dict:
-    """For each half whose effect belongs to a visible moment: whether its time is given, found, not found (so the
-    effect is left out) or not looked for yet, and the time."""
-    cues = {}
-    for phase in h3.sfx_halves(scene):
-        if h3.sfx_moment(scene, phase):
-            state, at = h3.sfx_cue(scene, phase, d)
-            cues[phase] = {"state": state, "at": at}
-    return cues
+def _sfx_plans(d: Path, scene: dict) -> dict:
+    """For each rendered half: None until a vision model has watched the clip, then what it decided (the ambience, the
+    time of each one-off and what it left out) and whether the effects file is made."""
+    plans = {}
+    for phase, _, _ in h3.scene_halves(scene):
+        if not _exists(h3.clip_path(d, scene["id"], phase)):
+            continue
+        plan = h3.sfx_plan(d, scene["id"], phase)
+        plans[phase] = None if plan is None else {
+            "ambience": plan["ambience"], "effects": [{"at": e["at"], "sound": e["sound"]} for e in plan["effects"]],
+            "dropped": plan["dropped"], "made": _exists(h3.sfx_path(d, scene["id"], phase))}
+    return plans
 
 
 def _status(project_id: str, d: Path) -> dict:
@@ -115,8 +118,7 @@ def _status(project_id: str, d: Path) -> dict:
             "clips": {p: _exists(h3.clip_path(d, sid, p)) for p, _, _ in h3.scene_halves(scene)},
             "voices": {p: _exists(h3.voice_path(d, sid, p)) for p in h3.speaking_halves(scene)},
             "narration": {p: _exists(h3.narration_path(d, sid, p)) for p in h3.narrated_halves(scene)},
-            "sfx": {p: _exists(h3.sfx_path(d, sid, p)) for p in h3.sfx_halves(scene)},
-            "sfx_cues": _sfx_cues(d, scene),
+            "sfx": _sfx_plans(d, scene),
         })
     return {
         "project_id": project_id,
@@ -129,9 +131,9 @@ def _status(project_id: str, d: Path) -> dict:
         "voices_total": sum(len(s["voices"]) for s in scenes),
         "narration_done": sum(v for s in scenes for v in s["narration"].values()),
         "narration_total": sum(len(s["narration"]) for s in scenes),
-        "sfx_done": sum(v for s in scenes for v in s["sfx"].values()),
-        "sfx_total": sum(len(s["sfx"]) for s in scenes),
-        "sfx_left_out": sum(c["state"] == "none" for s in scenes for c in s["sfx_cues"].values()),
+        "sfx_total": sum(len(s["sfx"]) for s in scenes),                         # rendered clips: each can be watched
+        "sfx_watched": sum(p is not None for s in scenes for p in s["sfx"].values()),
+        "sfx_sounds": sum(len(p["effects"]) + bool(p["ambience"]) for s in scenes for p in s["sfx"].values() if p),
         "final": _exists(d / "final" / "video.mp4"),
         "has_voice": any((d / "inputs").glob("voice.*")),
         "has_music": any((d / "inputs").glob("music.*")),
@@ -565,10 +567,11 @@ def run_narrate(project_id: str, body: NarrateIn) -> dict:
 
 @router.post("/projects/{project_id}/sfx")
 def run_sfx(project_id: str, body: SfxIn) -> dict:
-    """Stage 'sfx': one sound effect per half-scene that has an sfx prompt, made with Stable Audio Open on this
-    machine's GPU (free, but it needs the model and a GPU here). An effect that belongs to a visible moment is placed
-    where that moment happens in the rendered clip, which a vision model finds (a few OpenAI calls, once per moment);
-    when no time is found with confidence the effect is left out. Preview lists the plan without loading anything."""
+    """Stage 'sfx': decides the sound effects from the rendered clips and makes them. A vision model watches each
+    rendered clip (a few OpenAI calls, once per clip) and says what it sounds like: an ambience for the place and the
+    one-off sounds of what visibly happens, each at the time it happens; only what it is confident about is kept. Stable
+    Audio Open then makes them on this machine's GPU (free, but it needs the model and a GPU here). Preview lists the
+    plan without loading anything or calling anything."""
     d = _project_dir(project_id)
     if body.execute:
         _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
@@ -576,15 +579,14 @@ def run_sfx(project_id: str, body: SfxIn) -> dict:
                  f"Stable Audio Open is not installed at {sfx_stable_audio_client.model_dir()} (STABLE_AUDIO_OPEN_DIR)")
         data = _manifest(d)
         scenes = h3.selected_scenes(data, body.scene) if _valid_scenes(data, body.scene) else []
-        if body.replace:                      # only the effects (and their searched times): frames, clips and voices are untouched
+        if body.replace:                      # only the effects and what was decided about them: frames, clips and voices are untouched
             for scene in scenes:
                 for phase, _, _ in h3.scene_halves(scene):
                     h3.sfx_path(d, scene["id"], phase).unlink(missing_ok=True)
-                    h3.sfx_cue_path(d, scene["id"], phase).unlink(missing_ok=True)
-        if any(c["state"] == "unsearched" and not _exists(h3.sfx_path(d, scene["id"], phase))     # only effects still to make
-               for scene in scenes for phase, c in _sfx_cues(d, scene).items()):
-            _require(_openai_key_configured(), "no OpenAI API key on this machine (HEYHI_OPENAI_API_KEY): needed to find "
-                                               "when each moment happens in its clip")
+                    h3.sfx_plan_path(d, scene["id"], phase).unlink(missing_ok=True)
+        if any(h3.sfx_plan(d, scene["id"], phase) is None for scene in scenes for phase, _, _ in h3.scene_halves(scene)):
+            _require(_openai_key_configured(), "no OpenAI API key on this machine (HEYHI_OPENAI_API_KEY): needed to watch "
+                                               "each clip and decide its sound effects")
     out = _run_stage(project_id, d, "sfx",
                      [*_scene_args(body.scene), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}

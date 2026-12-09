@@ -169,12 +169,14 @@ SFX_FADE_IN = 0.02                 # an effect fades in and out so a slot bounda
 SFX_FADE_OUT = 0.15
 # While anyone speaks the effects are pushed down by this compressor (the speech is its key), then come back up.
 SFX_DUCK = "threshold=0.03:ratio=6:attack=20:release=350"
-# An effect tied to a visible moment ("the bulb lights up") is a short one-off sound placed where that moment happens in
-# the rendered clip. When that time cannot be found with confidence the effect is left out: none beats one at the wrong time.
+# What a clip sounds like is decided after it is rendered, by a vision model watching its frames (sfx_clip_client): an
+# ambience for the place and a few short one-offs for things that visibly happen, each at the time it happens. Only what
+# it is confident about is kept; with nothing trusted a clip stays silent.
 SFX_ONE_SHOT_SECONDS = 2.0         # length of a one-off effect as the model makes it
+SFX_AMBIENCE_VOLUME = 0.5          # ambience sits under the one-offs
 SFX_MIN_ROOM = 0.5                 # a one-off needs at least this much clip left after its moment, or it is cut off
-SFX_CUE_FPS = 4                    # frames a second shown to the vision model when it looks for the moment
-SFX_CUE_AGREE_S = 0.35             # two looks at the clip (frames offset by half a frame) must agree this closely
+SFX_MIN_GAP = 0.8                  # two one-offs closer than this are one moment seen twice
+SFX_FPS = 4                        # frames a second the vision model is shown
 SFX_ONSET_DB = -35.0               # a generated sound "starts" at the first 10 ms louder than this (and 30 dB under its peak)
 
 
@@ -222,13 +224,6 @@ def validate_scene(scene: dict) -> None:
         custom = scene.get(f"video_prompt_{phase}")
         if custom is not None and (not isinstance(custom, str) or not custom.strip()):
             raise ValueError(f"Scene {sid}: 'video_prompt_{phase}' must be a nonempty string")
-        if not isinstance(scene.get(f"sfx_{phase}", ""), str):
-            raise ValueError(f"Scene {sid}: 'sfx_{phase}' must be a string (empty for no sound effect)")
-        if not isinstance(scene.get(f"sfx_{phase}_moment", ""), str):
-            raise ValueError(f"Scene {sid}: 'sfx_{phase}_moment' must be a string (the visible moment the sound goes with)")
-        at = scene.get(f"sfx_{phase}_at")
-        if at is not None and (isinstance(at, bool) or not isinstance(at, (int, float)) or at < 0):
-            raise ValueError(f"Scene {sid}: 'sfx_{phase}_at' must be a number of seconds into the clip, 0 or more")
     if shape == "pair" and not scene.get("video_prompt_a"):
         raise ValueError(f"Scene {sid} needs 'video_prompt_a': the prompt that animates start to end")
     needed = list(generated_frames(scene))
@@ -289,9 +284,6 @@ def load_manifest(path: Path) -> dict:
             raise ValueError(f"Duplicate scene id: {sid}")
         seen.add(sid)
         validate_scene(scene)
-        for phase, _, _ in scene_halves(scene):
-            if scene.get(f"sfx_{phase}_at") is not None and scene[f"sfx_{phase}_at"] >= clip:
-                raise ValueError(f"Scene {sid}: 'sfx_{phase}_at' is {scene[f'sfx_{phase}_at']:g} s but a clip is {clip} s long")
         chars = scene.get("characters")
         if chars is not None and (not isinstance(chars, list) or any(c not in library for c in chars)
                                   or len(set(chars)) != len(chars)):
@@ -717,47 +709,28 @@ def voice_path(out: Path, sid: str, phase: str) -> Path:
     return out / "voice" / f"{sid}_{phase}.wav"
 
 
-def sfx_text(scene: dict, phase: str) -> str:
-    """The sound effect prompt of a half: what is heard over that clip. Empty means no effect."""
-    return (scene.get(f"sfx_{phase}") or "").strip()
-
-
 def sfx_path(out: Path, sid: str, phase: str) -> Path:
+    """The finished effects track of a half: ambience and one-offs mixed, exactly one clip long."""
     return out / "sfx" / f"{sid}_{phase}.wav"
 
 
-def sfx_moment(scene: dict, phase: str) -> str:
-    """The visible moment a half's effect goes with ("the bulb lights up"). Empty: the effect is ambience, heard from
-    the start of its clip, and needs no time. Otherwise it is a one-off placed where that moment happens."""
-    return (scene.get(f"sfx_{phase}_moment") or "").strip()
+def sfx_plan_path(out: Path, sid: str, phase: str) -> Path:
+    """What the vision model decided for a half ({ambience, effects, dropped}); kept so a clip is watched once."""
+    return out / "sfx" / f"{sid}_{phase}.plan.json"
 
 
-def sfx_cue_path(out: Path, sid: str, phase: str) -> Path:
-    """Where the search for a moment left its answer (the moment it was for, the time or null, and why)."""
-    return out / "sfx" / f"{sid}_{phase}.cue.json"
+def sfx_plan(out: Path, sid: str, phase: str) -> dict | None:
+    path = sfx_plan_path(out, sid, phase)
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None                                  # a damaged plan is looked at again
 
 
-def sfx_cue(scene: dict, phase: str, out: Path) -> tuple[str, float | None]:
-    """What is known about when a one-off's moment happens, without searching: ("manual", seconds) when the
-    storyboard gives `sfx_<half>_at`; ("found", seconds) or ("none", None) from an earlier search for this very
-    moment; ("unsearched", None) when it has not been looked for (or the moment has been reworded since)."""
-    at = scene.get(f"sfx_{phase}_at")
-    if at is not None:
-        return "manual", float(at)
-    path = sfx_cue_path(out, scene["id"], phase)
-    if path.is_file():
-        try:
-            saved = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            return "unsearched", None
-        if saved.get("moment") == sfx_moment(scene, phase):
-            return ("found", float(saved["at"])) if saved.get("at") is not None else ("none", None)
-    return "unsearched", None
-
-
-def sfx_halves(scene: dict) -> list[str]:
-    """Halves that have a sound effect written for them."""
-    return [phase for phase, _, _ in scene_halves(scene) if sfx_text(scene, phase)]
+def sfx_has_sound(plan: dict) -> bool:
+    return bool(plan["ambience"] or plan["effects"])
 
 
 def speaking_halves(scene: dict) -> list[str]:
@@ -1094,12 +1067,12 @@ def make_sfx_client(steps: int):
         raise RuntimeError(str(exc)) from exc
 
 
-def make_cue_client():
+def make_clip_client():
     sys.path.insert(0, str(ROOT))
-    from app.clients.sfx_cue_client import CueError, OpenAISfxCueClient
+    from app.clients.sfx_clip_client import ClipError, OpenAISfxClipClient
     try:
-        return OpenAISfxCueClient()
-    except CueError as exc:
+        return OpenAISfxClipClient()
+    except ClipError as exc:
         raise RuntimeError(str(exc)) from exc
 
 
@@ -1124,129 +1097,131 @@ def sound_start(path: Path) -> float | None:
     return float(loud[0] * hop / rate) if len(loud) else None
 
 
-def sfx_frames(clip: Path, seconds: float, offset: float, folder: Path) -> list[tuple[float, Path]]:
-    """(time in the clip, small png) at SFX_CUE_FPS frames a second, the first one `offset` seconds in."""
+def sfx_frames(clip: Path, seconds: float, folder: Path) -> list[tuple[float, Path]]:
+    """(time in the clip, small png) at SFX_FPS frames a second over the first `seconds` of the clip."""
     from app.utils.ffmpeg_utils import run_ffmpeg
-    run_ffmpeg(["-ss", f"{offset:g}", "-i", clip, "-t", f"{seconds - offset:g}", "-vf", f"fps={SFX_CUE_FPS},scale=384:-2",
-                folder / "f%03d.png"], label="sfx frames")
-    return [(offset + n / SFX_CUE_FPS, f) for n, f in enumerate(sorted(folder.glob("f*.png")))]
+    run_ffmpeg(["-i", clip, "-t", f"{seconds:g}", "-vf", f"fps={SFX_FPS},scale=384:-2", folder / "f%03d.png"],
+               label="sfx frames")
+    return [(n / SFX_FPS, f) for n, f in enumerate(sorted(folder.glob("f*.png")))]
 
 
-def find_sfx_time(cue, clip: Path, moment: str, sound: str, seconds: float) -> tuple[float | None, str]:
-    """When a moment happens in a rendered clip, or None. The vision model looks twice, at frames half a frame apart;
-    the time is only taken when both looks find the moment with some confidence and agree within SFX_CUE_AGREE_S.
-    Anything less is "not found": an effect at the wrong time is worse than no effect."""
+def sfx_context(data: dict, scene: dict, phase: str) -> str:
+    """What the sound designer is told besides the frames: the video's style and what the script meant to show (the
+    frames decide; the script text is only a hint) and the line spoken over the clip, so it is never sounded twice."""
+    motion = (scene.get("motion_a" if phase == "a" else "motion_b") or "").strip()
+    line = spoken_line(scene, phase)
+    parts = [f"Video style: {data['style'].strip()}", f"Kind of shot: {scene.get('kind', 'action')}"]
+    if scene.get("title"):
+        parts.append(f"Shot: {scene['title']}")
+    if motion:
+        parts.append(f"What the script meant this clip to show (the frames decide what is really there): {motion}")
+    if line:
+        parts.append(f"Spoken over this clip (never make a sound for these words): {line}")
+    return "\n".join(parts)
+
+
+def watch_clip(client, data: dict, scene: dict, phase: str, clip: Path, seconds: float) -> dict:
+    """Have the vision model watch one rendered clip and keep what can be trusted of its sound design."""
     import tempfile
-    looks = []
-    for offset in (0.0, 0.5 / SFX_CUE_FPS):
-        with tempfile.TemporaryDirectory() as tmp:
-            looks.append(cue.find_moment(sfx_frames(clip, seconds, offset, Path(tmp)), moment, sound, seconds))
-    if any(at is None or confidence == "low" for at, confidence, _ in looks):
-        why = next((note for at, confidence, note in looks if at is None or confidence == "low"), "")
-        return None, f"not found with confidence ({why})".strip()
-    first, second = looks[0][0], looks[1][0]
-    if abs(first - second) > SFX_CUE_AGREE_S:
-        return None, f"the two looks disagree ({first:.2f} s and {second:.2f} s)"
-    return round((first + second) / 2, 2), f"two looks agree ({first:.2f} s and {second:.2f} s)"
+    from app.clients import sfx_clip_client as designer
+    with tempfile.TemporaryDirectory() as tmp:
+        frames = sfx_frames(clip, seconds, Path(tmp))
+        if not frames:
+            raise RuntimeError(f"No frames could be read from {clip}")
+        look = data.get("look", "illustrated")
+        answer = client.watch(frames, look, scene.get("kind", "action"), sfx_context(data, scene, phase), seconds)
+        return designer.keep_trusted(answer, look, frames[0][0], frames[-1][0], seconds, SFX_MIN_ROOM, SFX_MIN_GAP)
 
 
-def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, sfx=None, cue=None) -> None:
-    """Make the sound effects: one Stable Audio Open take per half that has an `sfx_a` / `sfx_b` prompt, on this
-    machine's GPU (app/clients/sfx_stable_audio_client.py), saved as sfx/<scene>_<half>.wav exactly --clip-seconds
-    long so assemble can place it at its clip's start. The prompts are written by the Director (frame_slice_ai
-    /ai/sfx) in the video's look, or by hand. H3's own audio is never used for effects: the voice stage strips
-    everything but speech from it.
+def sfx_summary(plan: dict) -> str:
+    parts = ([f"ambience \"{plan['ambience']}\""] if plan["ambience"] else []) + \
+            [f"\"{e['sound']}\" at {e['at']:.2f} s" for e in plan["effects"]]
+    text = "; ".join(parts) or "silent"
+    return text + "".join(f" (left out: {d})" for d in plan["dropped"])
 
-    Two kinds of effect. Ambience (no `sfx_<half>_moment`) fills its clip from the start. A one-off belongs to a visible
-    moment: it is made short (SFX_ONE_SHOT_SECONDS) and placed where that moment happens in the rendered clip, the time
-    being `sfx_<half>_at` when given, else found by a vision model (find_sfx_time, saved beside the effect and not
-    looked for again). A one-off whose time is not found with confidence is left out altogether: neither made nor
-    placed. Existing effect files are kept (resumable)."""
+
+def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, sfx=None, watcher=None) -> None:
+    """Make the sound effects of the rendered clips, in two steps that each resume where they stopped.
+
+    1. Watch. A vision model looks at the frames of every rendered clip (sfx_clip_client) and decides its sound: an
+       ambience for the place and a few one-offs for things that visibly happen, each with the time it happens. Only
+       what it is confident about is kept; a clip with nothing trusted stays silent. The decision is saved as
+       sfx/<scene>_<half>.plan.json, so a clip is watched once.
+    2. Make. Stable Audio Open (on this machine's GPU, app/clients/sfx_stable_audio_client.py) makes each sound, and
+       they are mixed into sfx/<scene>_<half>.wav exactly --clip-seconds long: the ambience under the whole clip, each
+       one-off starting where its sound begins at the time it happens. Assemble lays that file over its clip.
+
+    Nothing is written in advance and nothing is guessed from the script: the effects come from the clip as rendered.
+    H3's own audio is never used: the voice stage strips everything but speech from it."""
     sys.path.insert(0, str(ROOT))
     from app.utils.ffmpeg_utils import run_ffmpeg
-    todo = [(scene, phase) for scene in scenes for phase in sfx_halves(scene)]
-    pending = [(sc, ph) for sc, ph in todo if not _rendered(sfx_path(out, sc["id"], ph))]
-    if not todo:
-        print("No sound effects are written for the selected scenes: write them first.")
-        return
-    searching = []                                    # one-offs whose moment has not been looked for yet
-    for scene, phase in pending:
-        text, moment = sfx_text(scene, phase), sfx_moment(scene, phase)
-        label = f"Sound effect plan: {scene['id']} {phase}: {text}"
-        if not moment:
-            print(f"{label} (ambience, from the start of the clip)")
-            continue
-        state, at = sfx_cue(scene, phase, out)
-        if state == "unsearched":
-            searching.append((scene, phase))
-            print(f"{label} (at the moment \"{moment}\": the clip will be searched for it)")
-        elif at is None:
-            print(f"{label} (left out: no time was found for \"{moment}\")")
-        else:
-            print(f"{label} (at {at:.2f} s, {'given' if state == 'manual' else 'found'}, for \"{moment}\")")
-    if not pending:
-        print("All selected sound effects already exist; nothing to generate.")
-        return
+    halves = [(scene, phase) for scene in scenes for phase, _, _ in scene_halves(scene)]
+    unwatched = [(sc, ph) for sc, ph in halves if sfx_plan(out, sc["id"], ph) is None]
+    for scene, phase in halves:
+        plan = sfx_plan(out, scene["id"], phase)
+        print(f"Sound effect plan: {scene['id']} {phase}: " + (sfx_summary(plan) if plan else "the rendered clip will be watched"))
     if not args.execute:
-        print("Preview only. Add --execute to generate the sound effects.")
+        print("Preview only. Add --execute to watch the clips and generate the sound effects.")
         return
-    for scene, phase in searching:
+    for scene, phase in unwatched:
         if not clip_path(out, scene["id"], phase).is_file():
-            raise FileNotFoundError(f"Render the clip first, to find when \"{sfx_moment(scene, phase)}\" happens: "
-                                    f"{clip_path(out, scene['id'], phase)}")
-    if searching:
-        cue = cue or make_cue_client()
-    for scene, phase in searching:
-        moment = sfx_moment(scene, phase)
-        at, why = find_sfx_time(cue, clip_path(out, scene["id"], phase), moment, sfx_text(scene, phase), args.clip_seconds)
-        saved = sfx_cue_path(out, scene["id"], phase)
+            raise FileNotFoundError(f"Render the clip first, the sound effects are decided from it: {clip_path(out, scene['id'], phase)}")
+    if unwatched:
+        watcher = watcher or make_clip_client()
+    for scene, phase in unwatched:
+        plan = watch_clip(watcher, data, scene, phase, clip_path(out, scene["id"], phase), args.clip_seconds)
+        saved = sfx_plan_path(out, scene["id"], phase)
         saved.parent.mkdir(parents=True, exist_ok=True)
-        saved.write_text(json.dumps({"moment": moment, "at": at, "why": why}, indent=1), encoding="utf-8")
-        print(f"Moment {scene['id']} {phase} \"{moment}\": " + (f"{at:.2f} s, {why}" if at is not None else f"left out, {why}"))
-    placed = []                                       # (scene, phase, seconds to make, where it starts or None for the clip's start)
-    for scene, phase in pending:
-        if not sfx_moment(scene, phase):
-            placed.append((scene, phase, args.clip_seconds, None))
-            continue
-        at = sfx_cue(scene, phase, out)[1]
-        if at is None:
-            continue
-        if at > args.clip_seconds - SFX_MIN_ROOM:
-            print(f"Left out {scene['id']} {phase}: its moment is at {at:.2f} s, too close to the end of the {args.clip_seconds:g} s clip")
-            continue
-        placed.append((scene, phase, SFX_ONE_SHOT_SECONDS, at))
-    if not placed:
-        print("No sound effect could be placed: nothing to generate.")
+        saved.write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
+        print(f"Watched {scene['id']} {phase}: {sfx_summary(plan)}", flush=True)
+    todo = [(sc, ph, plan) for sc, ph in halves if (plan := sfx_plan(out, sc["id"], ph)) and sfx_has_sound(plan)
+            and not _rendered(sfx_path(out, sc["id"], ph))]
+    if not todo:
+        print("Nothing to generate: every clip with a sound has its effects already, and the others stay silent.")
         return
     import tempfile
     sfx = sfx or make_sfx_client(args.sfx_steps)
     with tempfile.TemporaryDirectory() as tmp:
-        raws = [Path(tmp) / f"{sc['id']}_{ph}.wav" for sc, ph, _, _ in placed]
-        sfx.generate([(sfx_text(sc, ph), raw, args.seed + n, seconds)
-                      for n, ((sc, ph, seconds, _), raw) in enumerate(zip(placed, raws))])
-        for (scene, phase, _, at), raw in zip(placed, raws):
+        parts = []                                   # (scene, phase, "ambience" | "effect", text, at, raw wav)
+        for scene, phase, plan in todo:
+            if plan["ambience"]:
+                parts.append((scene, phase, "ambience", plan["ambience"], 0.0))
+            parts += [(scene, phase, "effect", e["sound"], e["at"]) for e in plan["effects"]]
+        raws = [Path(tmp) / f"part{n}.wav" for n in range(len(parts))]
+        sfx.generate([(text, raw, args.seed + n, args.clip_seconds if kind == "ambience" else SFX_ONE_SHOT_SECONDS)
+                      for n, ((_, _, kind, text, _), raw) in enumerate(zip(parts, raws))])
+        for scene, phase, plan in todo:
+            inputs, graph, count = [], [], 0              # `inputs` is ffmpeg's "-i path" pairs; `count` the tracks in them
+            for n, ((sc, ph, kind, text, at), raw) in enumerate(zip(parts, raws)):
+                if sc is not scene or ph != phase:
+                    continue
+                if kind == "ambience":
+                    shape = (f"afade=t=in:d={SFX_FADE_OUT:g},afade=t=out:st={max(args.clip_seconds - SFX_FADE_OUT, 0):g}:"
+                             f"d={SFX_FADE_OUT:g},volume={SFX_AMBIENCE_VOLUME:g},apad")
+                else:
+                    analysis = Path(tmp) / f"part{n}.s16.wav"
+                    run_ffmpeg(["-i", raw, "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", analysis], expect=analysis,
+                               label="sfx onset")
+                    onset = sound_start(analysis)
+                    if onset is None:
+                        print(f"Left out {scene['id']} {phase}: the sound model made silence for \"{text}\"")
+                        continue
+                    length, ms = SFX_ONE_SHOT_SECONDS - onset, round(at * 1000)    # the sound itself, from where it starts
+                    shape = (f"atrim=start={onset:.3f},asetpts=PTS-STARTPTS,afade=t=in:d={SFX_FADE_IN:g},"
+                             f"afade=t=out:st={max(length - SFX_FADE_OUT, 0):.3f}:d={SFX_FADE_OUT:g},adelay={ms}|{ms},apad")
+                graph.append(f"[{count}:a]{shape}[c{count}]")
+                inputs += ["-i", raw]
+                count += 1
+            if not count:
+                continue
             target = sfx_path(out, scene["id"], phase)
             target.parent.mkdir(parents=True, exist_ok=True)
-            fade_out = max(args.clip_seconds - SFX_FADE_OUT, 0)
-            if at is None:
-                # exactly one timeline slot long: pad a short take with silence, cut a long one
-                shape = f"afade=t=in:d={SFX_FADE_IN:g},afade=t=out:st={fade_out:g}:d={SFX_FADE_OUT:g},apad"
-            else:
-                analysis = Path(tmp) / f"{scene['id']}_{phase}.s16.wav"
-                run_ffmpeg(["-i", raw, "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", analysis], expect=analysis,
-                           label="sfx onset")
-                onset = sound_start(analysis)
-                if onset is None:
-                    print(f"Left out {scene['id']} {phase}: the sound model made silence")
-                    continue
-                length = SFX_ONE_SHOT_SECONDS - onset                  # the sound itself, from where it starts
-                ms = round(at * 1000)
-                shape = (f"atrim=start={onset:.3f},asetpts=PTS-STARTPTS,afade=t=in:d={SFX_FADE_IN:g},"
-                         f"afade=t=out:st={max(length - SFX_FADE_OUT, 0):.3f}:d={SFX_FADE_OUT:g},adelay={ms}|{ms},apad,"
-                         f"afade=t=out:st={fade_out:g}:d={SFX_FADE_OUT:g}")
-            run_ffmpeg(["-i", raw, "-af", shape, "-t", f"{args.clip_seconds:g}", "-ar", "44100", target], expect=target,
-                       label="sfx fit")
-            print(f"Saved {target}" + ("" if at is None else f" (starts at {at:.2f} s)"), flush=True)
+            mix = "".join(f"[c{i}]" for i in range(count))
+            graph.append(f"{mix}amix=inputs={count}:normalize=0:duration=longest,"
+                         f"afade=t=out:st={max(args.clip_seconds - SFX_FADE_OUT, 0):g}:d={SFX_FADE_OUT:g}[mixed]")
+            run_ffmpeg([*inputs, "-filter_complex", ";".join(graph), "-map", "[mixed]", "-t", f"{args.clip_seconds:g}",
+                        "-ar", "44100", target], expect=target, label="sfx mix")
+            print(f"Saved {target}", flush=True)
 
 
 def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
