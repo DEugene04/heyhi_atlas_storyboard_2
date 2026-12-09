@@ -153,6 +153,50 @@ scp -r "${hostName}:$project/inputs/three_frame_demo/clips" "$run/"
 
 For a different GPU placement, use `--backend` and `--max-vram`. The defaults mirror the working FL2VA Q4 setup from the earlier case 1 render. `--seconds` defaults to 5 per half-scene and `--steps` to 4. GPU calls only happen with `--execute`. If a rendered clip looks wrong, remove **only that WebM** on the server and rerun the same scene. Keep the approved PNGs.
 
+## 4c. Sound effects (optional, on the GPU box)
+
+H3's own sound never reaches the final video: the `voice` stage converts it to speech only (noise removal on), and `assemble` joins video only. So effects are a separate track, one short sound per half-scene, made from text with Stable Audio Open on the GPU.
+
+**Writing the prompts.** Each scene may carry `sfx_a` and `sfx_b` (the first and second clip). Empty means silence, which is often right. In the UI, the **Sound effects** button (also part of *Generate everything*) asks the Director for them (`POST /frame-slice/ai/sfx`). The Director writes them for the video, not generically:
+
+| It looks at | What changes |
+| --- | --- |
+| `look: illustrated` | Cartoon sound design: bubbly pops, springy boings, slide-whistle swooshes, sparkles. Never realistic foley. |
+| `look: realistic` | Natural recorded foley and room sound: real materials in real spaces. Cartoon sounds are rejected and sent back. |
+| `look: slides` | Sparse, quiet interface sounds that punctuate what appears: a click, a whoosh, a tick, a chime. No ambience. |
+| the brief and audience | A serious subject (security, safety, health, money, compliance) gets restrained, low sounds and fewer of them, even in a cartoon look. |
+| each shot's `kind` | `speaking`: only quiet room tone or nothing, never anything that competes with speech. `action`: the sound of the action, landing with it. `visual`: the sound of the thing shown. |
+
+Every prompt is 3 to 18 words describing only what is heard. Prompts that mention speech, singing or music are sent back, because the model would put them in.
+
+**When each effect plays.** An effect is one of two kinds, and the Director says which:
+
+- **Ambience** (a room hum, rain) has no `sfx_<half>_moment`. It is made as long as the clip and plays from the clip's start.
+- **A one-off** (a bulb lighting, a coin landing) has a `sfx_<half>_moment`: one visible instant in a few words ("the bulb lights up"). It is made about 2 s long and starts where that moment happens in the rendered clip.
+
+The time comes from `sfx_<half>_at` if you set it (seconds into the clip; the UI has a field), otherwise from the OpenAI vision model: the stage samples the rendered clip at 4 frames a second and asks twice, on frames 0.125 s apart. The time is only used when both looks find the moment, neither is low confidence, and they agree within 0.35 s. **If no time is found with confidence, the effect is left out: it is not generated and not placed.** No sound is better than a sound at the wrong time. A moment within 0.5 s of the clip's end is left out too. The answer is saved in `sfx/<scene>_<half>.cue.json` and not searched again unless the moment is reworded or the sounds are made again with *replace*. The status shows how many were left out (`sfx_left_out`).
+
+Finding times needs the clips rendered first and an OpenAI key (`HEYHI_OPENAI_API_KEY`); the model is `ATLAS_SFX_CUE_MODEL`, else `ATLAS_FRAME_SLICE_LLM`, else `gpt-5.5`. It costs a few cents per moment. The sound itself is lined up to the moment by listening for where it starts in the take, since the sound model never starts a click at exactly 0 s. How accurate the vision model is on real clips has not been measured: check the times in the log and the cue files on a first run, and set `sfx_<half>_at` by hand where one is wrong.
+
+**Making the sounds.**
+
+```bash
+python bench/h3_three_frame_pipeline.py sfx --manifest <manifest> --output-dir <run> --execute
+```
+
+Without `--execute` it only lists the prompts. It writes `sfx/<scene>_<half>.wav`, exactly `--clip-seconds` long with a short fade at each end (a one-off is silence until its time), skips files that exist, and makes one batch in one model load. A second GPU is not needed: pin one with `CUDA_VISIBLE_DEVICES`. Measured on an RTX PRO 5000: about 2 s for a 5 s effect at the default 50 steps (`--sfx-steps`); 100 steps sounded the same.
+
+The model needs torch and diffusers, which the Atlas environment does not have, so the stage runs it in a worker process:
+
+| Environment variable | Meaning |
+| --- | --- |
+| `STABLE_AUDIO_OPEN_DIR` | the model folder in diffusers layout, default `/srv/models/stable-audio-open` |
+| `STABLE_AUDIO_OPEN_PYTHON` | a Python with torch, diffusers, transformers 4.46.3, diffusers 0.32.2 and soundfile, default the app's own Python |
+
+The model is gated: accept its licence on Hugging Face (`stabilityai/stable-audio-open-1.0`) and `hf download` it. It is under the Stability AI Community License, free below US$1M yearly revenue.
+
+**In the cut.** `assemble --sfx-volume 0.35` (the UI has a field) places each effect file at its clip's start (a one-off's file already holds its delay), under the speech. While anyone speaks the effects are pushed down by a compressor keyed on the speech, then come back up. The effects need no speech to exist: music may ride on effects alone.
+
 ## 5. Assemble locally
 
 Install FFmpeg so `ffmpeg` is available in the terminal. Preview assembly:
@@ -173,7 +217,7 @@ To add an existing full-length narration and background music in postproduction:
 python bench/h3_three_frame_pipeline.py assemble --manifest bench/examples/h3_three_frame_example.json --voice path/to/narration.mp3 --music path/to/music.mp3 --music-volume 0.10 --execute
 ```
 
-The assembly step drops MiniMax-generated audio and uses the supplied narration. It trims each half-scene to `--clip-seconds 5` by default and makes simple cuts at the shared middle frame. If the narration or music changes after an assembly, move the existing `final/video.mp4` aside before rerunning; the script protects an existing final file. Add exact titles and subtitles in a later edit, as in the case 1 demo, so the video model never has to render readable text.
+The assembly step drops MiniMax-generated audio and uses the supplied narration (and the sound effects, if made). It trims each half-scene to `--clip-seconds 5` by default and makes simple cuts at the shared middle frame. If the narration or music changes after an assembly, move the existing `final/video.mp4` aside before rerunning; the script protects an existing final file. Add exact titles and subtitles in a later edit, as in the case 1 demo, so the video model never has to render readable text.
 
 ## Practical checks
 

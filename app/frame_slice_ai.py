@@ -1140,13 +1140,17 @@ def write_lines(body: LinesIn) -> dict:
 # tone of the brief and what the shot is, rather than one generic "swoosh" for every video.
 SFX_MIN_WORDS, SFX_MAX_WORDS = 3, 18
 # the model would put these in the sound: speech, singing and music are made separately
-SFX_NOT_SOUND = re.compile(r"\b(music\w*|songs?|melod\w*|sing\w*|lyrics?|voices?|speech|speak\w*|talk\w*|narrat\w*|"
-                           r"dialogue|words?|say\w*)\b", re.I)
+SFX_NOT_SOUND = re.compile(r"\b(music\w*|songs?|melod\w*|sing(?:s|ing|ers?)?|lyrics?|voices?|speech|speak\w*|talk\w*|"
+                           r"narrat\w*|dialogue|words?|say\w*)\b", re.I)    # not "single": a single click is a sound
+# a moment the finished video cannot find in a frame
+SFX_VAGUE_MOMENT = re.compile(r"^(the |a )?(whole |entire )?(scene|shot|clip|video|action|animation|half|picture|slide|frame)s?$"
+                              r"|\b(something|anything|everything|stuff|things?)\b", re.I)
+SFX_MOMENT_WORDS = (2, 12)
 # a photographic video must not get cartoon sound design
 SFX_CARTOON_ONLY = re.compile(r"\b(cartoon\w*|boing\w*|slide whistle|sparkl\w*|comical|zany|playful)\b", re.I)
 
 SFX_SYSTEM = """You write the sound effects of a short explainer video: one prompt for each half of every shot. A prompt goes
-to a text-to-sound-effect model that makes a [[CLIP]] second sound from it. The speech, the narration and the music are made
+to a text-to-sound-effect model. A half is [[CLIP]] seconds long. The speech, the narration and the music are made
 separately, so you write only effects and room sound, never anything spoken or sung.
 
 What a good prompt is:
@@ -1158,7 +1162,13 @@ What a good prompt is:
 - Fit the half. first_half_shows and second_half_shows say what is on screen in each half; the sound lands with that
   action. When nothing on screen would make a sound, or a sound would only get in the way, return an empty string: silence
   is a real choice and often the better one. Do not fill every half, and never fill one just to fill it.
-- A sound lasts [[CLIP]] seconds or less; a sudden one ("a single pop") is fine inside a longer clip.
+- Two kinds of sound, and every sound is one of them.
+  A ONE-OFF goes with something that visibly happens at one instant (a bulb lighting, a coin landing, a door opening).
+  Write it as one short, sudden sound of about two seconds, and in "moment" say in a few words what the viewer sees at
+  that instant ("the bulb lights up"). The finished video places the sound where that instant happens in the rendered
+  clip, so the moment must be something visible in a single frame. Never a vague moment ("the scene", "the action").
+  AMBIENCE goes with the whole half (a room hum, rain, a crowd): write a steady sound and leave "moment" empty.
+  If you cannot name one visible instant for a sound, make it ambience or leave it silent.
 
 Match the video, in this order.
 1. The look decides the whole style of sound.
@@ -1169,8 +1179,9 @@ Match the video, in this order.
 3. Then the kind of each shot.
 [[KIND]]
 
-Return one entry per shot, in the same order, with the same ids: {"shots": [{"id", "first", "second"}]}. "first" is the
-sound of the first half and "second" of the second half."""
+Return one entry per shot, in the same order, with the same ids:
+{"shots": [{"id", "first", "first_moment", "second", "second_moment"}]}. "first" is the sound of the first half and
+"second" of the second half; "first_moment" and "second_moment" are the visible instants of one-offs, or empty."""
 
 SFX_LOOK_RULES = {
     "illustrated": """   The pictures are flat cartoon illustrations, so the sound is cartoon sound design: light, stylised, a little
@@ -1200,17 +1211,20 @@ SFX_SLIDES_KIND = """   In a presentation the presenter speaks in every shot, so
 
 SFX_EXAMPLE = {
     "illustrated": [
-        {"id": "example1", "first": "a bubbly cartoon pop with a light sparkle",
-         "second": "a springy playful boing, then a soft quick swoosh"},
-        {"id": "example2", "first": "", "second": "a soft rubbery thud"}],
+        {"id": "example1", "first": "a bubbly cartoon pop with a light sparkle", "first_moment": "the star bursts out of the box",
+         "second": "a soft playful hum of a busy little town", "second_moment": ""},
+        {"id": "example2", "first": "", "first_moment": "", "second": "a springy playful boing",
+         "second_moment": "the ball bounces off the shelf"}],
     "realistic": [
-        {"id": "example1", "first": "a heavy wooden door creaking slowly open in a quiet hallway",
-         "second": "soft footsteps on a carpeted floor, then a gentle door latch click"},
-        {"id": "example2", "first": "", "second": "a quiet office hum with a single keyboard click"}],
+        {"id": "example1", "first": "a heavy wooden door creaking open in a quiet hallway",
+         "first_moment": "the door swings open", "second": "a quiet office hum with distant keyboard clicks",
+         "second_moment": ""},
+        {"id": "example2", "first": "", "first_moment": "", "second": "a single glass jar landing on a wooden table",
+         "second_moment": "the jar lands on the table"}],
     "slides": [
-        {"id": "example1", "first": "a soft click, then a gentle whoosh as the title slides in",
-         "second": "a light pop as the highlight circle appears"},
-        {"id": "example2", "first": "", "second": "a quiet rising tone, then a soft chime"}],
+        {"id": "example1", "first": "a soft click", "first_moment": "the title appears on the slide",
+         "second": "a light pop", "second_moment": "the highlight circle appears around the number"},
+        {"id": "example2", "first": "", "first_moment": "", "second": "a soft chime", "second_moment": "the key point is revealed"}],
 }
 
 
@@ -1227,14 +1241,22 @@ def _sfx_system(look: str, kinds: set[str], seconds: int = h3.DEFAULT_CLIP_SECON
 
 
 def _sfx_schema() -> dict:
-    return _obj(shots=_arr(_obj(id=_STR, first=_STR, second=_STR)))
+    return _obj(shots=_arr(_obj(id=_STR, first=_STR, first_moment=_STR, second=_STR, second_moment=_STR)))
 
 
 def _sfx_problems(look: str, got: list[dict]) -> list[str]:
     problems = []
     for g in got:
         for k in ("first", "second"):
-            effect = g[k].strip()
+            effect, moment = g[k].strip(), g[f"{k}_moment"].strip()
+            if moment and not effect:
+                problems.append(f"{g['id']} {k} has a moment (\"{moment}\") but no sound: give the sound or empty the moment")
+            if moment:
+                words = len(moment.split())
+                if not SFX_MOMENT_WORDS[0] <= words <= SFX_MOMENT_WORDS[1] or SFX_VAGUE_MOMENT.match(moment):
+                    problems.append(f"{g['id']} {k}_moment \"{moment}\" is not one visible instant of "
+                                    f"{SFX_MOMENT_WORDS[0]} to {SFX_MOMENT_WORDS[1]} words (\"the bulb lights up\"): "
+                                    f"name the instant, or make the sound ambience with an empty moment")
             if not effect:
                 continue
             words = len(effect.split())
@@ -1268,7 +1290,8 @@ def write_sfx(body: SfxIn) -> dict:
         problems = _require_ids(got, ids, "shots") or _sfx_problems(body.look, got)
         if problems:
             raise ValueError("\n".join(problems))
-        return {"scenes": [{"id": g["id"], "sfx_a": g["first"].strip(), "sfx_b": g["second"].strip()} for g in got]}
+        return {"scenes": [{"id": g["id"], "sfx_a": g["first"].strip(), "sfx_a_moment": g["first_moment"].strip(),
+                            "sfx_b": g["second"].strip(), "sfx_b_moment": g["second_moment"].strip()} for g in got]}
 
     return _generate(_sfx_system(body.look, {s.kind for s in body.shots}, body.clip_seconds), user, "sfx",
                      _sfx_schema(), check)

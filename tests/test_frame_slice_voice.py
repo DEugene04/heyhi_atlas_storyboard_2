@@ -279,7 +279,8 @@ def test_assemble_places_narration_at_its_clips_start(tmp_path, capsys):
             h3.clip_path(tmp_path, sc["id"], phase).write_bytes(b"x")
     h3.narration_path(tmp_path, "scene1_shot2", "b").parent.mkdir(parents=True, exist_ok=True)
     h3.narration_path(tmp_path, "scene1_shot2", "b").write_bytes(b"w")
-    h3.assemble_video(Namespace(execute=False, seconds=5.0, clip_seconds=5.0, voice=None, music=None, music_volume=0.1), d, tmp_path)
+    h3.assemble_video(Namespace(execute=False, seconds=5.0, clip_seconds=5.0, voice=None, music=None, music_volume=0.1,
+                                sfx_volume=0.35), d, tmp_path)
     out = capsys.readouterr().out
     assert "adelay=15000|15000" in out and "adelay=10000" not in out       # clip index 3 = 15 s
 
@@ -293,7 +294,8 @@ def _assemble(tmp_path, capsys, data, voices=(), **kw):
     for sid, phase in voices:
         h3.voice_path(tmp_path, sid, phase).parent.mkdir(parents=True, exist_ok=True)
         h3.voice_path(tmp_path, sid, phase).write_bytes(b"w")
-    args = Namespace(**{**dict(execute=False, seconds=5.0, clip_seconds=5.0, voice=None, music=None, music_volume=0.1), **kw})
+    args = Namespace(**{**dict(execute=False, seconds=5.0, clip_seconds=5.0, voice=None, music=None, music_volume=0.1,
+                             sfx_volume=0.35), **kw})
     h3.assemble_video(args, data, tmp_path)
     return capsys.readouterr().out
 

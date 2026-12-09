@@ -244,6 +244,7 @@ async function aiStage(stage, d) {
     if (d.scenes.some(sc => !(sc.motion_a || "").trim() || !(sc.motion_b || "").trim()))
       throw new Error("Write the frame prompts first: the sound effects follow each half's motion.");
     merge(await post("/ai/sfx", { ...base, shots: aiShots(d) }));   // written for the look, the brief's tone and each shot's kind
+    d.scenes.forEach(sc => { delete sc.sfx_a_at; delete sc.sfx_b_at; });   // a time you gave belonged to the effect it replaced
   } else {
     // narrator_lines keeps the characters' lines (already inside lip-synced clips) and rewrites only the narrator's
     merge(await post("/ai/lines", { ...base, shots: aiShots(d), narrator_only: stage === "narrator_lines" }));
@@ -412,6 +413,9 @@ function sceneEditor(d, sc, i) {
   const field = (k, label, rows) => h("div", { class: `field${rows > 1 ? " span-2" : ""}` }, h("label", {}, label),
     rows > 1 ? h("textarea", { rows, oninput: e => { sc[k] = e.target.value; } }, sc[k] || "")
       : h("input", { value: sc[k] || "", oninput: e => { sc[k] = e.target.value; } }));
+  const secondsField = (k, label) => h("div", { class: "field" }, h("label", {}, label),
+    h("input", { type: "number", min: 0, max: clipSeconds(d), step: 0.05, value: sc[k] ?? "",
+      oninput: e => { const v = e.target.value; if (v === "") delete sc[k]; else sc[k] = Number(v); } }));
   return h("div", { class: "scene-edit" },
     h("header", {}, h("h4", {}, `${pair ? "Shot" : "Scene"} ${i + 1}`),
       h("button", { class: "button small danger", disabled: d.scenes.length < 2, onclick: () => { d.scenes.splice(i, 1); renderAll(); } }, "Remove")),
@@ -431,7 +435,11 @@ function sceneEditor(d, sc, i) {
       field("line_a", "Line, first half (spoken over start → middle)", 2),
       field("line_b", "Line, second half (spoken over middle → end)", 2),
       field("sfx_a", "Sound effect, first half (a prompt for the sound model; empty = silence)", 2),
+      field("sfx_a_moment", "…goes with this visible moment (empty = ambience for the whole half). It is placed where the moment happens in the clip, and left out if that time is not found", 1),
+      secondsField("sfx_a_at", "…or: the second in the clip where it plays (overrides the search)"),
       field("sfx_b", "Sound effect, second half (empty = silence)", 2),
+      field("sfx_b_moment", "…goes with this visible moment (empty = ambience)", 1),
+      secondsField("sfx_b_at", "…or: the second in the clip where it plays"),
       h("div", { class: "field span-2" },
         h("label", { class: "muted" }, h("input", { type: "checkbox", checked: pair, style: "width:auto;margin-right:8px",
           onchange: e => { if (e.target.checked) { sc.shape = "pair"; sc.upload = ["start", "end"]; } else { delete sc.shape; } renderAll(); } }),
@@ -452,7 +460,7 @@ function cleanDraft() {
     if (!sc.upload || !sc.upload.length) delete sc.upload;
     if (sc.shape === "pair") for (const k of ["middle", "motion_a", "motion_b", "video_prompt_b"]) delete sc[k];
     else delete sc.shape;
-    for (const k of ["title", "start", "middle", "end", "motion_a", "motion_b", "beat", "line_a", "line_b", "sfx_a", "sfx_b"]) if (sc[k] === "") delete sc[k];
+    for (const k of ["title", "start", "middle", "end", "motion_a", "motion_b", "beat", "line_a", "line_b", "sfx_a", "sfx_b", "sfx_a_moment", "sfx_b_moment"]) if (sc[k] === "") delete sc[k];
     if (sc.kind === "action") delete sc.kind;           // the default
     if (!sc.voice || sc.voice === "narrator") delete sc.voice;
   });
@@ -670,15 +678,23 @@ function stage4() {
     const redo = execute && $("#aRedoSfx")?.checked;
     if (execute && !await confirmAction(redo
       ? `Make all ${s.sfx_total} sound effect(s) again?\nThey are made on this machine's GPU (free). The current ones are replaced; run Assemble afterwards.`
-      : `Make ${s.sfx_total - s.sfx_done} sound effect(s) on this machine's GPU?\nEffects that already exist are kept.`, "Make effects")) return;
+      : `Make ${s.sfx_total - s.sfx_done} sound effect(s) on this machine's GPU?\nEffects that already exist are kept.`
+        + (searchCount ? `\n${searchCount} belong to a moment: the rendered clips are searched for its time with the OpenAI vision model (a few cents each). An effect whose time is not found is left out.` : ""), "Make effects")) return;
     return run(execute ? "Generating sound effects" : "Planning sound effects", "One effect per half-scene…", async () => {
       const out = await post(`/projects/${state.id}/sfx`, { execute, replace: redo });
       state.log = out.log; state.bust = Date.now();
     });
   };
+  const cueText = c => ({ manual: `at ${c.at?.toFixed(2)} s (set by you)`, found: `at ${c.at?.toFixed(2)} s (found)`,
+    none: "left out: no time found", unsearched: "time not searched yet" }[c.state]);
+  const cueRows = (s.scenes || []).flatMap((sc, i) => Object.entries(sc.sfx_cues || {}).map(([half, c]) =>
+    h("li", { class: c.state === "none" ? "warn" : "" }, `Shot ${i + 1}, half ${half.toUpperCase()}: ${cueText(c)}`)));
   const sfxPanel = s.sfx_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Sound effects"),
     h("p", { class: "muted" }, "One short effect for each half-scene that has a sound effect prompt (written by the AI for this video's look, or by you in step 1), made with Stable Audio Open on this machine's GPU. They are laid under the speech at the start of their clip and pushed down while anyone speaks. H3's own sound is never used for effects."),
-    h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Sound effects generated"), h("strong", {}, `${s.sfx_done} / ${s.sfx_total}`))),
+    h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Sound effects generated"), h("strong", {}, `${s.sfx_done} / ${s.sfx_total}`)),
+      s.sfx_left_out > 0 && h("div", {}, h("span", {}, "Left out: no time found for their moment"), h("strong", {}, String(s.sfx_left_out)))),
+    h("p", { class: "muted" }, "An effect that belongs to a visible moment is placed where that moment happens in its rendered clip. Finding it asks the OpenAI vision model twice per moment (a few cents) and needs the clips rendered first; the time is only used when both looks agree. If it is not found, the effect is left out rather than placed at the wrong time. You can set the second yourself in step 1."),
+    cueRows.length > 0 && h("ul", { class: "muted" }, ...cueRows),
     h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free and loads nothing. Generating runs on the GPU, a few seconds per effect."),
       h("div", { class: "actions" },
         h("button", { class: "button secondary", disabled: state.working, onclick: () => doSfx(false) }, "Preview plan"),
@@ -686,6 +702,7 @@ function stage4() {
           h("input", { type: "checkbox", id: "aRedoSfx", style: "width:auto" }), "Make every effect again"),
         h("button", { class: "button primary", disabled: state.working || !state.caps.sfx_model || !state.caps.ffmpeg,
           title: state.caps.sfx_model ? "" : "Stable Audio Open is not installed on this machine", onclick: () => doSfx(true) }, "Generate sound effects"))));
+  const searchCount = (s.scenes || []).reduce((n, sc) => n + Object.values(sc.sfx_cues || {}).filter(c => c.state === "unsearched").length, 0);
   const narrationPanel = s.narration_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Narration"),
     h("p", { class: "muted" }, "The narrator reads line A and line B of every shot where no character speaks on screen, in the narrator voice chosen in step 1: lively and at a natural pace. Each line starts half a second into its clip and is sped up slightly only if it runs long."),
     h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Narrated lines generated"), h("strong", {}, `${s.narration_done} / ${s.narration_total}`))),

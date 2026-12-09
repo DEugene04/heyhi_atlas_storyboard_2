@@ -535,3 +535,105 @@ def test_lines_are_held_to_the_shorter_budget_of_a_shorter_clip(api):
     # the same nine words are fine in the default 5 s clip
     use({"shots": [{"id": "scene1_shot1", "first": nine, "second": "Starting early gives your money much more time to grow."}]})
     assert c.post("/frame-slice/ai/lines", json={**body, "clip_seconds": 5}).status_code == 200
+
+
+# ------------------------------------------------------------------ sound effects
+def _sfx_shots(*kinds):
+    return [{"id": f"scene1_shot{i}", "title": f"T{i}", "beat": f"Idea {i}", "kind": kind, "voice": "narrator",
+             "motion_a": f"A coin drops {i}.", "motion_b": f"The jar fills {i}."} for i, kind in enumerate(kinds, 1)]
+
+
+def _sfx_answer(*halves):
+    """Each shot is (first, second) with no moments (ambience), or (first, first_moment, second, second_moment)."""
+    rows = [h if len(h) == 4 else (h[0], "", h[1], "") for h in halves]
+    return {"shots": [{"id": f"scene1_shot{i}", "first": a, "first_moment": am, "second": b, "second_moment": bm}
+                      for i, (a, am, b, bm) in enumerate(rows, 1)]}
+
+
+def test_sfx_returns_the_prompts_per_half_ready_to_merge(api):
+    c, use = api
+    use(_sfx_answer(("a single coin dropping into a glass jar", "the coin lands in the jar", "", ""),
+                    ("", "a soft wooden creak slowly opening")))
+    r = c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "realistic", "shots": _sfx_shots("action", "visual")})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"scenes": [
+        {"id": "scene1_shot1", "sfx_a": "a single coin dropping into a glass jar", "sfx_a_moment": "the coin lands in the jar",
+         "sfx_b": "", "sfx_b_moment": ""},
+        {"id": "scene1_shot2", "sfx_a": "", "sfx_a_moment": "", "sfx_b": "a soft wooden creak slowly opening", "sfx_b_moment": ""}]}
+
+
+def test_a_moment_needs_a_sound_and_must_be_one_visible_instant(api):
+    c, use = api
+    good = ("a coin dropping into a jar", "the coin lands in the jar", "", "")
+    fake = use(_sfx_answer(("", "the coin lands in the jar", "", "")), _sfx_answer(good))
+    r = c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "realistic", "shots": _sfx_shots("action")})
+    assert r.status_code == 200 and r.json()["scenes"][0]["sfx_a_moment"] == "the coin lands in the jar"
+    assert "no sound" in fake.calls[1]["messages"][-1]["content"]
+    fake = use(_sfx_answer(("a coin dropping into a jar", "something happens", "", "")), _sfx_answer(good))
+    assert c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "realistic", "shots": _sfx_shots("action")}).status_code == 200
+    assert "visible instant" in fake.calls[1]["messages"][-1]["content"] or "one visible instant" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_each_look_gets_its_own_kind_of_sound_design(api):
+    c, use = api
+    sent = {}
+    for look, effect in [("illustrated", "a bubbly cartoon pop"), ("realistic", "paper sliding on a wooden desk")]:
+        fake = use(_sfx_answer((effect, "")))
+        assert c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": look, "shots": _sfx_shots("action")}).status_code == 200
+        sent[look] = fake.calls[0]["messages"][0]["content"]
+    assert "cartoon sound design" in sent["illustrated"] and "Never cartoon sounds" not in sent["illustrated"]
+    assert "Never cartoon sounds" in sent["realistic"] and "cartoon sound design" not in sent["realistic"]
+    fake = use(_sfx_answer(("a soft click, then a gentle whoosh", "")))
+    slides = {"look": "slides", "characters": [{"name": "Priya", "description": "a presenter"}]}
+    assert c.post("/frame-slice/ai/sfx", json={**BRIEF, **slides, "shots": _sfx_shots("speaking")}).status_code == 200
+    assert "interface sounds" in fake.calls[0]["messages"][0]["content"]
+
+
+def test_the_prompt_asks_for_the_briefs_tone_and_only_the_kinds_of_shot_the_video_has(api):
+    c, use = api
+    fake = use(_sfx_answer(("a soft room tone", "")))
+    c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "illustrated", "shots": _sfx_shots("speaking")})
+    system, user = fake.calls[0]["messages"][0]["content"], fake.calls[0]["messages"][1]["content"]
+    assert "A serious subject" in system and "no comic sounds" in system        # tone beats look
+    assert "speaking: a character is talking" in system and "action: something visibly happens" not in system
+    assert "compound interest" in user and "A coin drops 1." in user and "The jar fills 1." in user   # brief and motions
+    assert "5 seconds" in system
+
+
+def test_effects_that_name_speech_or_music_are_sent_back_with_the_reason(api):
+    c, use = api
+    fake = use(_sfx_answer(("soft background music with a coin dropping", "")),
+               _sfx_answer(("a single coin dropping into a glass jar", "")))
+    r = c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "realistic", "shots": _sfx_shots("action")})
+    assert r.status_code == 200 and r.json()["scenes"][0]["sfx_a"].startswith("a single coin")
+    assert "music" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_a_cartoon_sound_in_a_photographic_video_is_sent_back(api):
+    c, use = api
+    fake = use(_sfx_answer(("a springy boing as the jar lands", "")), _sfx_answer(("a heavy glass jar landing on wood", "")))
+    r = c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "realistic", "shots": _sfx_shots("action")})
+    assert r.status_code == 200 and "boing" in fake.calls[1]["messages"][-1]["content"]
+    use(_sfx_answer(("a springy boing as the jar lands", "")))                        # the same words are fine in a cartoon
+    assert c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "illustrated", "shots": _sfx_shots("action")}).status_code == 200
+
+
+def test_sfx_length_and_all_silent_answers_are_refused(api):
+    c, use = api
+    fake = use(_sfx_answer(("pop", ""), ("", "")), _sfx_answer(("", "a pop of a cork"), ("", "")))
+    r = c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "illustrated", "shots": _sfx_shots("action", "action")})
+    assert r.status_code == 200
+    assert "needs 3 to 18" in fake.calls[1]["messages"][-1]["content"]
+    use(_sfx_answer(("", "")), _sfx_answer(("", "")))
+    r = c.post("/frame-slice/ai/sfx", json={**BRIEF, "look": "illustrated", "shots": _sfx_shots("action")})
+    assert r.status_code == 502 and "every half is empty" in r.text
+
+
+def test_sfx_needs_every_shot_in_order_and_the_motion_text_first(api):
+    c, use = api
+    shots = _sfx_shots("action", "action")
+    shots[1]["motion_b"] = ""
+    assert c.post("/frame-slice/ai/sfx", json={**BRIEF, "shots": shots}).status_code == 422
+    fake = use(_sfx_answer(("a soft click", "")), _sfx_answer(("a soft click", "")))
+    r = c.post("/frame-slice/ai/sfx", json={**BRIEF, "shots": _sfx_shots("action", "action")})
+    assert r.status_code == 502 and "exactly these ids" in fake.calls[1]["messages"][-1]["content"]
