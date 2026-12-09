@@ -450,3 +450,39 @@ def test_the_first_slide_is_made_first_and_its_bubble_is_pasted_on_the_others(tm
     assert not any("photograph" in c[1] for c in opening[1:])
     assert sorted(pasted) == [("scene1_shot1_start.png", "scene2_shot1_start.png"),
                               ("scene1_shot1_start.png", "scene3_shot1_start.png")]
+
+
+# ------------------------------------------------------------------ one clip length for the whole project
+def test_the_manifest_carries_the_clip_length_and_rejects_nonsense(tmp_path):
+    assert h3.clip_seconds(_manifest(tmp_path, _data())) == 5               # no value: the default
+    assert h3.clip_seconds(_manifest(tmp_path, _data(clip_seconds=4))) == 4
+    for bad in (3, 11, 4.5, "5", True):
+        with pytest.raises(ValueError, match="clip_seconds"):
+            _manifest(tmp_path, _data(clip_seconds=bad))
+
+
+def test_the_stages_take_their_clip_length_from_the_project_not_from_the_request(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(h3, "render_video", lambda args, data, scenes, out: seen.update(render=(args.seconds, args.clip_seconds)))
+    monkeypatch.setattr(h3, "narrate_clips", lambda args, data, scenes, out: seen.update(narrate=(args.seconds, args.clip_seconds)))
+    for length in (4, 7):
+        manifest = tmp_path / "m.json"
+        manifest.write_text(json.dumps(_data(clip_seconds=length)))
+        for stage in ("render", "narrate"):
+            assert h3.main([stage, "--manifest", str(manifest), "--output-dir", str(tmp_path)]) == 0
+            assert seen[stage] == (length, length)
+    manifest.write_text(json.dumps(_data()))
+    h3.main(["render", "--manifest", str(manifest), "--output-dir", str(tmp_path)])
+    assert seen["render"] == (5, 5)
+    h3.main(["render", "--manifest", str(manifest), "--output-dir", str(tmp_path), "--seconds", "6", "--clip-seconds", "4"])
+    assert seen["render"] == (6, 4)                                          # an explicit command-line value still wins
+
+
+def test_the_clip_length_is_saved_with_the_project_and_defaults_to_five(client):
+    pid = client.post("/frame-slice/projects", json=_project(clip_seconds=4)).json()["project_id"]
+    assert client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["clip_seconds"] == 4
+    other = client.post("/frame-slice/projects", json=_project()).json()["project_id"]
+    assert client.get(f"/frame-slice/projects/{other}").json()["manifest"]["clip_seconds"] == 5
+    assert client.post("/frame-slice/projects", json=_project(clip_seconds=3)).status_code == 422
+    assert client.put(f"/frame-slice/projects/{pid}", json=_project(clip_seconds=6)).json()["manifest"]["clip_seconds"] == 6
+    assert client.get("/frame-slice/defaults").json()["script_defaults"]["clip_seconds"] == 5

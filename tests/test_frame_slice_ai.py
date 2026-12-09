@@ -70,7 +70,7 @@ def test_script_builds_ids_and_titles_from_chapters(api):
     assert r.json()["cast"] == CAST
     req = fake.calls[0]
     assert req["response_format"]["json_schema"]["strict"] is True
-    assert "6 shots, 60 seconds" in req["messages"][1]["content"] and "compound interest" in req["messages"][1]["content"]
+    assert "6 shots of 10 seconds, 60 seconds in total" in req["messages"][1]["content"] and "compound interest" in req["messages"][1]["content"]
 
 
 def test_wrong_shape_is_sent_back_once_then_accepted(api):
@@ -484,3 +484,54 @@ def test_recorded_character_lines_are_part_of_the_order_but_are_never_blamed(api
     fake = use({"shots": [{"id": "scene1_shot1", "first": narrator, "second": OTHER}]})
     r = c.post("/frame-slice/ai/lines", json={**BRIEF, "format": "presenter", "narrator_only": True, "shots": shots})
     assert r.status_code == 200 and len(fake.calls) == 1
+
+
+# ------------------------------------------------------------------ the clip length is the user's to set
+def test_line_budgets_follow_the_clip_length_and_keep_the_five_second_numbers():
+    five = ai._budget(5)
+    assert (five.char_min, five.char_max, five.char_ask) == (7, 10, "8 to 10")
+    assert (five.narr_min, five.narr_max, five.narr_ask) == (8, 11, "9 to 11")
+    four = ai._budget(4)
+    assert (four.char_max, four.narr_max) == (8, 8) and four.char_ask == "6 to 8"
+    assert ai._budget(8).char_max > ai._budget(6).char_max > five.char_max > four.char_max
+
+
+def test_every_prompt_states_the_projects_clip_length_not_a_fixed_five():
+    for look in ("illustrated", "realistic", "slides"):
+        for system in (ai._script_system(look, "narrated", False, 4), ai._frames_system(look, False, 4),
+                       ai._lines_system(look, 4)):
+            assert "[[" not in system and "10 seconds" not in system
+    assert "Every shot is 8 seconds" in ai._script_system("illustrated", "narrated", False, 4)
+    assert "one spoken line per 4 seconds" in ai._script_system("illustrated", "narrated", False, 4)
+    assert "each 4 seconds" in ai._frames_system("illustrated", False, 4)
+    lines = ai._lines_system("illustrated", 4)
+    assert "NARRATOR line is 6 to 8 words" in lines and "NEVER more than 8" in lines
+    assert "Each shot is 8 seconds" in lines and "over the\nfirst 4 seconds" in lines
+    assert "Each shot is 10 seconds" in ai._lines_system("illustrated")        # the default is unchanged
+
+
+def test_the_script_is_planned_in_shots_of_the_chosen_length(api):
+    c, use = api
+    fake = use(_chapters(2, 3))
+    r = c.post("/frame-slice/ai/script", json={**BRIEF, "scenes": 2, "shots_per_scene": 3, "clip_seconds": 4})
+    assert r.status_code == 200, r.text
+    assert "6 shots of 8 seconds, 48 seconds in total" in fake.calls[0]["messages"][1]["content"]
+    for bad in (3, 11, 4.5):
+        assert c.post("/frame-slice/ai/script", json={**BRIEF, "clip_seconds": bad}).status_code == 422
+
+
+def test_lines_are_held_to_the_shorter_budget_of_a_shorter_clip(api):
+    c, use = api
+    nine = "Early savings have more years to grow, so wait."                  # 9 words: fine at 5 s, too long at 4 s
+    six = "Early savings simply have more time to grow."                       # 8 words
+    short = "Starting early gives your money more time."                       # 7 words
+    fake = use({"shots": [{"id": "scene1_shot1", "first": nine, "second": short}]},
+               {"shots": [{"id": "scene1_shot1", "first": six, "second": short}]})
+    body = {**BRIEF, "clip_seconds": 4, "shots": [_shot(1, motion_a="a", motion_b="b")]}
+    r = c.post("/frame-slice/ai/lines", json=body)
+    assert r.status_code == 200 and r.json()["scenes"][0]["line_a"] == six
+    assert "first has 9 words, needs 6 to 8" in fake.calls[1]["messages"][-1]["content"]
+    assert "NARRATOR line is 6 to 8 words" in fake.calls[0]["messages"][0]["content"]
+    # the same nine words are fine in the default 5 s clip
+    use({"shots": [{"id": "scene1_shot1", "first": nine, "second": "Starting early gives your money much more time to grow."}]})
+    assert c.post("/frame-slice/ai/lines", json={**body, "clip_seconds": 5}).status_code == 200

@@ -20,7 +20,8 @@ defaults to a free preview that returns the plan the script prints.
     POST /frame-slice/projects/{id}/voice       stage 'voice'    (ElevenLabs speech-to-speech on the speaking clips, with execute)
     GET  /frame-slice/voices                    the ElevenLabs voices to choose a character's voice from
     POST /frame-slice/projects/{id}/narrate     stage 'narrate'   (ElevenLabs text-to-speech: the narrator's lines, with execute)
-    POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, character voices + optional narration + music)
+    POST /frame-slice/projects/{id}/sfx         stage 'sfx'      (Stable Audio Open on this machine's GPU: one sound effect per half-scene that has a prompt)
+    POST /frame-slice/projects/{id}/assemble    stage 'assemble' (ffmpeg, character voices + optional narration + sound effects + music)
     GET  /frame-slice/files/{id}/{path}         generated PNG / WebM / MP4
 
 As everywhere in the API: 409 wrong order or busy, 422 bad input, 503 this
@@ -43,6 +44,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from app.clients import sfx_stable_audio_client
 from app.paths import REPO_ROOT
 from app.utils.io_utils import atomic_write_text
 from bench import h3_three_frame_pipeline as h3
@@ -63,7 +65,7 @@ _AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 # generous: the GPU stage is the slow one (two renders per scene, ~12 min each at 768P:
 # a 15-shot storyboard is 6-10 h)
-_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 14 * 3600, "voice": 30 * 60, "narrate": 30 * 60, "assemble": 15 * 60}
+_TIMEOUT_S = {"sheet": 10 * 60, "frames": 30 * 60, "render": 14 * 3600, "voice": 30 * 60, "narrate": 30 * 60, "sfx": 30 * 60, "assemble": 15 * 60}
 
 router = APIRouter(prefix="/frame-slice", tags=["Frame slice UI"])
 
@@ -102,6 +104,7 @@ def _status(project_id: str, d: Path) -> dict:
             "clips": {p: _exists(h3.clip_path(d, sid, p)) for p, _, _ in h3.scene_halves(scene)},
             "voices": {p: _exists(h3.voice_path(d, sid, p)) for p in h3.speaking_halves(scene)},
             "narration": {p: _exists(h3.narration_path(d, sid, p)) for p in h3.narrated_halves(scene)},
+            "sfx": {p: _exists(h3.sfx_path(d, sid, p)) for p in h3.sfx_halves(scene)},
         })
     return {
         "project_id": project_id,
@@ -114,6 +117,8 @@ def _status(project_id: str, d: Path) -> dict:
         "voices_total": sum(len(s["voices"]) for s in scenes),
         "narration_done": sum(v for s in scenes for v in s["narration"].values()),
         "narration_total": sum(len(s["narration"]) for s in scenes),
+        "sfx_done": sum(v for s in scenes for v in s["sfx"].values()),
+        "sfx_total": sum(len(s["sfx"]) for s in scenes),
         "final": _exists(d / "final" / "video.mp4"),
         "has_voice": any((d / "inputs").glob("voice.*")),
         "has_music": any((d / "inputs").glob("music.*")),
@@ -164,6 +169,7 @@ def _capabilities() -> dict:
         "image_api_key": _openai_key_configured(),
         "voice_api_key": _elevenlabs_key_configured(),
         "gpu_render": _h3_server_reachable() or _local_runner_usable(),
+        "sfx_model": sfx_stable_audio_client.model_ready(),
         "ffmpeg": shutil.which("ffmpeg") is not None,
     }
 
@@ -215,6 +221,8 @@ class ProjectIn(BaseModel):
     visual_style: str = ""           # the extra visual direction given to the style stage
     voices: dict[str, str] = Field(default_factory=dict)   # speaking character -> ElevenLabs voice id
     library: dict[str, str] = Field(default_factory=dict)  # character name -> character library id (a real photograph)
+    clip_seconds: int = Field(default=h3.DEFAULT_CLIP_SECONDS, ge=h3.MIN_CLIP_SECONDS, le=h3.MAX_CLIP_SECONDS)
+    # ^ length of every clip (a shot is two): the render, the narration and dialogue lengths and the final cut follow it
     scenes: list[dict] = Field(min_length=1)
     sheet: dict | None = None        # optional style/asset reference page, see the pipeline guide
 
@@ -235,17 +243,19 @@ class FramesIn(BaseModel):
 class VoiceIn(BaseModel):
     execute: bool = False
     scene: list[str] = []
-    clip_seconds: float = Field(default=5.0, ge=1, le=15)
 
 
 class NarrateIn(VoiceIn):
     replace: bool = False            # delete the selected scenes' narration first, to voice it again
 
 
+class SfxIn(VoiceIn):
+    replace: bool = False            # delete the selected scenes' sound effects first, to make them again
+
+
 class RenderIn(BaseModel):
     execute: bool = False
     scene: list[str] = []
-    seconds: float = Field(default=5.0, ge=4, le=15)
     steps: int = Field(default=h3.DEFAULT_STEPS, ge=1, le=50)
     replace: bool = False            # delete the selected scenes' existing clips first
     resolution: str = Field(default=h3.DEFAULT_RESOLUTION, pattern=r"^\d{3,4}[Pp]$")
@@ -275,8 +285,9 @@ def defaults() -> dict:
         "vox_phishing_example": json.loads(VOX_PHISHING_EXAMPLE_MANIFEST.read_text(encoding="utf-8")),
         "capabilities": _capabilities(),
         "script_defaults": {"image_model": "gpt-image-2", "image_size": "1536x864",
-                            "seconds": 5.0, "steps": h3.DEFAULT_STEPS, "resolution": h3.DEFAULT_RESOLUTION,
-                            "clip_seconds": 5.0,
+                            "clip_seconds": h3.DEFAULT_CLIP_SECONDS, "min_clip_seconds": h3.MIN_CLIP_SECONDS,
+                            "max_clip_seconds": h3.MAX_CLIP_SECONDS,
+                            "steps": h3.DEFAULT_STEPS, "resolution": h3.DEFAULT_RESOLUTION,
                             "music_volume": 0.10},
     }
 
@@ -467,7 +478,7 @@ def run_render(project_id: str, body: RenderIn) -> dict:
             for phase, _, _ in h3.scene_halves(scene):
                 h3.clip_path(d, scene["id"], phase).unlink(missing_ok=True)
     out = _run_stage(project_id, d, "render",
-                     [*_scene_args(body.scene), "--seconds", str(body.seconds),
+                     [*_scene_args(body.scene),
                       "--steps", str(body.steps), "--resolution", body.resolution,
                       "--seed", str(body.seed), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
@@ -517,8 +528,7 @@ def run_voice(project_id: str, body: VoiceIn) -> dict:
         _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
         _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
     out = _run_stage(project_id, d, "voice",
-                     [*_scene_args(body.scene), "--clip-seconds", str(body.clip_seconds),
-                      *(["--execute"] if body.execute else [])])
+                     [*_scene_args(body.scene), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 
 
@@ -536,8 +546,26 @@ def run_narrate(project_id: str, body: NarrateIn) -> dict:
                 for phase in h3.narrated_halves(scene):
                     h3.narration_path(d, scene["id"], phase).unlink(missing_ok=True)
     out = _run_stage(project_id, d, "narrate",
-                     [*_scene_args(body.scene), "--clip-seconds", str(body.clip_seconds),
-                      *(["--execute"] if body.execute else [])])
+                     [*_scene_args(body.scene), *(["--execute"] if body.execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
+@router.post("/projects/{project_id}/sfx")
+def run_sfx(project_id: str, body: SfxIn) -> dict:
+    """Stage 'sfx': one sound effect per half-scene that has an sfx prompt, made with Stable Audio Open on this
+    machine's GPU (free, but it needs the model and a GPU here). Preview lists the prompts without loading anything."""
+    d = _project_dir(project_id)
+    if body.execute:
+        _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
+        _require(sfx_stable_audio_client.model_ready(),
+                 f"Stable Audio Open is not installed at {sfx_stable_audio_client.model_dir()} (STABLE_AUDIO_OPEN_DIR)")
+        if body.replace:                      # only the effects: frames, clips and voices are untouched
+            data = _manifest(d)
+            for scene in h3.selected_scenes(data, body.scene) if _valid_scenes(data, body.scene) else []:
+                for phase, _, _ in h3.scene_halves(scene):
+                    h3.sfx_path(d, scene["id"], phase).unlink(missing_ok=True)
+    out = _run_stage(project_id, d, "sfx",
+                     [*_scene_args(body.scene), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 
 
@@ -567,9 +595,8 @@ def run_assemble(
     project_id: str,
     execute: bool = Form(False),
     replace: bool = Form(False),
-    seconds: float = Form(5.0),
-    clip_seconds: float = Form(5.0),
     music_volume: float = Form(0.10),
+    sfx_volume: float = Form(h3.DEFAULT_SFX_VOLUME),
     voice: UploadFile | None = File(None),
     music: UploadFile | None = File(None),
 ) -> dict:
@@ -578,8 +605,7 @@ def run_assemble(
         _save_audio(d, "voice", voice)
     if music and music.filename:
         _save_audio(d, "music", music)
-    args = ["--seconds", str(seconds), "--clip-seconds", str(clip_seconds),
-            "--music-volume", str(music_volume)]
+    args = ["--music-volume", str(music_volume), "--sfx-volume", str(sfx_volume)]
     for kind in ("voice", "music"):
         saved = next((d / "inputs").glob(f"{kind}.*"), None) if (d / "inputs").is_dir() else None
         if saved:

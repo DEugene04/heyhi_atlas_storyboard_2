@@ -157,10 +157,18 @@ SHEET_LISTS = ("characters", "props", "backgrounds")
 PHASES = ("start", "middle", "end")
 KINDS = ("action", "visual", "speaking")
 NARRATOR = "narrator"
+MIN_CLIP_SECONDS, MAX_CLIP_SECONDS = 4, 10     # MiniMax renders no clip shorter than 4 s; whole seconds
+DEFAULT_CLIP_SECONDS = 5
 MAX_FIT = 1.25                     # a narrator take may be sped up this much to fit its clip
 NARRATOR_LEAD = 0.5                # seconds of quiet before the narrator starts, so a shot opens before it is explained
 NARRATOR_FADE = 0.12               # the line fades out over this long, so it never ends on a click or hiss
 NARRATOR_TAIL = 0.3                # and after the line, so the narrator can breathe before the next one
+DEFAULT_SFX_STEPS = 50             # Stable Audio Open: 50 and 100 steps sound the same, 50 takes half the time
+DEFAULT_SFX_VOLUME = 0.35          # about -9 dB: effects sit under the speech
+SFX_FADE_IN = 0.02                 # an effect fades in and out so a slot boundary never clicks
+SFX_FADE_OUT = 0.15
+# While anyone speaks the effects are pushed down by this compressor (the speech is its key), then come back up.
+SFX_DUCK = "threshold=0.03:ratio=6:attack=20:release=350"
 
 
 def scene_frames(scene: dict) -> tuple[str, ...]:
@@ -207,6 +215,8 @@ def validate_scene(scene: dict) -> None:
         custom = scene.get(f"video_prompt_{phase}")
         if custom is not None and (not isinstance(custom, str) or not custom.strip()):
             raise ValueError(f"Scene {sid}: 'video_prompt_{phase}' must be a nonempty string")
+        if not isinstance(scene.get(f"sfx_{phase}", ""), str):
+            raise ValueError(f"Scene {sid}: 'sfx_{phase}' must be a string (empty for no sound effect)")
     if shape == "pair" and not scene.get("video_prompt_a"):
         raise ValueError(f"Scene {sid} needs 'video_prompt_a': the prompt that animates start to end")
     needed = list(generated_frames(scene))
@@ -243,6 +253,9 @@ def load_manifest(path: Path) -> dict:
         raise ValueError("'style' must be a string")
     if data.get("look", "illustrated") not in LOOKS:
         raise ValueError(f"'look' must be one of {', '.join(LOOKS)}")
+    clip = data.get("clip_seconds", DEFAULT_CLIP_SECONDS)
+    if isinstance(clip, bool) or not isinstance(clip, int) or not MIN_CLIP_SECONDS <= clip <= MAX_CLIP_SECONDS:
+        raise ValueError(f"'clip_seconds' must be a whole number of seconds from {MIN_CLIP_SECONDS} to {MAX_CLIP_SECONDS}")
     if "sheet" in data:
         validate_sheet(data["sheet"])
     library = data.get("library", {})
@@ -272,6 +285,12 @@ def load_manifest(path: Path) -> dict:
         raise ValueError("Manifest needs a nonempty 'style' unless every frame and every video prompt is your own")
     data.setdefault("style", "")
     return data
+
+
+def clip_seconds(data: dict) -> int:
+    """Length of every clip in the project: a shot is two of them. The AI line lengths, the render, the voices
+    and the final cut all follow this one value."""
+    return data.get("clip_seconds", DEFAULT_CLIP_SECONDS)
 
 
 def selected_scenes(data: dict, ids: list[str]) -> list[dict]:
@@ -683,6 +702,20 @@ def voice_path(out: Path, sid: str, phase: str) -> Path:
     return out / "voice" / f"{sid}_{phase}.wav"
 
 
+def sfx_text(scene: dict, phase: str) -> str:
+    """The sound effect prompt of a half: what is heard over that clip. Empty means no effect."""
+    return (scene.get(f"sfx_{phase}") or "").strip()
+
+
+def sfx_path(out: Path, sid: str, phase: str) -> Path:
+    return out / "sfx" / f"{sid}_{phase}.wav"
+
+
+def sfx_halves(scene: dict) -> list[str]:
+    """Halves that have a sound effect written for them."""
+    return [phase for phase, _, _ in scene_halves(scene) if sfx_text(scene, phase)]
+
+
 def speaking_halves(scene: dict) -> list[str]:
     return [phase for phase, _, _ in scene_halves(scene) if is_speaking(scene)]
 
@@ -1008,11 +1041,59 @@ def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out:
         print(f"Saved {target}{note}", flush=True)
 
 
+def make_sfx_client(steps: int):
+    sys.path.insert(0, str(ROOT))
+    from app.clients.sfx_stable_audio_client import SfxError, StableAudioSfxClient
+    try:
+        return StableAudioSfxClient(steps=steps)
+    except SfxError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, sfx=None) -> None:
+    """Make the sound effects: one Stable Audio Open take per half that has an `sfx_a` / `sfx_b` prompt, on this
+    machine's GPU (app/clients/sfx_stable_audio_client.py), saved as sfx/<scene>_<half>.wav exactly --clip-seconds
+    long so assemble can place it at its clip's start. The prompts are written by the Director (frame_slice_ai
+    /ai/sfx) in the video's look, or by hand. H3's own audio is never used for effects: the voice stage strips
+    everything but speech from it. Existing effect files are kept (resumable)."""
+    sys.path.insert(0, str(ROOT))
+    from app.utils.ffmpeg_utils import run_ffmpeg
+    todo = [(scene, phase) for scene in scenes for phase in sfx_halves(scene)]
+    pending = [(sc, ph) for sc, ph in todo if not _rendered(sfx_path(out, sc["id"], ph))]
+    for scene, phase in pending:
+        print(f"Sound effect plan: {scene['id']} {phase}: {sfx_text(scene, phase)}")
+    if not todo:
+        print("No sound effects are written for the selected scenes: write them first.")
+        return
+    if not pending:
+        print("All selected sound effects already exist; nothing to generate.")
+        return
+    if not args.execute:
+        print("Preview only. Add --execute to generate the sound effects.")
+        return
+    import tempfile
+    sfx = sfx or make_sfx_client(args.sfx_steps)
+    with tempfile.TemporaryDirectory() as tmp:
+        raws = [Path(tmp) / f"{sc['id']}_{ph}.wav" for sc, ph in pending]
+        sfx.generate([(sfx_text(sc, ph), raw, args.seed + n) for n, ((sc, ph), raw) in enumerate(zip(pending, raws))],
+                     args.clip_seconds)
+        fade_out = max(args.clip_seconds - SFX_FADE_OUT, 0)
+        for (scene, phase), raw in zip(pending, raws):
+            target = sfx_path(out, scene["id"], phase)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # exactly one timeline slot long: pad a short take with silence, cut a long one
+            run_ffmpeg(["-i", raw, "-af", f"afade=t=in:d={SFX_FADE_IN:g},afade=t=out:st={fade_out:g}:d={SFX_FADE_OUT:g},apad",
+                        "-t", f"{args.clip_seconds:g}", "-ar", "44100", target], expect=target, label="sfx fit")
+            print(f"Saved {target}", flush=True)
+
+
 def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     if not 0 < args.clip_seconds <= args.seconds:
         raise ValueError("--clip-seconds must be positive and no longer than --seconds")
     if not 0 <= args.music_volume <= 1:
         raise ValueError("--music-volume must be between 0 and 1")
+    if not 0 <= args.sfx_volume <= 1:
+        raise ValueError("--sfx-volume must be between 0 and 1")
     clips = [clip_path(out, scene["id"], phase)
              for scene in data["scenes"] for phase, _, _ in scene_halves(scene)]
     missing = [path for path in clips if not path.is_file()]
@@ -1028,6 +1109,10 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     placed = [(i, audio_path(out, scene, phase))
               for i, (scene, phase) in enumerate((sc, ph) for sc in data["scenes"] for ph, _, _ in scene_halves(sc))
               if _rendered(audio_path(out, scene, phase))]
+    # The sound effects, one per half, placed at their clip's start like the voices.
+    placed_sfx = [(i, sfx_path(out, scene["id"], phase))
+                  for i, (scene, phase) in enumerate((sc, ph) for sc in data["scenes"] for ph, _, _ in scene_halves(sc))
+                  if _rendered(sfx_path(out, scene["id"], phase))]
     filters = [f"[{i}:v]trim=duration={args.clip_seconds},setpts=PTS-STARTPTS,"
                f"fps=24,scale=1280:720:flags=lanczos,format=yuv420p[v{i}]"
                for i in range(len(clips))]
@@ -1040,8 +1125,8 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
         raise FileNotFoundError(voice)
     if music and not music.is_file():
         raise FileNotFoundError(music)
-    if music and not voice and not placed:
-        raise ValueError("Music requires --voice, narration or voiced speaking scenes so the final audio has a defined length")
+    if music and not voice and not placed and not placed_sfx:
+        raise ValueError("Music requires --voice, narration, voiced speaking scenes or sound effects so the final audio has a defined length")
     next_input = len(clips)
     speech = []                                   # labels of the speech tracks to mix
     if voice:
@@ -1064,11 +1149,34 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
             speech.append("[chars]")
         else:
             speech.append(chars[0])
-    has_audio = bool(speech)
+    effects = []
+    for i, path in placed_sfx:
+        command += ["-i", str(path)]
+        ms = round(i * args.clip_seconds * 1000)
+        filters.append(f"[{next_input}:a]atrim=duration={args.clip_seconds:g},aresample=48000,"
+                       f"aformat=channel_layouts=stereo,adelay={ms}|{ms}[sx{i}]")
+        effects.append(f"[sx{i}]")
+        next_input += 1
+    has_audio = bool(speech) or bool(effects)
     if has_audio:
         if len(speech) > 1:
             filters.append("".join(speech) + "amix=inputs=2:normalize=0:duration=longest[speech]")
             speech = ["[speech]"]
+        if effects:
+            # each effect lives inside its own clip slot, so they never overlap: summing them is exact
+            filters.append("".join(effects) + f"amix=inputs={len(effects)}:normalize=0:duration=longest,"
+                           f"volume={args.sfx_volume}[sfx]" if len(effects) > 1
+                           else f"{effects[0]}volume={args.sfx_volume}[sfx]")
+            if speech:                   # the effects duck while anyone speaks, then come back up
+                # the compressor ends with its key, so the key is padded with silence: effects after the last
+                # spoken clip must still play
+                filters.append(f"{speech[0]}aformat=channel_layouts=stereo,asplit=2[speech_key][speech_mix]")
+                filters.append("[speech_key]apad[speech_key_held]")
+                filters.append(f"[sfx][speech_key_held]sidechaincompress={SFX_DUCK}[sfx_ducked]")
+                filters.append("[speech_mix][sfx_ducked]amix=inputs=2:normalize=0:duration=longest[with_sfx]")
+                speech = ["[with_sfx]"]
+            else:
+                speech = ["[sfx]"]
         if music:
             command += ["-stream_loop", "-1", "-t", str(total_seconds), "-i", str(music)]
             filters.append(f"[{next_input}:a]aresample=48000,volume={args.music_volume}[music]")
@@ -1091,9 +1199,9 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     print(output)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("validate", "sheet", "frames", "review", "render", "voice", "narrate", "assemble"))
+    parser.add_argument("stage", choices=("validate", "sheet", "frames", "review", "render", "voice", "narrate", "sfx", "assemble"))
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--scene", action="append", default=[], help="Process only this scene ID; repeatable")
@@ -1109,19 +1217,27 @@ def main() -> int:
     parser.add_argument("--lora", type=Path, default=DEFAULT_LORA)
     parser.add_argument("--backend", default="diffusion=cuda0,te=cuda1,vae=cuda0")
     parser.add_argument("--max-vram", default="cuda0=43,cuda1=39")
-    parser.add_argument("--seconds", type=float, default=5.0, help="MiniMax duration per half-scene")
+    parser.add_argument("--seconds", type=float, default=None,
+                        help="MiniMax duration per clip (default: the manifest's clip_seconds, else 5)")
     parser.add_argument("--steps", type=int, default=None,
                         help="Sampling steps (default: 12 for the server, 4 for the local sd-cli with the turbo LoRA)")
     parser.add_argument("--resolution", help="Short side for server renders, e.g. 480P or 768P (default: 768P)")
     parser.add_argument("--server-url", help="MiniMax FL2VA sd-server base URL (default: MINIMAX_H3_FL2VA_URL)")
     parser.add_argument("--seed", type=int, default=900)
-    parser.add_argument("--clip-seconds", type=float, default=5.0, help="Trim each rendered half-scene to this duration")
+    parser.add_argument("--clip-seconds", type=float, default=None,
+                        help="Trim each rendered clip to this duration (default: the manifest's clip_seconds, else 5)")
     parser.add_argument("--voice", type=Path, help="Optional full-video narration audio")
     parser.add_argument("--music", type=Path, help="Optional looping music audio")
     parser.add_argument("--music-volume", type=float, default=0.10)
-    args = parser.parse_args()
+    parser.add_argument("--sfx-volume", type=float, default=DEFAULT_SFX_VOLUME,
+                        help="Level of the sound effects under the speech (0 to 1)")
+    parser.add_argument("--sfx-steps", type=int, default=DEFAULT_SFX_STEPS,
+                        help="Stable Audio Open sampling steps for the sound effects")
+    args = parser.parse_args(argv)
     try:
         data = load_manifest(args.manifest)
+        args.seconds = clip_seconds(data) if args.seconds is None else args.seconds
+        args.clip_seconds = clip_seconds(data) if args.clip_seconds is None else args.clip_seconds
         scenes = selected_scenes(data, args.scene)
         out = output_dir(args)
         if args.stage == "validate":
@@ -1138,6 +1254,8 @@ def main() -> int:
             voice_clips(args, data, scenes, out)
         elif args.stage == "narrate":
             narrate_clips(args, data, scenes, out)
+        elif args.stage == "sfx":
+            sfx_clips(args, data, scenes, out)
         else:
             assemble_video(args, data, out)
         return 0

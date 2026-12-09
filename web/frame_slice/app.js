@@ -217,7 +217,9 @@ const AI_STAGES = {
   frames: { label: "Frame prompts", busy: "Writing the frame and motion prompts…" },
   lines: { label: "Lines", busy: "Writing the narration and dialogue…" },
   narrator_lines: { label: "Narrator lines only", busy: "Rewriting the narrator's lines…" },
+  sfx: { label: "Sound effects", busy: "Writing the sound effects for this look…" },
 };
+const clipSeconds = d => Math.min(10, Math.max(4, Math.round(Number(d.clip_seconds)) || 5));   // one length for the whole project
 const aiShots = d => d.scenes.map(({ id, title, beat, kind, voice, motion_a, motion_b, line_a, line_b }) =>
   ({ id, title: title || "", beat: beat || "", kind: kind || "action", voice: voice || "narrator",
      motion_a: motion_a || "", motion_b: motion_b || "", line_a: line_a || "", line_b: line_b || "" }));
@@ -225,7 +227,7 @@ const hasContent = d => d.scenes.some(sc => (sc.start || sc.beat || "").trim());
 async function aiStage(stage, d) {
   const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English",
     look: d.look || "illustrated", format: isSlides(d) ? "presenter" : a.format,
-    characters: usesLibrary(d) ? libraryCast(d) : [] };
+    clip_seconds: clipSeconds(d), characters: usesLibrary(d) ? libraryCast(d) : [] };
   d.language = base.language; d.format = base.format;   // saved with the project: H3's speech tag and the speakers' gaze depend on them
   const merge = out => out.scenes.forEach(o => { const sc = d.scenes.find(x => x.id === o.id); if (sc) Object.assign(sc, o); });
   if (stage === "script") {
@@ -238,6 +240,10 @@ async function aiStage(stage, d) {
   } else if (stage === "frames") {
     if (!d.style || !d.sheet) throw new Error("Write the style sheet first: the frame prompts reuse its characters and props.");
     merge(await post("/ai/frames", { ...base, style: d.style, sheet: d.sheet, shots: aiShots(d) }));
+  } else if (stage === "sfx") {
+    if (d.scenes.some(sc => !(sc.motion_a || "").trim() || !(sc.motion_b || "").trim()))
+      throw new Error("Write the frame prompts first: the sound effects follow each half's motion.");
+    merge(await post("/ai/sfx", { ...base, shots: aiShots(d) }));   // written for the look, the brief's tone and each shot's kind
   } else {
     // narrator_lines keeps the characters' lines (already inside lip-synced clips) and rewrites only the narrator's
     merge(await post("/ai/lines", { ...base, shots: aiShots(d), narrator_only: stage === "narrator_lines" }));
@@ -378,14 +384,20 @@ function aiPanel(d) {
       !isSlides(d) && select("Who speaks?", a.format, [["narrated", "A narrator only"], ["presenter", "A presenter on screen, plus narration"], ["dialogue", "Characters talking to each other"]],
         v => { a.format = v; renderAll(); }),
       input("audience", "Audience (optional)"), input("language", "Spoken language"),
-      input("scenes", "Chapters", "number", { min: 1, max: 8 }), input("shots_per_scene", "Shots per chapter (10 s each)", "number", { min: 1, max: 5 }),
+      input("scenes", "Chapters", "number", { min: 1, max: 8 }),
+      input("shots_per_scene", `Shots per chapter (${2 * clipSeconds(d)} s each)`, "number", { min: 1, max: 5 }),
+      h("div", { class: "field" }, h("label", {}, "Seconds per clip (4–10; a shot is two clips)"),
+        h("input", { type: "number", min: 4, max: 10, step: 1, value: clipSeconds(d),
+          title: "Rendering, narration, dialogue length and the final cut all follow this. Re-render clips after changing it.",
+          onchange: e => { d.clip_seconds = Number(e.target.value); renderAll(); } })),
       text("visual_style", "Extra visual direction (optional; each look has a default)", 2, "e.g. warm watercolor children's book, or: bright modern office, natural daylight")),
     h("div", { class: "approval-bar" },
       h("div", { class: "actions" },
         btn("script", "Step 1: the shot list"), btn("style", "Step 2: style and style sheet"),
         btn("frames", "Step 3: needs the script and style sheet"), btn("lines", "Step 4: needs the frame prompts"),
-        btn("narrator_lines", "Rewrite only the narrator's lines; character lines and all frames and clips stay valid")),
-      h("button", { class: "button primary", disabled: state.working, onclick: () => aiRun(["script", "style", "frames", "lines"], d) }, "Generate everything")));
+        btn("narrator_lines", "Rewrite only the narrator's lines; character lines and all frames and clips stay valid"),
+        btn("sfx", "Step 5: needs the frame prompts. Cartoon, realistic and slide videos each get their own kind of sound")),
+      h("button", { class: "button primary", disabled: state.working, onclick: () => aiRun(["script", "style", "frames", "lines", "sfx"], d) }, "Generate everything")));
 }
 const nextSceneId = (d, prefix = "scene") => {
   let n = d.scenes.length + 1;
@@ -418,6 +430,8 @@ function sceneEditor(d, sc, i) {
           oninput: e => { sc.characters = e.target.value.split(",").map(x => x.trim()).filter(Boolean); } })),
       field("line_a", "Line, first half (spoken over start → middle)", 2),
       field("line_b", "Line, second half (spoken over middle → end)", 2),
+      field("sfx_a", "Sound effect, first half (a prompt for the sound model; empty = silence)", 2),
+      field("sfx_b", "Sound effect, second half (empty = silence)", 2),
       h("div", { class: "field span-2" },
         h("label", { class: "muted" }, h("input", { type: "checkbox", checked: pair, style: "width:auto;margin-right:8px",
           onchange: e => { if (e.target.checked) { sc.shape = "pair"; sc.upload = ["start", "end"]; } else { delete sc.shape; } renderAll(); } }),
@@ -438,11 +452,12 @@ function cleanDraft() {
     if (!sc.upload || !sc.upload.length) delete sc.upload;
     if (sc.shape === "pair") for (const k of ["middle", "motion_a", "motion_b", "video_prompt_b"]) delete sc[k];
     else delete sc.shape;
-    for (const k of ["title", "start", "middle", "end", "motion_a", "motion_b", "beat", "line_a", "line_b"]) if (sc[k] === "") delete sc[k];
+    for (const k of ["title", "start", "middle", "end", "motion_a", "motion_b", "beat", "line_a", "line_b", "sfx_a", "sfx_b"]) if (sc[k] === "") delete sc[k];
     if (sc.kind === "action") delete sc.kind;           // the default
     if (!sc.voice || sc.voice === "narrator") delete sc.voice;
   });
   d.style = (d.style || "").trim();
+  d.clip_seconds = clipSeconds(d);
   for (const k of ["brief", "audience", "visual_style"]) { const v = (state.ai[k] || "").trim(); if (v) d[k] = v; else delete d[k]; }
   if (d.voices && !Object.keys(d.voices).length) delete d.voices;
   if (!usesLibrary(d) || !Object.keys(d.library || {}).length) { delete d.library; d.scenes.forEach(sc => delete sc.characters); }
@@ -587,7 +602,7 @@ function stage3() {
       const stop = execute ? await trackProgress("clips", "clips rendered") : () => {};
       try {
       const out = await post(`/projects/${state.id}/render`, { execute, scene: sceneArg("#rScene"),
-        replace: $("#rReplace").checked, resolution: $("#rRes").value, seconds: Number($("#rSeconds").value), steps: Number($("#rSteps").value), seed: Number($("#rSeed").value) });
+        replace: $("#rReplace").checked, resolution: $("#rRes").value, steps: Number($("#rSteps").value), seed: Number($("#rSeed").value) });
       state.log = out.log; state.bust = Date.now();
       } finally { stop(); }
     });
@@ -600,7 +615,8 @@ function stage3() {
       h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Scenes fully rendered"), h("strong", {}, `${state.status.clips_done} / ${state.status.scenes.length}`))),
       h("div", { class: "form-grid" },
         h("div", { class: "field" }, h("label", {}, "Scene"), sceneSelect("rScene")),
-        h("div", { class: "field" }, h("label", {}, "Seconds per half-scene (4–15)"), h("input", { id: "rSeconds", type: "number", min: 4, max: 15, step: 0.5, value: 5 })),
+        h("div", { class: "field" }, h("label", {}, "Seconds per clip"), h("input", { type: "number", value: clipSeconds(state.manifest), disabled: true,
+          title: "Set in step 1 (Seconds per clip). Clips already rendered keep their length until you replace them." })),
         h("div", { class: "field" }, h("label", {}, "Resolution"),
           h("select", { id: "rRes" }, ...["480P", "768P"].map(r => h("option", { value: r, selected: r === state.defaults.script_defaults.resolution }, r)))),
         h("div", { class: "field" }, h("label", {}, "Sampling steps"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, value: state.defaults.script_defaults.steps })),
@@ -624,8 +640,7 @@ function stage4() {
   const doAssemble = async execute => {
     const fd = new FormData();
     fd.append("execute", execute); fd.append("replace", $("#aReplace").checked);
-    fd.append("seconds", $("#aSeconds").value); fd.append("clip_seconds", $("#aClip").value);
-    fd.append("music_volume", $("#aVol").value);
+    fd.append("music_volume", $("#aVol").value); fd.append("sfx_volume", $("#aSfxVol").value);
     if ($("#aVoice").files[0]) fd.append("voice", $("#aVoice").files[0]);
     if ($("#aMusic").files[0]) fd.append("music", $("#aMusic").files[0]);
     return run(execute ? "Assembling" : "Planning assembly", "Trimming and joining clips with ffmpeg…", async () => {
@@ -637,7 +652,7 @@ function stage4() {
   const doVoice = async execute => {
     if (execute && !await confirmAction(`Convert ${s.voices_total - s.voices_done} speaking clip(s) into their characters' voices with ElevenLabs?\nThis spends credits. Clips that already have a voice are kept.`, "Convert")) return;
     return run(execute ? "Converting voices" : "Planning voices", "H3's audio is converted clip by clip…", async () => {
-      const out = await post(`/projects/${state.id}/voice`, { execute, clip_seconds: Number($("#aClip")?.value || 5) });
+      const out = await post(`/projects/${state.id}/voice`, { execute });
       state.log = out.log; state.bust = Date.now();
     });
   };
@@ -647,10 +662,30 @@ function stage4() {
       ? `Voice all ${s.narration_total} narrated line(s) again with ElevenLabs?\nThis spends credits and replaces the current narration. Frames and clips are not touched; run Assemble afterwards.`
       : `Narrate ${s.narration_total - s.narration_done} line(s) with ElevenLabs?\nThis spends credits. Lines that already have narration are kept.`, "Narrate")) return;
     return run(execute ? "Generating narration" : "Planning narration", "One take per narrated half-scene…", async () => {
-      const out = await post(`/projects/${state.id}/narrate`, { execute, replace: redo, clip_seconds: Number($("#aClip")?.value || 5) });
+      const out = await post(`/projects/${state.id}/narrate`, { execute, replace: redo });
       state.log = out.log; state.bust = Date.now();
     });
   };
+  const doSfx = async execute => {
+    const redo = execute && $("#aRedoSfx")?.checked;
+    if (execute && !await confirmAction(redo
+      ? `Make all ${s.sfx_total} sound effect(s) again?\nThey are made on this machine's GPU (free). The current ones are replaced; run Assemble afterwards.`
+      : `Make ${s.sfx_total - s.sfx_done} sound effect(s) on this machine's GPU?\nEffects that already exist are kept.`, "Make effects")) return;
+    return run(execute ? "Generating sound effects" : "Planning sound effects", "One effect per half-scene…", async () => {
+      const out = await post(`/projects/${state.id}/sfx`, { execute, replace: redo });
+      state.log = out.log; state.bust = Date.now();
+    });
+  };
+  const sfxPanel = s.sfx_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Sound effects"),
+    h("p", { class: "muted" }, "One short effect for each half-scene that has a sound effect prompt (written by the AI for this video's look, or by you in step 1), made with Stable Audio Open on this machine's GPU. They are laid under the speech at the start of their clip and pushed down while anyone speaks. H3's own sound is never used for effects."),
+    h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Sound effects generated"), h("strong", {}, `${s.sfx_done} / ${s.sfx_total}`))),
+    h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free and loads nothing. Generating runs on the GPU, a few seconds per effect."),
+      h("div", { class: "actions" },
+        h("button", { class: "button secondary", disabled: state.working, onclick: () => doSfx(false) }, "Preview plan"),
+        h("label", { class: "muted", style: "display:flex;align-items:center;gap:6px" },
+          h("input", { type: "checkbox", id: "aRedoSfx", style: "width:auto" }), "Make every effect again"),
+        h("button", { class: "button primary", disabled: state.working || !state.caps.sfx_model || !state.caps.ffmpeg,
+          title: state.caps.sfx_model ? "" : "Stable Audio Open is not installed on this machine", onclick: () => doSfx(true) }, "Generate sound effects"))));
   const narrationPanel = s.narration_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Narration"),
     h("p", { class: "muted" }, "The narrator reads line A and line B of every shot where no character speaks on screen, in the narrator voice chosen in step 1: lively and at a natural pace. Each line starts half a second into its clip and is sped up slightly only if it runs long."),
     h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Narrated lines generated"), h("strong", {}, `${s.narration_done} / ${s.narration_total}`))),
@@ -670,16 +705,16 @@ function stage4() {
         h("button", { class: "button primary", disabled: state.working || s.voices_done === s.voices_total || s.clips_done === 0 || !state.caps.voice_api_key || !state.caps.ffmpeg,
           title: state.caps.voice_api_key ? "" : "no ElevenLabs key on this machine", onclick: () => doVoice(true) }, "Convert voices (paid)"))), logBox());
   swap(root, 
-    head(4, "Assemble", "Trims every clip, joins them with simple cuts, drops H3's own audio and lays the character voices, your narration and music over it. No subtitles or transitions yet."),
+    head(4, "Assemble", "Trims every clip, joins them with simple cuts, drops H3's own audio and lays the character voices, your narration, the sound effects and music over it. No subtitles or transitions yet."),
     narrationPanel,
+    sfxPanel,
     voicePanel4,
     s.clips_done < s.scenes.length && h("div", { class: "callout" }, "Not every scene has both clips yet; assembly needs all of them."),
     h("div", { class: "panel" }, h("div", { class: "form-grid" },
       h("div", { class: "field" }, h("label", {}, `Narration (.mp3 .wav .m4a)${s.has_voice ? " — one is saved; choose a file to replace it" : ""}`), h("input", { id: "aVoice", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
       h("div", { class: "field" }, h("label", {}, `Music, needs narration or voiced speaking clips${s.has_music ? " — one is saved" : ""}`), h("input", { id: "aMusic", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
-      h("div", { class: "field" }, h("label", {}, "Seconds each clip was rendered at"), h("input", { id: "aSeconds", type: "number", step: 0.5, value: 5 })),
-      h("div", { class: "field" }, h("label", {}, "Trim each clip to (seconds)"), h("input", { id: "aClip", type: "number", step: 0.5, value: 5 })),
       h("div", { class: "field" }, h("label", {}, "Music volume (0–1)"), h("input", { id: "aVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.1 })),
+      h("div", { class: "field" }, h("label", {}, `Sound effects volume (0–1)${s.sfx_total ? "" : " — no effects yet"}`), h("input", { id: "aSfxVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.35 })),
       h("div", { class: "field" }, h("label", {}, "Existing final video"),
         h("label", { class: "muted" }, h("input", { id: "aReplace", type: "checkbox", style: "width:auto;margin-right:8px" }), "Replace it (the script refuses to overwrite)"))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Free, local ffmpeg."),
@@ -704,7 +739,7 @@ function stage5() {
       h("li", {}, h("b", {}, "Long jobs: "), "requests block until a stage ends, with no per-frame or per-clip progress; refresh shows results but not “still running” beyond the busy lock."),
       h("li", {}, h("b", {}, "Cost tracking: "), "image calls are not written to the Atlas cost log."),
       h("li", {}, h("b", {}, "Narrator voice-over, subtitles, music, transitions: "), "the narrator's lines are written but not voiced here (no TTS, Lyria or Atlas renderer layers); assembly is plain cuts. A narration file you upload plays over the whole video, including speaking clips, so it should be silent there."),
-      h("li", {}, h("b", {}, "Fixed timing: "), "every half-scene is a flat 5 s regardless of the narration."))));
+      h("li", {}, h("b", {}, "Fixed timing: "), "every clip has the project's one length (5 s by default, 4 to 10 s in step 1) regardless of the narration; lines are written to fit it."))));
 }
 
 // ------------------------------------------------------------------ boot

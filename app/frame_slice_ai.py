@@ -2,7 +2,7 @@
 app/frame_slice_ai.py — the "write the storyboard for me" half of the frame slice UI.
 
 The user describes the video in a few sentences; a GPT model writes what a person
-would otherwise type by hand into step 1. Four stages, each one button in the UI,
+would otherwise type by hand into step 1. Five stages, each one button in the UI,
 each stateless (the browser sends the draft it has, gets the new pieces back, and
 merges them into its draft; nothing is saved until the user saves the project):
 
@@ -10,6 +10,7 @@ merges them into its draft; nothing is saved until the user saves the project):
     POST /frame-slice/ai/style    brief + script  -> style text + style sheet
     POST /frame-slice/ai/frames   + style + sheet -> start / middle / end / motion per shot
     POST /frame-slice/ai/lines    + frame prompts -> two spoken lines per shot
+    POST /frame-slice/ai/sfx      + frame prompts -> two sound effect prompts per shot, in the video's look
 
 Nothing here is tied to one art style. Two choices from the user shape every prompt:
 
@@ -40,7 +41,7 @@ import json
 import math
 import os
 import re
-from typing import Callable, Literal
+from typing import Callable, Literal, NamedTuple
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
@@ -54,15 +55,51 @@ MODEL = os.environ.get("ATLAS_FRAME_SLICE_LLM", "gpt-5.5")
 REASONING = os.environ.get("ATLAS_FRAME_SLICE_REASONING", "medium")
 EXAMPLE = REPO_ROOT / "bench" / "examples" / "h3_vox_phishing_example.json"
 
-# One shot is two 5 s halves; a spoken line must fit inside its half. Measured on the GPU box: a 10-word
-# line already fills a whole 5 s clip (speech ends at 5.04 s of 5.17 s), so 10 is the hard ceiling.
-WORDS_MIN, WORDS_MAX = 7, 10
-WORDS_ASK = "8 to 10"
-# The narrator's takes are not lip-synced, so they only have to fit the clip: a take starts 0.5 s in and leaves
-# 0.3 s at the end (4.2 s of speech room). The calm narrator reads about 2.5 words a second, so 9 to 11 words fill
-# that room without being sped up to fit.
-NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX = 8, 11
-NARRATOR_WORDS_ASK = "9 to 11"
+# One shot is two clips of `clip_seconds` each (5 by default); a spoken line must fit inside its clip.
+# Measured on the GPU box: a character's lip-synced line runs about 2 words a second, so at 5 s a 10-word line
+# already fills the whole clip (speech ends at 5.04 s of 5.17 s) and is the hard ceiling.
+SPEECH_WORDS_PER_SECOND = 2.0
+# The narrator's takes are not lip-synced, so they only have to fit the clip: a take starts NARRATOR_LEAD in and
+# leaves NARRATOR_TAIL at the end (4.2 s of speech room at 5 s). The calm narrator reads about 2.5 words a
+# second, so filling that room needs no speeding up.
+NARRATOR_WORDS_PER_SECOND = 2.5
+
+
+class LineBudget(NamedTuple):
+    """How many words a spoken line may have in a clip of a given length (`min` to `max`; `ask` is what the
+    model is told to aim for). At the default 5 s: characters 7 to 10 (ask 8 to 10), narrator 8 to 11 (ask 9 to 11)."""
+    seconds: int
+    char_min: int
+    char_max: int
+    narr_min: int
+    narr_max: int
+
+    @property
+    def char_ask(self) -> str:
+        return f"{self.char_max - 2} to {self.char_max}"
+
+    @property
+    def narr_ask(self) -> str:
+        return f"{self.narr_max - 2} to {self.narr_max}"
+
+    @property
+    def narr_spoken(self) -> int:
+        """Whole seconds of speech the narrator's words fill."""
+        return round(self.seconds - h3.NARRATOR_LEAD - h3.NARRATOR_TAIL)
+
+
+def _budget(seconds: int = h3.DEFAULT_CLIP_SECONDS) -> LineBudget:
+    char_max = math.floor(SPEECH_WORDS_PER_SECOND * seconds)
+    room = seconds - h3.NARRATOR_LEAD - h3.NARRATOR_TAIL
+    narr_max = math.floor(NARRATOR_WORDS_PER_SECOND * room + 0.5)
+    return LineBudget(seconds, char_max - 3, char_max, narr_max - 3, narr_max)
+
+
+def _timed(text: str, seconds: int) -> str:
+    """Fills a prompt's [[CLIP]] (one clip) and [[SHOT]] (a shot: two clips) with the project's clip length."""
+    return text.replace("[[CLIP]]", str(seconds)).replace("[[SHOT]]", str(2 * seconds))
+
+
 NARRATOR = "narrator"
 KINDS = ("speaking", "action", "visual")
 Look = Literal["illustrated", "realistic", "slides"]
@@ -85,6 +122,7 @@ class Brief(BaseModel):
     look: Look = "illustrated"
     format: Format = "narrated"
     characters: list[LibraryChar] = Field(default_factory=list, max_length=3)   # library cast; empty = AI-drawn cast
+    clip_seconds: int = Field(default=h3.DEFAULT_CLIP_SECONDS, ge=h3.MIN_CLIP_SECONDS, le=h3.MAX_CLIP_SECONDS)   # a shot is two clips
 
     @model_validator(mode="after")
     def _a_presentation_has_one_presenter(self):
@@ -230,16 +268,17 @@ def _spoken_words(text: str) -> int:
     return round(thai / THAI_CHARS_PER_WORD) + len(_THAI_RUN.sub(" ", text).split())
 
 
-def _length_note(language: str) -> str:
+def _length_note(language: str, budget: LineBudget = _budget()) -> str:
     """Thai lines are asked for in letters, since the model cannot count words that have no spaces."""
     if not _THAI_LETTER.search(language) and language.strip().lower() not in ("thai", "ไทย"):
         return ""
     c = THAI_CHARS_PER_WORD
     return (f"\nThai has no spaces between words, so the length of a line is counted in Thai letters (vowel and tone "
-            f"marks included, spaces and punctuation not): a NARRATOR line is {round(c * NARRATOR_WORDS_MIN)} to "
-            f"{round(c * NARRATOR_WORDS_MAX)} letters (aim for {round(c * 9)} to {round(c * 11)}), a line spoken by a "
-            f"character is {round(c * WORDS_MIN)} to {round(c * WORDS_MAX)} letters (aim for {round(c * 8)} to "
-            f"{round(c * 10)}). This replaces the word counts above. Count the letters.\n")
+            f"marks included, spaces and punctuation not): a NARRATOR line is {round(c * budget.narr_min)} to "
+            f"{round(c * budget.narr_max)} letters (aim for {round(c * (budget.narr_max - 2))} to "
+            f"{round(c * budget.narr_max)}), a line spoken by a character is {round(c * budget.char_min)} to "
+            f"{round(c * budget.char_max)} letters (aim for {round(c * (budget.char_max - 2))} to "
+            f"{round(c * budget.char_max)}). This replaces the word counts above. Count the letters.\n")
 
 
 def _shot_id(chapter: int, shot: int) -> str:
@@ -320,13 +359,13 @@ SCRIPT_LOOK = {
     "realistic": """- Plan real-world footage: real people, real places and real objects, shown literally. Illustrate an idea by
   showing the thing itself (the product, the process, the place) or a person doing it, not by symbols or icons.
 - Physical action is encouraged: people walking, handling objects, pointing, demonstrating, working. Keep each
-  shot's action simple enough to happen in 5 seconds.
+  shot's action simple enough to happen in [[CLIP]] seconds.
 - Nothing shows readable text, numbers or logos: screens, boards and papers in the scene stay blank or show a plain
   colour or an abstract or photographic image. Never plan a shot that depends on writing.""",
 }
 
 SCRIPT_SYSTEM = """You are the story editor for short explainer videos made from a sequence of shots.
-Every shot is 10 seconds: a still image that animates through one action, with one spoken line per 5 seconds.
+Every shot is [[SHOT]] seconds: a still image that animates through one action, with one spoken line per [[CLIP]] seconds.
 Your job is the cast and the shot list: who is in the video, what each shot teaches, and what the viewer sees.
 
 Rules:
@@ -347,9 +386,9 @@ Rules:
 """
 
 
-SLIDES_SCRIPT_SYSTEM = """You are the story editor for short presentation videos. Every shot is ONE slide, shown for 10 seconds, while
+SLIDES_SCRIPT_SYSTEM = """You are the story editor for short presentation videos. Every shot is ONE slide, shown for [[SHOT]] seconds, while
 the presenter (a real person, shown chest-up in a round bubble in the bottom-right corner) explains it: two spoken lines
-per slide, one per 5 seconds. An image model draws each slide, text included; the video model only animates the
+per slide, one per [[CLIP]] seconds. An image model draws each slide, text included; the video model only animates the
 presenter speaking and one highlight on the slide. Your job is the slide list: a title and a beat for each.
 
 Rules:
@@ -367,12 +406,12 @@ Rules:
 - Shot titles are 2 to 5 words, like a slide heading."""
 
 
-def _script_system(look: str, fmt: str, library: bool = False) -> str:
+def _script_system(look: str, fmt: str, library: bool = False, seconds: int = h3.DEFAULT_CLIP_SECONDS) -> str:
     if look == "slides":
-        return SLIDES_SCRIPT_SYSTEM + "\n\nFor each shot return `kind` \"speaking\" and `speaker`: the presenter's name."
-    return (SCRIPT_SYSTEM + SCRIPT_LOOK[look] + ("\n" + LIBRARY_RULES if library else "")
-            + "\n\n" + KIND_RULES + "\n\nFormat rules:\n  " + FORMAT_RULES[fmt]
-            + "\n\nFor each shot return `kind` and `speaker`: the cast member's name for a speaking shot, \"\" otherwise.")
+        return _timed(SLIDES_SCRIPT_SYSTEM + "\n\nFor each shot return `kind` \"speaking\" and `speaker`: the presenter's name.", seconds)
+    return _timed(SCRIPT_SYSTEM + SCRIPT_LOOK[look] + ("\n" + LIBRARY_RULES if library else "")
+                  + "\n\n" + KIND_RULES + "\n\nFormat rules:\n  " + FORMAT_RULES[fmt]
+                  + "\n\nFor each shot return `kind` and `speaker`: the cast member's name for a speaking shot, \"\" otherwise.", seconds)
 
 
 def _script_schema() -> dict:
@@ -419,7 +458,7 @@ def write_script(body: ScriptIn) -> dict:
     if body.format == "dialogue" and math.floor(n * MAX_SPEAKING_SHARE) < 2:
         raise HTTPException(422, "a dialogue needs at least 4 shots: two characters speak, and at most 60% of the shots may be speaking")
     user = (f"{_brief_block(body)}\n\nWrite {body.scenes} chapters of exactly {body.shots_per_scene} shots each "
-            f"({n} shots, {n * 10} seconds in total).\n"
+            f"({n} shots of {2 * body.clip_seconds} seconds, {n * 2 * body.clip_seconds} seconds in total).\n"
             "For orientation only, this is the kind of titles, kinds and beats a finished shot list ends up with "
             f"(a different topic; never reuse its content):\n{json.dumps(_script_sample(body.look), indent=1)}")
 
@@ -473,7 +512,7 @@ def write_script(body: ScriptIn) -> dict:
                         "kind": s["kind"], "voice": s["speaker"].strip() if s["kind"] == "speaking" else NARRATOR}
                        for ci, ch in enumerate(chapters, 1) for si, s in enumerate(ch["shots"], 1)]}
 
-    return _generate(_script_system(body.look, body.format, bool(library)), user, "shot_list", _script_schema(), check, attempts=3)
+    return _generate(_script_system(body.look, body.format, bool(library), body.clip_seconds), user, "shot_list", _script_schema(), check, attempts=3)
 
 
 # ------------------------------------------------------------------ 2. style + style sheet
@@ -684,7 +723,7 @@ def write_style(body: StyleIn) -> dict:
 
 # ------------------------------------------------------------------ 3. frame prompts
 FRAMES_CORE = """You write the image and motion prompts for animation shots. For each shot there are three frames generated in
-order by an image model, then two video clips (start to middle, middle to end), each 5 seconds, generated from those
+order by an image model, then two video clips (start to middle, middle to end), each [[CLIP]] seconds, generated from those
 frames:
   start  - the opening frame, generated from the style sheet image;
   middle - an EDIT of the start frame;
@@ -725,12 +764,12 @@ Look: illustrated. Props are flat icons or simple objects; show ideas with icons
     "realistic": """
 Look: realistic. Describe real, physical scenes: the place, the light, the framing (medium shot, close-up, wide shot),
 people's posture and expression, real objects. Every asset is photographed, not drawn. Movement must be physically
-plausible within 5 seconds: a person walks a few steps, turns, raises a hand, picks something up; a camera pushes in
+plausible within [[CLIP]] seconds: a person walks a few steps, turns, raises a hand, picks something up; a camera pushes in
 slowly. Keep the camera locked unless the shot is a deliberate slow push-in.""",
 }
 
 SLIDES_FRAMES_SYSTEM = """You write the image and motion prompts for presentation slides. Each shot is ONE slide, made as three frames by
-an image model, in order, then two video clips (start to middle, middle to end) of 5 seconds each:
+an image model, in order, then two video clips (start to middle, middle to end) of [[CLIP]] seconds each:
   start  - the finished slide, drawn from the style sheet (design only) and a photo of the presenter;
   middle - an EDIT of start: the same slide with ONE change;
   end    - an EDIT of middle: the same slide with the next change.
@@ -787,7 +826,7 @@ Shot kinds (each shot says which it is):
   and motion_b describe the gesture while speaking, e.g. "She raises one hand, palm up, while speaking to camera."
   Who they speak to follows the format: to camera in a presenter video; in a dialogue, to the other character (name
   them: "while speaking to Leo"), never "to camera" - the video model is also told they face their listener.
-- action: bigger movement is welcome, but the end frame must be a believable result of the start frame within 5 seconds.
+- action: bigger movement is welcome, but the end frame must be a believable result of the start frame within [[CLIP]] seconds.
 - visual: the subject itself; people are optional. Movement can be an object moving, light changing, or a slow
   camera push-in expressed as a closer framing in middle and end."""
 
@@ -858,10 +897,11 @@ FRAMES_EXAMPLE = {
 }
 
 
-def _frames_system(look: str, library: bool = False) -> str:
+def _frames_system(look: str, library: bool = False, seconds: int = h3.DEFAULT_CLIP_SECONDS) -> str:
     if look == "slides":
-        return SLIDES_FRAMES_SYSTEM
-    return FRAMES_CORE + "\n" + FRAMES_LOOK[look] + ("\n" + LIBRARY_RULES if library else "") + "\n" + FRAMES_KIND
+        return _timed(SLIDES_FRAMES_SYSTEM, seconds)
+    return _timed(FRAMES_CORE + "\n" + FRAMES_LOOK[look] + ("\n" + LIBRARY_RULES if library else "") + "\n" + FRAMES_KIND,
+                  seconds)
 
 
 def _frames_schema(keys: list[str]) -> dict:
@@ -938,18 +978,18 @@ def write_frames(body: FramesIn) -> dict:
                             **({"characters": [lib[_norm(k)] for k in g["uses"] if _norm(k) in lib]} if library else {})}
                            for g in got]}
 
-    return _generate(_frames_system(body.look, bool(library)), user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3)
+    return _generate(_frames_system(body.look, bool(library), body.clip_seconds), user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3)
 
 
 # ------------------------------------------------------------------ 4. lines (dialogue + narration)
-LINES_SYSTEM = """You write every spoken line of a short explainer video. Each shot is 10 seconds: line one is spoken over the
-first 5 seconds, line two over the next 5 seconds, while the picture shows the matching motion. Every shot says who
+LINES_SYSTEM = """You write every spoken line of a short explainer video. Each shot is [[SHOT]] seconds: line one is spoken over the
+first [[CLIP]] seconds, line two over the next [[CLIP]] seconds, while the picture shows the matching motion. Every shot says who
 speaks (`voice`): "narrator" speaks over the picture; any other name is a character on screen speaking.
 
 Rules for ALL lines:
-- Exactly TWO lines per shot. Length depends on who speaks: a NARRATOR line is """ + NARRATOR_WORDS_ASK + """ words (about 4
-  seconds spoken, which fills its 5 second half; NEVER more than 11); a line spoken by a character on screen is
-  """ + WORDS_ASK + """ words (NEVER more than 10: a longer line is cut off). Count them. Short, spoken, conversational.
+- Exactly TWO lines per shot. Length depends on who speaks: a NARRATOR line is [[NARR_ASK]] words (about [[NARR_SPOKEN]]
+  seconds spoken, which fills its [[CLIP]] second half; NEVER more than [[NARR_MAX]]); a line spoken by a character on screen is
+  [[CHAR_ASK]] words (NEVER more than [[CHAR_MAX]]: a longer line is cut off). Count them. Short, spoken, conversational.
 - Each line is a complete, true, meaningful thought that makes sense on its own. Read each one as a listener would:
   if it is vague, awkward or says nothing, rewrite it with a real point. Do not pad with filler.
 - All the lines together are ONE continuous spoken piece, heard in order like a single person talking without a break.
@@ -986,8 +1026,12 @@ read the whole slide aloud, do not describe the highlight or the presenter's ges
 matters rather than repeating its label."""
 
 
-def _lines_system(look: str) -> str:
-    return LINES_SYSTEM + (SLIDES_LINES if look == "slides" else "")
+def _lines_system(look: str, seconds: int = h3.DEFAULT_CLIP_SECONDS) -> str:
+    b = _budget(seconds)
+    text = (LINES_SYSTEM + (SLIDES_LINES if look == "slides" else "")).replace("[[NARR_ASK]]", b.narr_ask) \
+        .replace("[[NARR_MAX]]", str(b.narr_max)).replace("[[NARR_SPOKEN]]", str(b.narr_spoken)) \
+        .replace("[[CHAR_ASK]]", b.char_ask).replace("[[CHAR_MAX]]", str(b.char_max))
+    return _timed(text, seconds)
 
 
 LINES_EXAMPLE = {
@@ -1040,6 +1084,7 @@ def _same_openings(shots: list, written: dict[str, tuple[str, str]]) -> list[str
 
 @router.post("/lines")
 def write_lines(body: LinesIn) -> dict:
+    budget = _budget(body.clip_seconds)
     if any(not (s.motion_a.strip() and s.motion_b.strip()) for s in body.shots):
         raise HTTPException(422, "every shot needs its motion text first: generate the frame prompts, or write them")
     speaking = {s.id for s in body.shots if s.kind == "speaking"}
@@ -1058,11 +1103,11 @@ def write_lines(body: LinesIn) -> dict:
             + ("Shots marked already_recorded_do_not_write are spoken by characters and cannot change: do not write "
                "them and do not return them; write only the other shots so the narration connects to those lines.\n\n"
                if fixed else "")
-            + _length_note(body.language)
+            + _length_note(body.language, budget)
             + "Worked example of the voice and length (different videos; never reuse their sentences):\n"
             + json.dumps(examples, indent=1, ensure_ascii=False))
 
-    thai = bool(_length_note(body.language))
+    thai = bool(_length_note(body.language, budget))
 
     def check(data: dict) -> dict:
         got = data["shots"]
@@ -1071,8 +1116,8 @@ def write_lines(body: LinesIn) -> dict:
             for g in got:
                 for k in ("first", "second"):
                     n = _spoken_words(g[k])
-                    low, high, ask = ((WORDS_MIN, WORDS_MAX, WORDS_ASK) if g["id"] in speaking else
-                                      (NARRATOR_WORDS_MIN, NARRATOR_WORDS_MAX, NARRATOR_WORDS_ASK))
+                    low, high, ask = ((budget.char_min, budget.char_max, budget.char_ask) if g["id"] in speaking else
+                                      (budget.narr_min, budget.narr_max, budget.narr_ask))
                     if not low <= n <= high:
                         if thai:
                             letters = len(_THAI_LETTER.findall(g[k]))
@@ -1086,4 +1131,144 @@ def write_lines(body: LinesIn) -> dict:
         return {"scenes": [{"id": g["id"], "line_a": g["first"].strip(), "line_b": g["second"].strip()}
                            for g in got]}
 
-    return _generate(_lines_system(body.look), user, "lines", _lines_schema(), check)
+    return _generate(_lines_system(body.look, body.clip_seconds), user, "lines", _lines_schema(), check)
+
+
+# ------------------------------------------------------------------ sound effects
+# One prompt per half-scene for a text-to-sound-effect model (Stable Audio Open, h3.sfx_clips). The same words
+# make a different sound in a cartoon than in a photograph, so the Director writes them for the video's look, the
+# tone of the brief and what the shot is, rather than one generic "swoosh" for every video.
+SFX_MIN_WORDS, SFX_MAX_WORDS = 3, 18
+# the model would put these in the sound: speech, singing and music are made separately
+SFX_NOT_SOUND = re.compile(r"\b(music\w*|songs?|melod\w*|sing\w*|lyrics?|voices?|speech|speak\w*|talk\w*|narrat\w*|"
+                           r"dialogue|words?|say\w*)\b", re.I)
+# a photographic video must not get cartoon sound design
+SFX_CARTOON_ONLY = re.compile(r"\b(cartoon\w*|boing\w*|slide whistle|sparkl\w*|comical|zany|playful)\b", re.I)
+
+SFX_SYSTEM = """You write the sound effects of a short explainer video: one prompt for each half of every shot. A prompt goes
+to a text-to-sound-effect model that makes a [[CLIP]] second sound from it. The speech, the narration and the music are made
+separately, so you write only effects and room sound, never anything spoken or sung.
+
+What a good prompt is:
+- [[MIN]] to [[MAX]] words describing only what is heard: the thing that makes the sound, its material or character, and how
+  the sound moves in time ("a single soft click, then a low electric hum"; "a slow wooden creak"; "a quick rising whoosh").
+  One or two sounds in a half, never a crowded soundscape.
+- Describe the sound the thing makes, not the picture. Never write music, a song, a melody, voices, speech, talking,
+  words or narration, not even as background: the model would put them in.
+- Fit the half. first_half_shows and second_half_shows say what is on screen in each half; the sound lands with that
+  action. When nothing on screen would make a sound, or a sound would only get in the way, return an empty string: silence
+  is a real choice and often the better one. Do not fill every half, and never fill one just to fill it.
+- A sound lasts [[CLIP]] seconds or less; a sudden one ("a single pop") is fine inside a longer clip.
+
+Match the video, in this order.
+1. The look decides the whole style of sound.
+[[LOOK]]
+2. The tone of the brief and audience come next, whatever the look. A serious subject (security, safety, health, money,
+   compliance, a warning) gets restrained, low sounds and fewer of them, even in a cartoon look: no comic sounds. A light,
+   playful subject can have brighter, bigger ones.
+3. Then the kind of each shot.
+[[KIND]]
+
+Return one entry per shot, in the same order, with the same ids: {"shots": [{"id", "first", "second"}]}. "first" is the
+sound of the first half and "second" of the second half."""
+
+SFX_LOOK_RULES = {
+    "illustrated": """   The pictures are flat cartoon illustrations, so the sound is cartoon sound design: light, stylised, a little
+   exaggerated and clean (a bubbly pop, a springy boing, a quick slide-whistle swoosh, a glittering sparkle, a soft
+   rubbery thud, a squeak). It is not recorded real-world foley: a cartoon door does not creak like a real one. Put the
+   word "cartoon" or "playful" in the prompt where it helps the model.""",
+    "realistic": """   The pictures are photographs of real people and places, so the sound is natural recorded foley and room sound: real
+   materials in real spaces (a wooden door creaking, paper sliding on a desk, keys clicking on a keyboard, a quiet office
+   hum). Never cartoon sounds: no boing, pop, sparkle, slide whistle or exaggeration. Name the material and the place
+   where it matters ("a heavy wooden door", "a small tiled room").""",
+    "slides": """   Every shot is a presentation slide explained by a presenter, so the sounds are subtle interface sounds that mark
+   what appears: a soft click, a gentle whoosh as an item slides in, a light tick or pop as a highlight appears, a
+   quiet rising tone for a reveal, a soft chime on the key point. Keep them sparse and quiet: the presenter carries the
+   shot, the effects only punctuate it. No room tone, no ambience.""",
+}
+
+SFX_KIND_RULES = {
+    "speaking": """   speaking: a character is talking on screen. Write only a quiet room or environment tone that fits the place, or
+   a small physical sound, or an empty string. Nothing that competes with speech and nothing made by the character's
+   mouth. The effects are also pushed down while anyone speaks.""",
+    "action": """   action: something visibly happens. Give the sound that action makes, landing when it happens.""",
+    "visual": """   visual: the topic itself is shown (an object, a place, a process, a screen). Give the sound that thing makes,
+   or the quiet character of the place.""",
+}
+SFX_SLIDES_KIND = """   In a presentation the presenter speaks in every shot, so the shot kinds do not change anything: use the interface
+   sounds above."""
+
+SFX_EXAMPLE = {
+    "illustrated": [
+        {"id": "example1", "first": "a bubbly cartoon pop with a light sparkle",
+         "second": "a springy playful boing, then a soft quick swoosh"},
+        {"id": "example2", "first": "", "second": "a soft rubbery thud"}],
+    "realistic": [
+        {"id": "example1", "first": "a heavy wooden door creaking slowly open in a quiet hallway",
+         "second": "soft footsteps on a carpeted floor, then a gentle door latch click"},
+        {"id": "example2", "first": "", "second": "a quiet office hum with a single keyboard click"}],
+    "slides": [
+        {"id": "example1", "first": "a soft click, then a gentle whoosh as the title slides in",
+         "second": "a light pop as the highlight circle appears"},
+        {"id": "example2", "first": "", "second": "a quiet rising tone, then a soft chime"}],
+}
+
+
+class SfxIn(Brief):
+    shots: list[Shot] = Field(min_length=1)
+
+
+def _sfx_system(look: str, kinds: set[str], seconds: int = h3.DEFAULT_CLIP_SECONDS) -> str:
+    """The sound-effect instructions for this video: only the look's style and the kinds of shot it has."""
+    kind_rules = SFX_SLIDES_KIND if look == "slides" else "\n".join(SFX_KIND_RULES[k] for k in KINDS if k in kinds)
+    text = SFX_SYSTEM.replace("[[LOOK]]", SFX_LOOK_RULES[look]).replace("[[KIND]]", kind_rules) \
+        .replace("[[MIN]]", str(SFX_MIN_WORDS)).replace("[[MAX]]", str(SFX_MAX_WORDS))
+    return _timed(text, seconds)
+
+
+def _sfx_schema() -> dict:
+    return _obj(shots=_arr(_obj(id=_STR, first=_STR, second=_STR)))
+
+
+def _sfx_problems(look: str, got: list[dict]) -> list[str]:
+    problems = []
+    for g in got:
+        for k in ("first", "second"):
+            effect = g[k].strip()
+            if not effect:
+                continue
+            words = len(effect.split())
+            if not SFX_MIN_WORDS <= words <= SFX_MAX_WORDS:
+                problems.append(f"{g['id']} {k} has {words} words, needs {SFX_MIN_WORDS} to {SFX_MAX_WORDS} "
+                                f"(or an empty string for silence): \"{effect}\"")
+            if SFX_NOT_SOUND.search(effect):
+                problems.append(f"{g['id']} {k} mentions \"{SFX_NOT_SOUND.search(effect).group(0)}\": speech, singing and "
+                                f"music are made separately, so describe only the sound of things: \"{effect}\"")
+            if look == "realistic" and SFX_CARTOON_ONLY.search(effect):
+                problems.append(f"{g['id']} {k} is a cartoon sound (\"{SFX_CARTOON_ONLY.search(effect).group(0)}\") in a "
+                                f"photographic video: use a natural recorded sound: \"{effect}\"")
+    if got and not any(g[k].strip() for g in got for k in ("first", "second")):
+        problems.append("every half is empty: write an effect wherever something on screen makes a sound")
+    return problems
+
+
+@router.post("/sfx")
+def write_sfx(body: SfxIn) -> dict:
+    if any(not (s.motion_a.strip() and s.motion_b.strip()) for s in body.shots):
+        raise HTTPException(422, "every shot needs its motion text first: generate the frame prompts, or write them")
+    ids = [s.id for s in body.shots]
+    shots = [{"id": s.id, "title": s.title, "kind": s.kind, "idea": s.beat,
+              "first_half_shows": s.motion_a, "second_half_shows": s.motion_b} for s in body.shots]
+    user = (f"{_brief_block(body)}\n\nShots, in order:\n{json.dumps(shots, indent=1, ensure_ascii=False)}\n\n"
+            "Worked example of the style and length for this look (a different video; never reuse its sounds):\n"
+            + json.dumps({"shots": SFX_EXAMPLE[body.look]}, indent=1, ensure_ascii=False))
+
+    def check(data: dict) -> dict:
+        got = data["shots"]
+        problems = _require_ids(got, ids, "shots") or _sfx_problems(body.look, got)
+        if problems:
+            raise ValueError("\n".join(problems))
+        return {"scenes": [{"id": g["id"], "sfx_a": g["first"].strip(), "sfx_b": g["second"].strip()} for g in got]}
+
+    return _generate(_sfx_system(body.look, {s.kind for s in body.shots}, body.clip_seconds), user, "sfx",
+                     _sfx_schema(), check)
