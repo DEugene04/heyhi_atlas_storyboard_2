@@ -407,6 +407,18 @@ def test_effects_are_ducked_under_speech_and_left_alone_when_nobody_speaks(tmp_p
     assert "sidechaincompress" not in without and "[sfx]apad[aout]" in without
 
 
+def test_a_preview_works_when_a_final_video_exists_but_executing_still_refuses_to_overwrite(tmp_path, capsys):
+    d = _data()
+    final = tmp_path / "final" / "video.mp4"
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"old")
+    out = _assemble(tmp_path, capsys, d, effects=[("scene1_shot1", "a")], sfx_volume=0.15)
+    assert "volume=0.15[sfx]" in out or "volume=0.15" in out                   # the preview shows the volume that was asked for
+    with pytest.raises(FileExistsError, match="Output exists"):
+        _assemble(tmp_path, capsys, d, execute=True)
+    assert final.read_bytes() == b"old"
+
+
 def test_a_project_without_effects_is_assembled_exactly_as_before(tmp_path, capsys):
     out = _assemble(tmp_path, capsys, _data(scenes=[_scene(kind="speaking", voice="Alex")]), voices=[("scene1_shot1", "a")])
     assert "adelay=0|0" in out and "sfx" not in out and "sidechaincompress" not in out

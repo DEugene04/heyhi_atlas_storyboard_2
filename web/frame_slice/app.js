@@ -630,9 +630,18 @@ function stage4() {
   const root = $("#stage4");
   if (!state.id || !state.manifest) { swap(root, head(4, "Assemble", ""), needProject()); return; }
   const doAssemble = async execute => {
+    // a number field shows "0,15" in a decimal-comma browser and may hand over "" or "0,15": read it ourselves, so a
+    // volume is never lost (the server would fall back to its default for "") and a bad one is said out loud
+    const volume = (sel, label) => {
+      const text = $(sel).value.trim().replace(",", "."), n = Number(text);
+      if (!text || !Number.isFinite(n) || n < 0 || n > 1) { notice(`${label} must be a number from 0 to 1 (you have "${$(sel).value}").`, true); return null; }
+      return n;
+    };
+    const music = volume("#aVol", "Music volume"), sfx = volume("#aSfxVol", "Sound effects volume");
+    if (music === null || sfx === null) return;
     const fd = new FormData();
     fd.append("execute", execute); fd.append("replace", $("#aReplace").checked);
-    fd.append("music_volume", $("#aVol").value); fd.append("sfx_volume", $("#aSfxVol").value);
+    fd.append("music_volume", music); fd.append("sfx_volume", sfx);
     if ($("#aVoice").files[0]) fd.append("voice", $("#aVoice").files[0]);
     if ($("#aMusic").files[0]) fd.append("music", $("#aMusic").files[0]);
     return run(execute ? "Assembling" : "Planning assembly", "Trimming and joining clips with ffmpeg…", async () => {

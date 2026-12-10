@@ -1242,7 +1242,7 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     if missing:
         raise FileNotFoundError(f"Missing {len(missing)} clips; first: {missing[0]}")
     output = out / "final" / "video.mp4"
-    if output.exists():
+    if args.execute and output.exists():             # a preview only prints the command, so it may look at an existing video
         raise FileExistsError(f"Output exists; move it before reassembling: {output}")
     inputs = [item for path in clips for item in ("-i", str(path))]
     total_seconds = args.clip_seconds * len(clips)
