@@ -164,7 +164,7 @@ NARRATOR_LEAD = 0.5                # seconds of quiet before the narrator starts
 NARRATOR_FADE = 0.12               # the line fades out over this long, so it never ends on a click or hiss
 NARRATOR_TAIL = 0.3                # and after the line, so the narrator can breathe before the next one
 DEFAULT_SFX_STEPS = 50             # Stable Audio Open: 50 and 100 steps sound the same, 50 takes half the time
-DEFAULT_SFX_VOLUME = 0.35          # about -9 dB: effects sit under the speech
+DEFAULT_SFX_VOLUME = 0.2           # about -14 dB: effects sit well under the speech (0.35, -9 dB, was too loud)
 SFX_FADE_IN = 0.02                 # an effect fades in and out so a slot boundary never clicks
 SFX_FADE_OUT = 0.15
 # While anyone speaks the effects are pushed down by this compressor (the speech is its key), then come back up.

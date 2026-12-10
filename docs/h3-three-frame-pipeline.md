@@ -188,7 +188,7 @@ The model needs torch and diffusers, which the Atlas environment does not have, 
 
 The model is gated: accept its licence on Hugging Face (`stabilityai/stable-audio-open-1.0`) and `hf download` it. It is under the Stability AI Community License, free below US$1M yearly revenue. The server process must be in the group that owns the model folder (`sharedfolder` on the box): a process started before the user was added to the group cannot read it, and the UI's button stays disabled (`capabilities.sfx_model` false).
 
-**In the cut.** `assemble --sfx-volume 0.35` (the UI has a field) places each half's effects file at its clip's start, under the speech. While anyone speaks the effects are pushed down by a compressor keyed on the speech, then come back up. The effects need no speech to exist: music may ride on effects alone.
+**In the cut.** `assemble --sfx-volume 0.2` (the default; 0.35 was too loud) (the UI has a field) places each half's effects file at its clip's start, under the speech. While anyone speaks the effects are pushed down by a compressor keyed on the speech, then come back up. The effects need no speech to exist: music may ride on effects alone.
 
 ## 5. Assemble locally
 

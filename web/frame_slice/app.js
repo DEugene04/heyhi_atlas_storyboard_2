@@ -714,7 +714,7 @@ function stage4() {
       h("div", { class: "field" }, h("label", {}, `Narration (.mp3 .wav .m4a)${s.has_voice ? " — one is saved; choose a file to replace it" : ""}`), h("input", { id: "aVoice", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
       h("div", { class: "field" }, h("label", {}, `Music, needs narration or voiced speaking clips${s.has_music ? " — one is saved" : ""}`), h("input", { id: "aMusic", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
       h("div", { class: "field" }, h("label", {}, "Music volume (0–1)"), h("input", { id: "aVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.1 })),
-      h("div", { class: "field" }, h("label", {}, `Sound effects volume (0–1)${s.sfx_sounds ? "" : " — no effects yet"}`), h("input", { id: "aSfxVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.35 })),
+      h("div", { class: "field" }, h("label", {}, `Sound effects volume (0–1)${s.sfx_sounds ? "" : " — no effects yet"}`), h("input", { id: "aSfxVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.2 })),
       h("div", { class: "field" }, h("label", {}, "Existing final video"),
         h("label", { class: "muted" }, h("input", { id: "aReplace", type: "checkbox", style: "width:auto;margin-right:8px" }), "Replace it (the script refuses to overwrite)"))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Free, local ffmpeg."),
