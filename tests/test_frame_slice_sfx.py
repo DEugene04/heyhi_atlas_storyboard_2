@@ -387,7 +387,7 @@ def _assemble(tmp_path, capsys, data, voices=(), effects=(), **kw):
         h3.sfx_path(tmp_path, sid, phase).parent.mkdir(parents=True, exist_ok=True)
         h3.sfx_path(tmp_path, sid, phase).write_bytes(b"w")
     args = Namespace(**{**dict(execute=False, seconds=5.0, clip_seconds=5.0, voice=None, music=None, music_volume=0.1,
-                               sfx_volume=0.35), **kw})
+                               sfx_volume=0.35, subtitles="none"), **kw})
     h3.assemble_video(args, data, tmp_path)
     return capsys.readouterr().out
 
@@ -457,7 +457,7 @@ def test_real_audio_effects_duck_under_speech_and_still_play_after_the_last_voic
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=2", "-af", "apad",
                     "-t", "5", "-ac", "1", "-ar", "24000", str(voice)], check=True)
     h3.assemble_video(Namespace(execute=True, seconds=5.0, clip_seconds=5.0, voice=None, music=None, music_volume=0.1,
-                                sfx_volume=0.35), d, tmp_path)
+                                sfx_volume=0.35, subtitles="none"), d, tmp_path)
     final = tmp_path / "final" / "video.mp4"
     effect_alone = _level(h3.sfx_path(tmp_path, "scene1_shot1", "a"), 0, 5) + 20 * __import__("math").log10(0.35)
     assert abs(_level(final, 2.6, 1.9) - effect_alone) < 1.0          # after the speech: the effect at its set level

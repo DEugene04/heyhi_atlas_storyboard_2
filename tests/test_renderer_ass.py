@@ -79,7 +79,7 @@ def _build(tmp_path, monkeypatch, cues, style=None, w=1280, h=720):
     srt = tmp_path / "subs.srt"
     srt.write_text("")
     renderer._burn_ass_boxed(tmp_path, tmp_path / "in.mp4", srt,
-                             tmp_path / "out.mp4", style or DEFAULT_STYLE)
+                             tmp_path / "out.mp4", style or DEFAULT_STYLE, "English")
     return (tmp_path / "subs.ass").read_text(encoding="utf-8"), calls["args"]
 
 

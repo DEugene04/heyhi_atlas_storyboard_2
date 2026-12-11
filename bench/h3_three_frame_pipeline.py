@@ -961,10 +961,10 @@ BLIP_MAX_S = 0.25                  # a sound this short ...
 BLIP_GAP_S = 0.12                  # ... after a gap this quiet is a stray click, not a word
 
 
-def speech_end(path: Path) -> float:
-    """Seconds into a take where its last word ends. ElevenLabs sometimes adds a short click or a "t" after the
-    line, a blip that comes back after a quiet gap; it is louder than the noise floor, so trimming silence leaves
-    it in. Any short sound after a gap is therefore dropped as well."""
+def speech_span(path: Path) -> tuple[float, float]:
+    """Seconds into a take where its first word starts and its last word ends. ElevenLabs sometimes adds a short
+    click or a "t" after the line, a blip that comes back after a quiet gap; it is louder than the noise floor, so
+    trimming silence leaves it in. Any short sound after a gap is therefore dropped as well."""
     import wave
 
     import numpy as np
@@ -991,7 +991,12 @@ def speech_end(path: Path) -> float:
             merged.append(run)
     while len(merged) > 1 and (merged[-1][1] - merged[-1][0]) * 0.01 < BLIP_MAX_S:
         merged.pop()
-    return merged[-1][1] * 0.01 if merged else len(samples) / rate
+    return (merged[0][0] * 0.01, merged[-1][1] * 0.01) if merged else (0.0, len(samples) / rate)
+
+
+def speech_end(path: Path) -> float:
+    """Seconds into a take where its last word ends (see speech_span)."""
+    return speech_span(path)[1]
 
 
 def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, tts=None) -> None:
@@ -1229,6 +1234,44 @@ def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Pat
             print(f"Saved {target}", flush=True)
 
 
+SUBTITLE_METHODS = ("boxed", "ass", "libass", "drawtext", "auto", "none")   # the renderer's burn methods, or no captions
+
+
+def caption_cues(data: dict, out: Path, clip_seconds: float) -> list[tuple[int, int, str]]:
+    """One caption per spoken half, on the assembled video's timeline: the half's line, shown from where its first
+    word starts to where its last word ends in the audio that is laid over that half (the narrator's take or the
+    character's converted voice). A half with no line or no audio gets no caption."""
+    sys.path.insert(0, str(ROOT))
+    from app.pipeline.renderer import fit_cue
+    cues = []
+    halves = [(sc, ph) for sc in data["scenes"] for ph, _, _ in scene_halves(sc)]
+    for i, (scene, phase) in enumerate(halves):
+        line, audio = spoken_line(scene, phase), audio_path(out, scene, phase)
+        if not line or not _rendered(audio):
+            continue
+        first, last = speech_span(audio)
+        slot_start, slot_end = round(i * clip_seconds * 1000), round((i + 1) * clip_seconds * 1000)
+        start = slot_start + round(first * 1000)
+        cues.append(fit_cue(start, slot_start + round(last * 1000) - start, slot_start, slot_end) + (line,))
+    return cues
+
+
+def burn_captions(args: argparse.Namespace, data: dict, out: Path, plain: Path, target: Path) -> None:
+    """Burn the captions into the assembled video with the renderer the studio and the PDF review flow use
+    (same wrapping, merging, styles and burn methods): plain -> target. The SRT stays in final/subs.srt."""
+    sys.path.insert(0, str(ROOT))
+    from app.pipeline.renderer import burn_subtitles, write_srt
+    cues = caption_cues(data, out, args.clip_seconds)
+    if not cues:
+        print("No spoken lines with audio to caption; the video has no subtitles.")
+        plain.replace(target)
+        return
+    srt = write_srt(cues, target.parent / "subs.srt")
+    burned = burn_subtitles(target.parent, plain, srt, method=args.subtitles, language=data.get("language"))
+    burned.replace(target)
+    print(f"Burned {len(cues)} captions ({args.subtitles}); the video without them is {plain}")
+
+
 def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     if not 0 < args.clip_seconds <= args.seconds:
         raise ValueError("--clip-seconds must be positive and no longer than --seconds")
@@ -1236,6 +1279,8 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
         raise ValueError("--music-volume must be between 0 and 1")
     if not 0 <= args.sfx_volume <= 1:
         raise ValueError("--sfx-volume must be between 0 and 1")
+    if args.subtitles not in SUBTITLE_METHODS:
+        raise ValueError(f"--subtitles must be one of {', '.join(SUBTITLE_METHODS)}")
     clips = [clip_path(out, scene["id"], phase)
              for scene in data["scenes"] for phase, _, _ in scene_halves(scene)]
     missing = [path for path in clips if not path.is_file()]
@@ -1244,6 +1289,8 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     output = out / "final" / "video.mp4"
     if args.execute and output.exists():             # a preview only prints the command, so it may look at an existing video
         raise FileExistsError(f"Output exists; move it before reassembling: {output}")
+    captioned = args.subtitles != "none"
+    plain = output.with_name("video_no_subtitles.mp4") if captioned else output   # ffmpeg writes this; captions go on top
     inputs = [item for path in clips for item in ("-i", str(path))]
     total_seconds = args.clip_seconds * len(clips)
     # Converted character voices (voice stage) and the narrator's takes (narrate stage), one per half,
@@ -1331,13 +1378,16 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     else:
         command += ["-an"]
     command += ["-c:v", "libx264", "-crf", "19", "-preset", "medium",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-t", str(total_seconds), str(output)]
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-t", str(total_seconds), str(plain)]
     print(shlex.join(command))
     if not args.execute:
-        print("Preview only. Add --execute to assemble the video.")
+        print("Preview only. Add --execute to assemble the video." +
+              (f" Subtitles ({args.subtitles}) are burned in afterwards." if captioned else ""))
         return
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(command, check=True)
+    if captioned:
+        burn_captions(args, data, out, plain, output)
     print(output)
 
 
@@ -1373,6 +1423,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--music-volume", type=float, default=0.10)
     parser.add_argument("--sfx-volume", type=float, default=DEFAULT_SFX_VOLUME,
                         help="Level of the sound effects under the speech (0 to 1)")
+    parser.add_argument("--subtitles", choices=SUBTITLE_METHODS, default="boxed",
+                        help="Burn each spoken line in as a subtitle with this renderer method (boxed is the studio's "
+                             "rounded box); none leaves the video without")
     parser.add_argument("--sfx-steps", type=int, default=DEFAULT_SFX_STEPS,
                         help="Stable Audio Open sampling steps for the sound effects")
     args = parser.parse_args(argv)

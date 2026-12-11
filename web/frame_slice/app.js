@@ -641,7 +641,7 @@ function stage4() {
     if (music === null || sfx === null) return;
     const fd = new FormData();
     fd.append("execute", execute); fd.append("replace", $("#aReplace").checked);
-    fd.append("music_volume", music); fd.append("sfx_volume", sfx);
+    fd.append("music_volume", music); fd.append("sfx_volume", sfx); fd.append("subtitles", $("#aSubs").value);
     if ($("#aVoice").files[0]) fd.append("voice", $("#aVoice").files[0]);
     if ($("#aMusic").files[0]) fd.append("music", $("#aMusic").files[0]);
     return run(execute ? "Assembling" : "Planning assembly", "Trimming and joining clips with ffmpeg…", async () => {
@@ -724,6 +724,8 @@ function stage4() {
       h("div", { class: "field" }, h("label", {}, `Music, needs narration or voiced speaking clips${s.has_music ? " — one is saved" : ""}`), h("input", { id: "aMusic", type: "file", accept: ".mp3,.wav,.m4a,audio/*" })),
       h("div", { class: "field" }, h("label", {}, "Music volume (0–1)"), h("input", { id: "aVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.1 })),
       h("div", { class: "field" }, h("label", {}, `Sound effects volume (0–1)${s.sfx_sounds ? "" : " — no effects yet"}`), h("input", { id: "aSfxVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.2 })),
+      h("div", { class: "field" }, h("label", {}, "Subtitles (each spoken line, timed to its audio)"),
+        h("select", { id: "aSubs" }, h("option", { value: "boxed" }, "Rounded box (same as the studio)"), h("option", { value: "ass" }, "Rounded box, one ASS file (needs libass)"), h("option", { value: "none" }, "None"))),
       h("div", { class: "field" }, h("label", {}, "Existing final video"),
         h("label", { class: "muted" }, h("input", { id: "aReplace", type: "checkbox", style: "width:auto;margin-right:8px" }), "Replace it (the script refuses to overwrite)"))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Free, local ffmpeg."),
