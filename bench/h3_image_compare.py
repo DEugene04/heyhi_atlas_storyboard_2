@@ -20,6 +20,7 @@ import base64
 import html
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -79,6 +80,7 @@ class H3ImageClient:
             cmd = [*self.cmd, "-p", self.picture_tags(prompt), "-W", width, "-H", height, "-o", str(target)]
             for ref in references:
                 cmd += ["-r", ref]
+            print("sd-cli:", shlex.join(cmd), flush=True)       # to compare with a command that works by hand
             subprocess.run(cmd, env=self.env, check=True)
             data = base64.b64encode(target.read_bytes()).decode()
         return SimpleNamespace(data=[SimpleNamespace(b64_json=data)])
