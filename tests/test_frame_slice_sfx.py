@@ -134,16 +134,21 @@ def test_a_time_never_comes_from_the_model():
 
 
 def test_a_sound_that_cannot_be_trusted_is_dropped_with_its_reason():
-    events = [_ev(t) for t in (0.1, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.7)]
-    got = _trusted(events=events, moves=[(1, COIN, "high"), (2, "soft background music with a coin", "high"), (3, "pop", "high"),
-                                         (4, COIN, "low"), (5, "a springy boing as it lands", "high"), (6, "", "high"),
-                                         (8, COIN, "high")])                    # 7 is not answered
+    events = [_ev(t) for t in (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.7)]
+    got = _trusted(events=events, moves=[(1, "soft background music with a coin", "high"), (2, "pop", "high"),
+                                         (3, COIN, "low"), (4, "a springy boing as it lands", "high"), (5, "", "high"),
+                                         (7, COIN, "high")])                    # 6 is not answered
     assert got["effects"] == []
     reasons = " | ".join(got["dropped"])
-    for expect in ("too early", "music", "needs 3 to 18", "low confidence", "cartoon", "no sound for it", "did not answer",
+    for expect in ("music", "needs 3 to 18", "low confidence", "cartoon", "no sound for it", "did not answer",
                    "too close to the end"):
         assert expect in reasons
-    assert len(got["dropped"]) == 8
+    assert len(got["dropped"]) == 7
+
+
+def test_a_movement_that_starts_before_the_earliest_time_gets_its_sound_placed_there():
+    got = _trusted(events=[_ev(0.08)], moves=[(1, COIN, "high")])
+    assert got["dropped"] == [] and [e["at"] for e in got["effects"]] == [designer.EARLIEST_AT]
 
 
 def test_the_same_cartoon_sound_is_fine_in_a_cartoon_and_slides_get_no_ambience():

@@ -30,6 +30,7 @@ from app.paths import REPO_ROOT
 
 SOUND_MIN_WORDS, SOUND_MAX_WORDS = 3, 18
 MAX_EFFECTS = 6                       # one-offs per clip (a slide can animate several things in turn)
+EARLIEST_AT = 0.3                     # a sound never starts before this (a movement that starts sooner is placed here)
 EFFECT_TAIL = 0.25                    # seconds a sound rings on after its movement ends
 SOUND_SHORTEST, SOUND_LONGEST = 0.4, 2.0   # the shortest worth hearing; the longest the sound model is asked for
 CONFIDENCES = ("high", "medium", "low")
@@ -146,7 +147,8 @@ def sound_length(event: dict) -> float:
 
 def keep_trusted(answer: dict, look: str, events: list[dict], seconds: float, min_room: float, min_gap: float) -> dict:
     """What can be trusted of the model's answer: {"ambience": str, "effects": [{at, sound, see, length}], "dropped": [why]}.
-    Each effect is at the START of the measured movement it answers (never a time of the model's own), in time order;
+    Each effect is at the START of the measured movement it answers (never a time of the model's own; a movement that
+    starts before EARLIEST_AT is placed at EARLIEST_AT), in time order;
     one too close to an earlier one is dropped."""
     dropped, effects = [], []
     ambience = (answer.get("ambience") or "").strip()
@@ -160,18 +162,16 @@ def keep_trusted(answer: dict, look: str, events: list[dict], seconds: float, mi
     for item in answer.get("movements", []):
         answered.setdefault(item["movement"], item)
     for number, event in enumerate(events, start=1):
-        item, at = answered.get(number), event["start"]
+        item, at = answered.get(number), max(event["start"], EARLIEST_AT)
         sound = (item["sound"] if item else "").strip()
         seen = (item["see"] if item else "").strip()
-        label = f"movement {number} at {at:.2f} s ({seen or 'not answered'})"
+        label = f"movement {number} at {event['start']:.2f} s ({seen or 'not answered'})"
         if not item:
             dropped.append(f"{label}: the model did not answer it")
         elif not sound:
             dropped.append(f"{label}: no sound for it")
         elif item["confidence"] == "low":
             dropped.append(f"{label}: low confidence in \"{sound}\"")
-        elif at < 0.3:
-            dropped.append(f"{label}: too early in the clip")
         elif at > seconds - min_room:
             dropped.append(f"{label}: too close to the end of the clip")
         elif (why := problem_with_sound(look, sound)):
