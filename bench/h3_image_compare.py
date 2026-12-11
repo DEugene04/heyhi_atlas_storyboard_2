@@ -52,10 +52,19 @@ class H3ImageClient:
         self.env = {**os.environ, **({"CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else {})}
         self.images = self
 
-    @staticmethod
-    def picture_tags(prompt: str) -> str:
-        """The pipeline numbers references 'Image 1'; H3 reads them as '<Picture 1>'."""
-        return re.sub(r"\bImage (\d+)\b", r"<Picture \1>", prompt)
+    # H3-Image edits its first reference: given "Picture 1 is a reference page, use its designs" it returns the page
+    # itself (tested). Saying it is a style guide for a new scene is what makes it draw one.
+    SHEET_START_MARKER = "style and asset reference page"
+    SHEET_START_RULE = ("Use <Picture 1> only as a style guide for palette, illustration style, line weight and "
+                        "character design. Draw a completely new, full-frame scene from the description below; do not "
+                        "reproduce the page, its grid, its icons or its layout. ")
+
+    @classmethod
+    def picture_tags(cls, prompt: str) -> str:
+        """The pipeline numbers references 'Image 1'; H3 reads them as '<Picture 1>'. A start frame made from
+        the style sheet also gets the style-guide-only rule first."""
+        tagged = re.sub(r"\bImage (\d+)\b", r"<Picture \1>", prompt)
+        return cls.SHEET_START_RULE + tagged if cls.SHEET_START_MARKER in tagged else tagged
 
     def generate(self, *, model: str, prompt: str, size: str, quality: str):
         return self._run(prompt, size, [])
