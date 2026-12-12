@@ -53,19 +53,25 @@ class H3ImageClient:
         self.env = {**os.environ, **({"CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else {})}
         self.images = self
 
-    # H3-Image edits its first reference: given "Picture 1 is a reference page, use its designs" it returns the page
-    # itself (tested). Saying it is a style guide for a new scene is what makes it draw one.
+    # H3-Image edits its first reference. Tested on one start frame (bench/h3_image_probe.py): the pipeline's prompt
+    # (sheet described as a reference page, plus the long style paragraph) returns the sheet itself, and so does the
+    # short prompt with the style paragraph added; the short prompt alone draws the scene in the sheet's style.
     SHEET_START_MARKER = "style and asset reference page"
-    SHEET_START_RULE = ("Use <Picture 1> only as a style guide for palette, illustration style, line weight and "
-                        "character design. Draw a completely new, full-frame scene from the description below; do not "
-                        "reproduce the page, its grid, its icons or its layout. ")
+    PEOPLE_MARKER = "is a real photograph of"
 
     @classmethod
     def picture_tags(cls, prompt: str) -> str:
-        """The pipeline numbers references 'Image 1'; H3 reads them as '<Picture 1>'. A start frame made from
-        the style sheet also gets the style-guide-only rule first."""
+        """The pipeline numbers references 'Image 1'; H3 reads them as '<Picture 1>'. A start frame made from the
+        style sheet is sent as 'style guide only + the scene' (the sheet carries the style, so the style text is
+        left out). One with a person's photograph attached keeps the whole prompt: not tested."""
         tagged = re.sub(r"\bImage (\d+)\b", r"<Picture \1>", prompt)
-        return cls.SHEET_START_RULE + tagged if cls.SHEET_START_MARKER in tagged else tagged
+        if cls.SHEET_START_MARKER not in tagged or cls.PEOPLE_MARKER in tagged:
+            return tagged
+        scene = re.search(r"^Scene: (.+)$", tagged, re.M)
+        if scene is None:
+            raise ValueError("a start frame prompt has no 'Scene:' line to send H3-Image")
+        return ("Use <Picture 1> only as a style guide. Draw a completely new scene: "
+                f"{scene.group(1).strip()} Do not reproduce the page layout.")
 
     def generate(self, *, model: str, prompt: str, size: str, quality: str):
         return self._run(prompt, size, [])
