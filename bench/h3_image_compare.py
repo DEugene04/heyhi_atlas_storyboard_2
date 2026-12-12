@@ -12,6 +12,10 @@ the same manifest and character photographs (and any frame the user uploaded), a
     python -m bench.h3_image_compare fs_9452520f --execute --scene scene1_shot1   # a quick first look
 
 Finished images are kept, so a failed or stopped run resumes where it stopped.
+
+What was found (project fs_636ba18b, December 2026): start frames made from the style sheet are good. Frames that
+edit the previous frame are not: each edit adds grain and the end frame (an edit of an edit) is covered in noise, at
+2752x1536 and at 1536x864 alike. Prompts that make H3-Image behave are in `H3ImageClient.picture_tags`.
 """
 from __future__ import annotations
 
@@ -20,7 +24,6 @@ import base64
 import html
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -54,12 +57,11 @@ class H3ImageClient:
         self.env = {**os.environ, **({"CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else {})}
         self.images = self
 
-    # H3-Image edits its first reference. Tested on one start frame (bench/h3_image_probe.py): the pipeline's prompt
-    # (sheet described as a reference page, plus the long style paragraph) returns the sheet itself, and so does the
-    # short prompt with the style paragraph added; the short prompt alone draws the scene in the sheet's style.
-    SHEET_START_MARKER = "style and asset reference page"
+    # H3-Image edits its first reference, so the pipeline's wording ("<Picture 1> is a reference page, use its
+    # designs, ...") makes it return the page itself, and so does the long style paragraph. Sent as "style guide
+    # only + the scene" it draws the scene in the sheet's style.
+    SHEET_START_MARKER = "is the project's style and asset reference page"   # a start frame, not the sheet itself
     PEOPLE_MARKER = "is a real photograph of"
-
     EDIT_MARKER = "and the edit target"
     EDIT_KEEP = ("Keep everything else exactly the same: the same character design, line weight, palette, "
                  "background and composition.")
@@ -97,7 +99,6 @@ class H3ImageClient:
             cmd = [*self.cmd, "-p", self.picture_tags(prompt), "-W", width, "-H", height, "-o", str(target)]
             for ref in references:
                 cmd += ["-r", ref]
-            print("sd-cli:", shlex.join(cmd), flush=True)       # to compare with a command that works by hand
             subprocess.run(cmd, env=self.env, check=True)
             data = base64.b64encode(target.read_bytes()).decode()
         return SimpleNamespace(data=[SimpleNamespace(b64_json=data)])
