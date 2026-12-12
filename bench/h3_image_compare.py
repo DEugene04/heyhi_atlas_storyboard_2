@@ -37,8 +37,9 @@ DEFAULT_SD_CLI = Path("/srv/sd-cpp-build/bin/sd-cli")
 DEFAULT_DIFFUSION = MODELS / "image" / "minimax_h3_image_pruned-Q8_0.gguf"
 DEFAULT_VAE = MODELS / "image" / "vae" / "minimax_h3_image_vae_fp16.safetensors"
 DEFAULT_LLM = MODELS / "gguf" / "qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
-# H3-Image works from about 4 MP and is best near 16 MP (model card); 16:9 sides that are multiples of 16.
-DEFAULT_SIZE = "2752x1536"
+# The model card says H3-Image is best from about 4 MP (2752x1536), but there an edit (middle/end frame) comes out
+# covered in noise (tested); at 1536x864 it is clean, and that is the size of the gpt-image-2 frames.
+DEFAULT_SIZE = "1536x864"
 SUFFIX = "_h3image"
 
 
@@ -59,12 +60,22 @@ class H3ImageClient:
     SHEET_START_MARKER = "style and asset reference page"
     PEOPLE_MARKER = "is a real photograph of"
 
+    EDIT_MARKER = "and the edit target"
+    EDIT_KEEP = ("Keep everything else exactly the same: the same character design, line weight, palette, "
+                 "background and composition.")
+
     @classmethod
     def picture_tags(cls, prompt: str) -> str:
         """The pipeline numbers references 'Image 1'; H3 reads them as '<Picture 1>'. A start frame made from the
         style sheet is sent as 'style guide only + the scene' (the sheet carries the style, so the style text is
-        left out). One with a person's photograph attached keeps the whole prompt: not tested."""
+        left out); a middle or end frame as one edit sentence. One with a person's photograph attached keeps the
+        whole prompt: not tested."""
         tagged = re.sub(r"\bImage (\d+)\b", r"<Picture \1>", prompt)
+        if cls.EDIT_MARKER in tagged:
+            change = re.search(r"^Visible change: (.+)$", tagged, re.M)
+            if change is None:
+                raise ValueError("an edit prompt has no 'Visible change:' line to send H3-Image")
+            return f"Edit <Picture 1>: {change.group(1).strip()} {cls.EDIT_KEEP}"
         if cls.SHEET_START_MARKER not in tagged or cls.PEOPLE_MARKER in tagged:
             return tagged
         scene = re.search(r"^Scene: (.+)$", tagged, re.M)
