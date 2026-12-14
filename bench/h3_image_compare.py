@@ -199,6 +199,8 @@ def run_projects(client, projects: list[str], only_scenes: list[str], execute: b
     for project_id in projects:
         source, target, data = prepare_project(project_id, suffix, prompts, reuse)
         scenes = h3.selected_scenes(data, only_scenes)
+        if hasattr(client, "use_project"):          # a client that needs the manifest (e.g. its character designs)
+            client.use_project(data)
         print(f"== {project_id} -> {target}")
         if "sheet" in data:
             h3.generate_sheet(args, data, target, client)
