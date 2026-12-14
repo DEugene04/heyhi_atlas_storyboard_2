@@ -502,14 +502,16 @@ function stage2() {
   const missing = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && !s.upload.includes(p)).length, 0);
   const awaiting = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && s.upload.includes(p)).length, 0);
   const doFrames = async execute => {
-    const replace = $("#fsReplace").checked;
+    // read the form before run() redraws the page: a redraw puts every field back to its default
+    const form = { replace: $("#fsReplace").checked, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value) };
+    const replace = form.replace;
     if (execute && !await confirmAction(replace
       ? "Delete the selected scenes' existing frames and generate them all again with the OpenAI image API?\nThis spends credits. Clips already rendered stay as they are, so render them again with “replace” too."
       : `Generate ${missing} missing frame(s) with the OpenAI image API?\nThis spends credits. Existing frames are kept.`, replace ? "Replace" : "Generate")) return;
     return run(execute ? "Generating frames" : "Planning frames", "Each frame is one image call; start → middle → end run in order…", async () => {
       const stop = execute ? await trackProgress("frames", "frames ready") : () => {};
       try {
-      const out = await post(`/projects/${state.id}/frames`, { execute, replace, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value) });
+      const out = await post(`/projects/${state.id}/frames`, { execute, ...form });
       state.log = out.log; state.bust = Date.now();
       } finally { stop(); }
     });
@@ -518,9 +520,10 @@ function stage2() {
   const sheetGate = sh.configured && !sh.exists && state.status.scenes.some(sc => !sc.upload.includes("start") && !sc.frames.start);
   const anyFrame = state.status.scenes.some(sc => Object.values(sc.frames).some(Boolean));
   const doSheet = async (execute, replace = false) => {
+    const image_quality = $("#shQuality").value;       // read before run() redraws the page
     if (execute && !await confirmAction(replace ? "Replace the style sheet with a new one?\nThis is one paid image call." : "Generate the style sheet with the OpenAI image API?\nThis is one paid image call.", "Generate")) return;
     return run(execute ? "Generating style sheet" : "Planning style sheet", "One image call…", async () => {
-      const out = await post(`/projects/${state.id}/sheet`, { execute, replace, image_quality: $("#shQuality").value });
+      const out = await post(`/projects/${state.id}/sheet`, { execute, replace, image_quality });
       state.log = out.log; state.bust = Date.now();
     });
   };
@@ -594,12 +597,14 @@ function stage3() {
   if (!state.id || !state.manifest) { swap(root, head(3, "Render", ""), needProject()); return; }
   const ready = state.status.scenes.every(s => Object.values(s.frames).every(Boolean));
   const doRender = async execute => {
+    // read the form before run() redraws the page: a redraw unticks "replace" and resets scene, resolution, steps and seed
+    const form = { scene: sceneArg("#rScene"), replace: $("#rReplace").checked, resolution: $("#rRes").value,
+      steps: Number($("#rSteps").value), seed: Number($("#rSeed").value) };
     if (execute && !await confirmAction("Render with MiniMax H3 on the GPU box?\nOne render per clip; finished clips are kept and skipped unless you ticked replace.", "Render")) return;
     return run(execute ? "Rendering clips" : "Planning render", execute ? "This is the slow step: minutes per clip." : "Building the command list…", async () => {
       const stop = execute ? await trackProgress("clips", "clips rendered") : () => {};
       try {
-      const out = await post(`/projects/${state.id}/render`, { execute, scene: sceneArg("#rScene"),
-        replace: $("#rReplace").checked, resolution: $("#rRes").value, steps: Number($("#rSteps").value), seed: Number($("#rSeed").value) });
+      const out = await post(`/projects/${state.id}/render`, { execute, ...form });
       state.log = out.log; state.bust = Date.now();
       } finally { stop(); }
     });
