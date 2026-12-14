@@ -18,7 +18,7 @@ Finished images are kept, so a failed or stopped run resumes where it stopped.
 
 What was found (project fs_636ba18b, December 2026): start frames made from the style sheet are good. Frames that
 edit the previous frame are not: each edit adds grain and the end frame (an edit of an edit) is covered in noise, at
-2752x1536 and at 1536x864 alike. Prompts that make H3-Image behave are in `H3ImageClient.picture_tags`.
+2752x1536 and at 1536x864 alike. Prompts that make H3-Image behave are in `short_prompt`.
 """
 from __future__ import annotations
 
@@ -50,45 +50,46 @@ DEFAULT_SIZE = "1536x864"
 SUFFIX = "_h3image"
 
 
-class H3ImageClient:
-    """The two calls the pipeline makes on its image client (`images.generate` / `images.edit`), answered by
-    one sd-cli run each. `image=` arrives as open file handles, in the order the prompt numbers them."""
+# sd-cli editors (H3-Image, Qwen-Image-Edit, FLUX.2) edit their first reference, so the pipeline's wording
+# ("Image 1 is a reference page, use its designs, ...") makes them return the page itself, and so does the long
+# style paragraph. Sent as "style guide only + the scene" they draw the scene in the sheet's style.
+SHEET_START_MARKER = "is the project's style and asset reference page"   # a start frame, not the sheet itself
+PEOPLE_MARKER = "is a real photograph of"
+EDIT_MARKER = "and the edit target"
+EDIT_KEEP = ("Keep everything else exactly the same: the same character design, line weight, palette, "
+             "background and composition.")
 
-    def __init__(self, sd_cli: Path, diffusion: Path, vae: Path, llm: Path, seed: int, gpu: str | None):
-        self.cmd = [str(sd_cli), "--diffusion-model", str(diffusion), "--vae", str(vae), "--llm", str(llm),
-                    "--cfg-scale", "1", "--sampling-method", "euler", "--sigmas", "minimax-h3-image",
-                    "--diffusion-fa", "--rng", "cpu", "--seed", str(seed)]
+
+def short_prompt(prompt: str, picture: str) -> str:
+    """The pipeline numbers references 'Image 1'; `picture` is how the model wants them written ('<Picture {}>').
+    A start frame made from the style sheet is sent as 'style guide only + the scene' (the sheet carries the style,
+    so the style text is left out); a middle or end frame as one edit sentence. One with a person's photograph
+    attached keeps the whole prompt: not tested."""
+    tagged = re.sub(r"\bImage (\d+)\b", lambda m: picture.format(m.group(1)), prompt)
+    first = picture.format(1)
+    if EDIT_MARKER in tagged:
+        change = re.search(r"^Visible change: (.+)$", tagged, re.M)
+        if change is None:
+            raise ValueError("an edit prompt has no 'Visible change:' line to send")
+        return f"Edit {first}: {change.group(1).strip()} {EDIT_KEEP}"
+    if SHEET_START_MARKER not in tagged or PEOPLE_MARKER in tagged:
+        return tagged
+    scene = re.search(r"^Scene: (.+)$", tagged, re.M)
+    if scene is None:
+        raise ValueError("a start frame prompt has no 'Scene:' line to send")
+    return (f"Use {first} only as a style guide. Draw a completely new scene: "
+            f"{scene.group(1).strip()} Do not reproduce the page layout.")
+
+
+class SdCliClient:
+    """The two calls the pipeline makes on its image client (`images.generate` / `images.edit`), answered by
+    one sd-cli run each. `image=` arrives as open file handles, in the order the prompt numbers them. `picture` is
+    how the model wants a reference written in a prompt ('<Picture {}>', 'Image {}')."""
+
+    def __init__(self, cmd: list[str], gpu: str | None, picture: str):
+        self.cmd, self.picture = cmd, picture
         self.env = {**os.environ, **({"CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else {})}
         self.images = self
-
-    # H3-Image edits its first reference, so the pipeline's wording ("<Picture 1> is a reference page, use its
-    # designs, ...") makes it return the page itself, and so does the long style paragraph. Sent as "style guide
-    # only + the scene" it draws the scene in the sheet's style.
-    SHEET_START_MARKER = "is the project's style and asset reference page"   # a start frame, not the sheet itself
-    PEOPLE_MARKER = "is a real photograph of"
-    EDIT_MARKER = "and the edit target"
-    EDIT_KEEP = ("Keep everything else exactly the same: the same character design, line weight, palette, "
-                 "background and composition.")
-
-    @classmethod
-    def picture_tags(cls, prompt: str) -> str:
-        """The pipeline numbers references 'Image 1'; H3 reads them as '<Picture 1>'. A start frame made from the
-        style sheet is sent as 'style guide only + the scene' (the sheet carries the style, so the style text is
-        left out); a middle or end frame as one edit sentence. One with a person's photograph attached keeps the
-        whole prompt: not tested."""
-        tagged = re.sub(r"\bImage (\d+)\b", r"<Picture \1>", prompt)
-        if cls.EDIT_MARKER in tagged:
-            change = re.search(r"^Visible change: (.+)$", tagged, re.M)
-            if change is None:
-                raise ValueError("an edit prompt has no 'Visible change:' line to send H3-Image")
-            return f"Edit <Picture 1>: {change.group(1).strip()} {cls.EDIT_KEEP}"
-        if cls.SHEET_START_MARKER not in tagged or cls.PEOPLE_MARKER in tagged:
-            return tagged
-        scene = re.search(r"^Scene: (.+)$", tagged, re.M)
-        if scene is None:
-            raise ValueError("a start frame prompt has no 'Scene:' line to send H3-Image")
-        return ("Use <Picture 1> only as a style guide. Draw a completely new scene: "
-                f"{scene.group(1).strip()} Do not reproduce the page layout.")
 
     def generate(self, *, model: str, prompt: str, size: str, quality: str):
         return self._run(prompt, size, [])
@@ -100,12 +101,26 @@ class H3ImageClient:
         width, height = size.split("x")
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "out.png"
-            cmd = [*self.cmd, "-p", self.picture_tags(prompt), "-W", width, "-H", height, "-o", str(target)]
+            cmd = [*self.cmd, "-p", short_prompt(prompt, self.picture), "-W", width, "-H", height, "-o", str(target)]
             for ref in references:
                 cmd += ["-r", ref]
             subprocess.run(cmd, env=self.env, check=True)
             data = base64.b64encode(target.read_bytes()).decode()
         return SimpleNamespace(data=[SimpleNamespace(b64_json=data)])
+
+
+class H3ImageClient(SdCliClient):
+    def __init__(self, sd_cli: Path, diffusion: Path, vae: Path, llm: Path, seed: int, gpu: str | None):
+        super().__init__([str(sd_cli), "--diffusion-model", str(diffusion), "--vae", str(vae), "--llm", str(llm),
+                          "--cfg-scale", "1", "--sampling-method", "euler", "--sigmas", "minimax-h3-image",
+                          "--diffusion-fa", "--rng", "cpu", "--seed", str(seed)], gpu, "<Picture {}>")
+
+
+def carry(original: Path, copy: Path) -> None:
+    if not original.is_file():
+        raise FileNotFoundError(f"nothing to reuse: {original}")
+    if not copy.exists():
+        shutil.copyfile(original, copy)
 
 
 def apply_prompts(manifest: Path, prompts: dict[str, str]) -> None:
@@ -121,10 +136,11 @@ def apply_prompts(manifest: Path, prompts: dict[str, str]) -> None:
     manifest.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def prepare_project(project_id: str, suffix: str = SUFFIX, prompts: dict[str, str] | None = None
-                    ) -> tuple[Path, Path, dict]:
+def prepare_project(project_id: str, suffix: str = SUFFIX, prompts: dict[str, str] | None = None,
+                    reuse: tuple[str, ...] = ()) -> tuple[Path, Path, dict]:
     """Make `<id><suffix>` beside the original: manifest (with `prompts` applied), character photographs,
-    user-uploaded frames."""
+    user-uploaded frames, and, for `reuse`, the original's style 'sheet' and/or 'start' frames (so the new model
+    only makes what follows them)."""
     source = FS_ROOT / project_id
     if not (source / "manifest.json").is_file():
         raise FileNotFoundError(f"no project {project_id} under {FS_ROOT} (set ATLAS_FRAME_SLICE_ROOT)")
@@ -141,6 +157,10 @@ def prepare_project(project_id: str, suffix: str = SUFFIX, prompts: dict[str, st
             original, copy = h3.frame_path(source, scene["id"], phase), h3.frame_path(target, scene["id"], phase)
             if original.is_file() and not copy.exists():
                 shutil.copyfile(original, copy)
+        if "start" in reuse and "start" not in h3.uploaded(scene):
+            carry(h3.frame_path(source, scene["id"], "start"), h3.frame_path(target, scene["id"], "start"))
+    if "sheet" in reuse:
+        carry(h3.sheet_path(source), h3.sheet_path(target))
     return source, target, data
 
 
@@ -171,12 +191,13 @@ def write_comparison(source: Path, target: Path, data: dict, label: str = "MiniM
 
 
 def run_projects(client, projects: list[str], only_scenes: list[str], execute: bool, size: str,
-                 suffix: str = SUFFIX, label: str = "MiniMax H3-Image", prompts: dict[str, str] | None = None) -> None:
+                 suffix: str = SUFFIX, label: str = "MiniMax H3-Image", prompts: dict[str, str] | None = None,
+                 reuse: tuple[str, ...] = ()) -> None:
     """The sheet and frame stages of the pipeline into `<id><suffix>`, with `client` as the image client."""
     args = SimpleNamespace(execute=execute, style_reference=None, workers=1,
                            image_model=label, image_size=size, image_quality="n/a")
     for project_id in projects:
-        source, target, data = prepare_project(project_id, suffix, prompts)
+        source, target, data = prepare_project(project_id, suffix, prompts, reuse)
         scenes = h3.selected_scenes(data, only_scenes)
         print(f"== {project_id} -> {target}")
         if "sheet" in data:
@@ -196,6 +217,8 @@ def main(argv: list[str] | None = None) -> int:
                                                      "that leaves earlier runs alone (default %(default)s)")
     ap.add_argument("--prompts", type=Path, help="JSON {'<scene id>_<phase>': description}: replaces those frames' "
                                                  "descriptions in the new project only (the original is untouched)")
+    ap.add_argument("--reuse", action="append", default=[], choices=["sheet", "start"],
+                    help="take the gpt-image-2 style sheet / start frames instead of making them; repeatable")
     ap.add_argument("--seed", type=int, default=900)
     ap.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES for sd-cli (GPU 0 was empty; GPU 1 is shared)")
     ap.add_argument("--sd-cli", type=Path, default=DEFAULT_SD_CLI)
@@ -211,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         client = H3ImageClient(a.sd_cli, a.diffusion_model, a.vae, a.llm, a.seed, a.gpu)
         # One image at a time: each sd-cli run loads the model onto the GPU.
         prompts = json.loads(a.prompts.read_text(encoding="utf-8")) if a.prompts else None
-        run_projects(client, a.projects, a.scene, a.execute, a.size, a.suffix, prompts=prompts)
+        run_projects(client, a.projects, a.scene, a.execute, a.size, a.suffix, prompts=prompts, reuse=tuple(a.reuse))
         return 0
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
