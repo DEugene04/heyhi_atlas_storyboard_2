@@ -11,6 +11,9 @@ the same manifest and character photographs (and any frame the user uploaded), a
     python -m bench.h3_image_compare fs_9452520f fs_636ba18b --execute
     python -m bench.h3_image_compare fs_9452520f --execute --scene scene1_shot1   # a quick first look
 
+    python -m bench.h3_image_compare fs_636ba18b --execute --suffix _h3image_v2 --prompts bench/h3_image_prompts_v2.json
+                                                      # a second run with reworded frame prompts, beside the first
+
 Finished images are kept, so a failed or stopped run resumes where it stopped.
 
 What was found (project fs_636ba18b, December 2026): start frames made from the style sheet are good. Frames that
@@ -22,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import json
 import os
 import re
 import shutil
@@ -104,14 +108,31 @@ class H3ImageClient:
         return SimpleNamespace(data=[SimpleNamespace(b64_json=data)])
 
 
-def prepare_project(project_id: str) -> tuple[Path, Path, dict]:
-    """Make `<id>_h3image` beside the original: manifest, character photographs, user-uploaded frames."""
+def apply_prompts(manifest: Path, prompts: dict[str, str]) -> None:
+    """Replace frame descriptions in a project's own manifest copy. Keys are `<scene id>_<phase>`, e.g.
+    `scene1_shot3_end`; the text is what the pipeline puts after 'Visible change:' (or 'Scene:' for a start frame)."""
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    scenes = {scene["id"]: scene for scene in raw["scenes"]}
+    for key, text in prompts.items():
+        sid, _, phase = key.rpartition("_")
+        if sid not in scenes or phase not in h3.scene_frames(scenes[sid]):
+            raise ValueError(f"prompt key {key!r} is not '<scene id>_<start|middle|end>' of a scene in this project")
+        scenes[sid][phase] = text
+    manifest.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def prepare_project(project_id: str, suffix: str = SUFFIX, prompts: dict[str, str] | None = None
+                    ) -> tuple[Path, Path, dict]:
+    """Make `<id><suffix>` beside the original: manifest (with `prompts` applied), character photographs,
+    user-uploaded frames."""
     source = FS_ROOT / project_id
     if not (source / "manifest.json").is_file():
         raise FileNotFoundError(f"no project {project_id} under {FS_ROOT} (set ATLAS_FRAME_SLICE_ROOT)")
-    target = FS_ROOT / f"{project_id}{SUFFIX}"
+    target = FS_ROOT / f"{project_id}{suffix}"
     (target / "images").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source / "manifest.json", target / "manifest.json")
+    if prompts:
+        apply_prompts(target / "manifest.json", prompts)
     if (source / "characters").is_dir():
         shutil.copytree(source / "characters", target / "characters", dirs_exist_ok=True)
     data = h3.load_manifest(target / "manifest.json")
@@ -123,8 +144,8 @@ def prepare_project(project_id: str) -> tuple[Path, Path, dict]:
     return source, target, data
 
 
-def write_comparison(source: Path, target: Path, data: dict) -> Path:
-    """compare.html: for the sheet and every frame, gpt-image-2 left, H3-Image right."""
+def write_comparison(source: Path, target: Path, data: dict, label: str = "MiniMax H3-Image") -> Path:
+    """compare.html: for the sheet and every frame, gpt-image-2 left, `label` right."""
     rows = []
     items = ([("style sheet", h3.sheet_path(source), h3.sheet_path(target))] if "sheet" in data else [])
     for scene in data["scenes"]:
@@ -137,10 +158,10 @@ def write_comparison(source: Path, target: Path, data: dict) -> Path:
             return "<div class=missing>not generated</div>"
         return f'<img src="{html.escape(os.path.relpath(path, target))}">'
 
-    for label, old, new in items:
-        rows.append(f"<h3>{html.escape(label)}</h3><div class=row><figure>{cell(old)}<figcaption>gpt-image-2"
-                    f"</figcaption></figure><figure>{cell(new)}<figcaption>MiniMax H3-Image</figcaption></figure></div>")
-    page = ("<!doctype html><meta charset=utf-8><title>gpt-image-2 vs H3-Image</title><style>"
+    for title, old, new in items:
+        rows.append(f"<h3>{html.escape(title)}</h3><div class=row><figure>{cell(old)}<figcaption>gpt-image-2"
+                    f"</figcaption></figure><figure>{cell(new)}<figcaption>{html.escape(label)}</figcaption></figure></div>")
+    page = ("<!doctype html><meta charset=utf-8><title>gpt-image-2 vs " + html.escape(label) + "</title><style>"
             "body{font:14px sans-serif;margin:24px;background:#111;color:#eee}.row{display:flex;gap:12px}"
             "figure{flex:1;margin:0}img{width:100%}figcaption{opacity:.7;padding:4px 0}.missing{padding:40px;"
             "background:#222;text-align:center}</style>" + "".join(rows))
@@ -149,12 +170,32 @@ def write_comparison(source: Path, target: Path, data: dict) -> Path:
     return out
 
 
+def run_projects(client, projects: list[str], only_scenes: list[str], execute: bool, size: str,
+                 suffix: str = SUFFIX, label: str = "MiniMax H3-Image", prompts: dict[str, str] | None = None) -> None:
+    """The sheet and frame stages of the pipeline into `<id><suffix>`, with `client` as the image client."""
+    args = SimpleNamespace(execute=execute, style_reference=None, workers=1,
+                           image_model=label, image_size=size, image_quality="n/a")
+    for project_id in projects:
+        source, target, data = prepare_project(project_id, suffix, prompts)
+        scenes = h3.selected_scenes(data, only_scenes)
+        print(f"== {project_id} -> {target}")
+        if "sheet" in data:
+            h3.generate_sheet(args, data, target, client)
+        h3.generate_frames(args, data, scenes, target, client)
+        if execute:
+            print(f"Compare: {write_comparison(source, target, data, label)}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("projects", nargs="+", help="project ids, e.g. fs_9452520f")
     ap.add_argument("--execute", action="store_true", help="run H3-Image (without it, only list what would be made)")
     ap.add_argument("--scene", action="append", default=[], help="only this scene id; repeatable")
     ap.add_argument("--size", default=DEFAULT_SIZE, help="WxH (default 16:9, about 4 MP)")
+    ap.add_argument("--suffix", default=SUFFIX, help="the new project is <id><suffix>; a new suffix is a new run "
+                                                     "that leaves earlier runs alone (default %(default)s)")
+    ap.add_argument("--prompts", type=Path, help="JSON {'<scene id>_<phase>': description}: replaces those frames' "
+                                                 "descriptions in the new project only (the original is untouched)")
     ap.add_argument("--seed", type=int, default=900)
     ap.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES for sd-cli (GPU 0 was empty; GPU 1 is shared)")
     ap.add_argument("--sd-cli", type=Path, default=DEFAULT_SD_CLI)
@@ -169,17 +210,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError("missing: " + ", ".join(str(p) for p in missing))
         client = H3ImageClient(a.sd_cli, a.diffusion_model, a.vae, a.llm, a.seed, a.gpu)
         # One image at a time: each sd-cli run loads the model onto the GPU.
-        args = SimpleNamespace(execute=a.execute, style_reference=None, workers=1,
-                               image_model="minimax-h3-image", image_size=a.size, image_quality="n/a")
-        for project_id in a.projects:
-            source, target, data = prepare_project(project_id)
-            scenes = h3.selected_scenes(data, a.scene)
-            print(f"== {project_id} -> {target}")
-            if "sheet" in data:
-                h3.generate_sheet(args, data, target, client)
-            h3.generate_frames(args, data, scenes, target, client)
-            if a.execute:
-                print(f"Compare: {write_comparison(source, target, data)}")
+        prompts = json.loads(a.prompts.read_text(encoding="utf-8")) if a.prompts else None
+        run_projects(client, a.projects, a.scene, a.execute, a.size, a.suffix, prompts=prompts)
         return 0
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
