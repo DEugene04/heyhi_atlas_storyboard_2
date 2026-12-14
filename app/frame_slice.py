@@ -253,6 +253,7 @@ class FramesIn(BaseModel):
     scene: list[str] = []
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
     workers: int = Field(default=4, ge=1, le=8)    # scenes generated at the same time
+    replace: bool = False            # delete the selected scenes' existing frames first
 
 
 class VoiceIn(BaseModel):
@@ -475,6 +476,11 @@ def run_frames(project_id: str, body: FramesIn) -> dict:
     if body.execute:
         _require(_capabilities()["image_api_key"],
                  "no OpenAI key: set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY (environment or repo .env)")
+    if body.replace and body.execute:         # a preview never deletes anything
+        data = _manifest(d)
+        for scene in h3.selected_scenes(data, body.scene) if _valid_scenes(data, body.scene) else []:
+            for phase in h3.scene_frames(scene):
+                h3.frame_path(d, scene["id"], phase).unlink(missing_ok=True)
     out = _run_stage(project_id, d, "frames",
                      [*_scene_args(body.scene), "--image-quality", body.image_quality,
                       "--workers", str(body.workers), *(["--execute"] if body.execute else [])])

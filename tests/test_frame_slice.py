@@ -272,6 +272,21 @@ def test_render_replace_deletes_clips_only_when_executing(client, tmp_path, monk
     assert clip.exists()
 
 
+def test_frames_replace_deletes_frames_only_when_executing(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities",
+                        lambda: {"image_api_key": True, "gpu_render": True, "ffmpeg": True})
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda *a, **k: {"log": "ran"})
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    frame = tmp_path / pid / "images" / "shot01_start.png"
+    for phase in ("start", "end"):
+        client.post(f"/frame-slice/projects/{pid}/frames/shot01/{phase}", files={"file": ("a.png", _png())})
+    assert frame.exists()
+    client.post(f"/frame-slice/projects/{pid}/frames", json={"replace": True})       # preview
+    assert frame.exists()
+    assert client.post(f"/frame-slice/projects/{pid}/frames", json={"replace": True, "execute": True}).status_code == 200
+    assert not frame.exists()
+
+
 def test_render_resolution_reaches_the_script(client, monkeypatch):
     monkeypatch.setenv("MINIMAX_H3_FL2VA_URL", "http://gpu.invalid:8002")
     pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
