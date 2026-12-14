@@ -502,11 +502,14 @@ function stage2() {
   const missing = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && !s.upload.includes(p)).length, 0);
   const awaiting = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && s.upload.includes(p)).length, 0);
   const doFrames = async execute => {
-    if (execute && !await confirmAction(`Generate ${missing} missing frame(s) with the OpenAI image API?\nThis spends credits. Existing frames are kept.`, "Generate")) return;
+    const replace = $("#fsReplace").checked;
+    if (execute && !await confirmAction(replace
+      ? "Delete the selected scenes' existing frames and generate them all again with the OpenAI image API?\nThis spends credits. Clips already rendered stay as they are, so render them again with “replace” too."
+      : `Generate ${missing} missing frame(s) with the OpenAI image API?\nThis spends credits. Existing frames are kept.`, replace ? "Replace" : "Generate")) return;
     return run(execute ? "Generating frames" : "Planning frames", "Each frame is one image call; start → middle → end run in order…", async () => {
       const stop = execute ? await trackProgress("frames", "frames ready") : () => {};
       try {
-      const out = await post(`/projects/${state.id}/frames`, { execute, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value) });
+      const out = await post(`/projects/${state.id}/frames`, { execute, replace, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value) });
       state.log = out.log; state.bust = Date.now();
       } finally { stop(); }
     });
@@ -545,12 +548,14 @@ function stage2() {
         h("div", { class: "field" }, h("label", {}, "Image quality"),
           h("select", { id: "fsQuality" }, ...["medium", "low", "high"].map(q => h("option", { value: q }, q)))),
         h("div", { class: "field" }, h("label", {}, "Scenes at the same time (1–8)"),
-          h("input", { id: "fsWorkers", type: "number", min: 1, max: 8, value: 4 }))),
+          h("input", { id: "fsWorkers", type: "number", min: 1, max: 8, value: 4 })),
+        h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "fsReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
+          "Replace existing frames of the selected scenes (use this to regenerate them; applies only when you generate, not on preview). Rendered clips are not touched"))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free. Generating calls gpt-image-2 once per missing frame."),
         h("div", { class: "actions" },
           h("button", { class: "button secondary", disabled: state.working, onclick: () => doFrames(false) }, "Preview plan"),
-          h("button", { class: "button primary", disabled: state.working || !missing || !state.caps.image_api_key || sheetGate, onclick: () => doFrames(true) },
-            !state.caps.image_api_key ? "No image API key" : sheetGate ? "Generate the style sheet first" : "Generate missing frames (paid)"))), logBox()),
+          h("button", { class: "button primary", disabled: state.working || !(missing || anyFrame) || !state.caps.image_api_key || sheetGate, onclick: () => doFrames(true) },
+            !state.caps.image_api_key ? "No image API key" : sheetGate ? "Generate the style sheet first" : "Generate frames (paid)"))), logBox()),
     ...state.manifest.scenes.map((sc, i) => {
       const st = state.status.scenes[i];
       const phases = Object.keys(st.frames);
