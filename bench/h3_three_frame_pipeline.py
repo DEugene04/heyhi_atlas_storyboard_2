@@ -508,6 +508,48 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
     )
 
 
+# Who draws the frames. "gpt": every frame on the OpenAI image API. "gpt_minimax": start frames (and the sheet) on the
+# OpenAI API, the middle and end frames, which are edits of the frame before, on MiniMax H3-Image in ComfyUI.
+FRAME_ENGINES = ("gpt", "gpt_minimax")
+MINIMAX_PHASES = ("middle", "end")
+MINIMAX_KEEP = ("Keep everything else exactly the same: the same characters, faces, clothing, line weight, palette, "
+                "background and composition.")
+
+
+class MinimaxFrames:
+    """Draws a frame as an edit of the frame before it on MiniMax H3-Image (h3_image_studio, on a ComfyUI server)."""
+
+    def __init__(self, engine, megapixels: float, seed: int, enhance: bool):
+        self.engine, self.megapixels, self.seed, self.enhance = engine, megapixels, seed, enhance
+
+    def draw(self, instruction: str, source: Path, target: Path) -> None:
+        if not source.is_file():
+            raise FileNotFoundError(f"Missing reference image for {target.name}: {source}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.engine.edit(source.read_bytes(), instruction, megapixels=self.megapixels,
+                                            seed=self.seed, enhance=self.enhance))
+        print(f"Saved {target}")
+
+
+def make_minimax_frames(args: argparse.Namespace) -> MinimaxFrames:
+    sys.path.insert(0, str(ROOT))
+    from h3_image_studio import config
+    from h3_image_studio.comfy import ComfyClient
+    from h3_image_studio.engine import Engine
+    comfy = ComfyClient(config.COMFY_URL)
+    if not comfy.is_up():
+        raise RuntimeError(f"MiniMax H3-Image: ComfyUI is not reachable at {config.COMFY_URL} (set H3_COMFY_URL)")
+    return MinimaxFrames(Engine(comfy), args.minimax_megapixels, args.seed, args.minimax_enhance)
+
+
+def edit_instruction(data: dict, scene: dict, phase: str) -> str:
+    """What changes in a middle/end frame, as one edit instruction. The picture itself is attached, so unlike
+    image_prompt this does not describe it again or number it."""
+    motion = scene["motion_a" if phase == "middle" else "motion_b"]
+    return (f"{scene[phase].strip()} The motion leading here: {motion.strip()} {MINIMAX_KEEP} "
+            f"Style: {data['style'].strip()}")
+
+
 def make_image_client():
     try:
         from openai import OpenAI
@@ -563,7 +605,8 @@ def generate_sheet(args: argparse.Namespace, data: dict, out: Path, client=None)
     call_image_api(client or make_image_client(), args, sheet_prompt(data), [], target)
 
 
-def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: dict, out: Path) -> None:
+def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: dict, out: Path,
+                          minimax: MinimaxFrames | None = None) -> None:
     """One scene's frames. They form a chain (middle edits start, end edits middle)
     so a scene is sequential inside; different scenes do not depend on each other."""
     sid = scene["id"]
@@ -574,6 +617,10 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             continue
         if phase in uploaded(scene):
             raise FileNotFoundError(f"{sid} {phase} is marked as yours but is missing: upload it to {target}")
+        if minimax is not None and phase in MINIMAX_PHASES:
+            previous = "start" if phase == "middle" else "middle"
+            minimax.draw(edit_instruction(data, scene, phase), frame_path(out, sid, previous), target)
+            continue
         references = (
             ([sheet_path(out)] if "sheet" in data else [args.style_reference] if args.style_reference else [])
             + start_references(out, data, scene)
@@ -586,7 +633,8 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             paste_presenter_bubble(frame_path(out, anchor_scene(data)["id"], "start"), target)
 
 
-def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, client=None) -> None:
+def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, client=None,
+                    minimax: MinimaxFrames | None = None) -> None:
     sheet = "sheet" in data
     if sheet and args.style_reference:
         raise ValueError("--style-reference cannot be combined with a manifest 'sheet'")
@@ -633,7 +681,7 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
             and "start" not in uploaded(anchor):
         # The other slides copy the presenter's place from this frame, so it is made first, alone.
         print(f"Generating the anchor slide {anchor['id']} first: every other slide copies the presenter's place from it")
-        generate_scene_frames(client, args, data, anchor, out)
+        generate_scene_frames(client, args, data, anchor, out, minimax)
         pending = [sc for sc in pending if sc["id"] != anchor["id"]]
     if anchor is not None and pending and not frame_path(out, anchor["id"], "start").is_file():
         raise FileNotFoundError(f"The first slide's start frame is the presenter's position reference for the "
@@ -641,7 +689,7 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
     workers = max(1, min(args.workers, len(pending) or 1))
     print(f"Generating {len(pending)} scene(s), {workers} at a time")
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(generate_scene_frames, client, args, data, scene, out): scene["id"]
+        futures = {pool.submit(generate_scene_frames, client, args, data, scene, out, minimax): scene["id"]
                    for scene in pending}
         for future in as_completed(futures):
             try:
@@ -1402,6 +1450,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image-size", default="1536x864")
     parser.add_argument("--image-quality", choices=("low", "medium", "high"), default="medium")
     parser.add_argument("--style-reference", type=Path)
+    parser.add_argument("--frame-engine", choices=FRAME_ENGINES, default="gpt",
+                        help="gpt: every frame on the OpenAI image API; gpt_minimax: start frames on OpenAI, "
+                             "middle and end frames (edits) on MiniMax H3-Image in ComfyUI (H3_COMFY_URL)")
+    parser.add_argument("--minimax-megapixels", type=float, default=1, choices=(1, 4, 8, 16, 24),
+                        help="Size of a MiniMax frame, in megapixels, at the shape of the frame it edits")
+    parser.add_argument("--minimax-enhance", action=argparse.BooleanOptionalAction, default=True,
+                        help="Let MiniMax's prompt writer look at the frame and write the edit prompt")
     parser.add_argument("--workers", type=int, default=4,
                         help="Scenes whose frames are generated at the same time (each scene stays sequential)")
     parser.add_argument("--runner", type=Path, default=DEFAULT_RUNNER)
@@ -1440,7 +1495,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.stage == "sheet":
             generate_sheet(args, data, out)
         elif args.stage == "frames":
-            generate_frames(args, data, scenes, out)
+            minimax = make_minimax_frames(args) if args.frame_engine == "gpt_minimax" and args.execute else None
+            generate_frames(args, data, scenes, out, minimax=minimax)
         elif args.stage == "review":
             review_frames(data, out)
         elif args.stage == "render":

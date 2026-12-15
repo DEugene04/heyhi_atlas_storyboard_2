@@ -89,6 +89,23 @@ def test_execute_is_refused_when_the_machine_cannot_run_it(client, monkeypatch):
     assert client.post(f"/frame-slice/projects/{pid}/assemble", data={"execute": "true"}).status_code == 503
 
 
+def test_minimax_frame_engine_needs_comfyui_and_reaches_the_stage(client, monkeypatch):
+    caps = {"image_api_key": True, "minimax_image": False, "gpu_render": False, "ffmpeg": False}
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: caps)
+    pid = _create(client)
+    url = f"/frame-slice/projects/{pid}/frames"
+    assert client.post(url, json={"execute": True, "frame_engine": "dall-e"}).status_code == 422
+    r = client.post(url, json={"execute": True, "frame_engine": "gpt_minimax"})
+    assert r.status_code == 503 and "ComfyUI" in r.json()["detail"]
+    seen = []
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda pid_, d, stage, args: seen.append(args) or {"stage": stage, "log": ""})
+    caps["minimax_image"] = True
+    assert client.post(url, json={"execute": True, "frame_engine": "gpt_minimax", "minimax_enhance": False}).status_code == 200
+    assert client.post(url, json={}).status_code == 200
+    assert seen[0][seen[0].index("--frame-engine") + 1] == "gpt_minimax" and "--no-minimax-enhance" in seen[0]
+    assert seen[1][seen[1].index("--frame-engine") + 1] == "gpt" and "--minimax-enhance" in seen[1]
+
+
 def test_render_preview_needs_frames_and_unknown_scene_is_422(client):
     pid = _create(client)
     r = client.post(f"/frame-slice/projects/{pid}/render", json={})

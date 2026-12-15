@@ -51,3 +51,11 @@ load, use a tunnel: `ssh -L 8110:localhost:8110 dave@100.104.69.66` and open `ht
 
 Settings (environment variables): `H3_COMFY_URL`, `H3_IMAGE_STUDIO_STORAGE`, `H3_STUDIO_HOST`, `H3_STUDIO_PORT`.
 Tests: `python -m pytest h3_image_studio/tests` (no ComfyUI needed).
+
+## Used by the frame-slice pipeline
+
+`engine.py` is the synchronous core (`Engine.enhance`, `Engine.render`, `Engine.edit`); the Studio page (`studio.py`,
+`server.py`) is only jobs and HTTP on top of it. The frame-slice `frames` stage can draw its middle and end frames
+with `Engine.edit` (`--frame-engine gpt_minimax`, or "Frame engine" in the Frames step). It reads `H3_COMFY_URL` like the Studio,
+so both can share one ComfyUI. Do not run the Studio's enhance and a frame-slice run at the same moment: each process
+has its own GPU lock, and the prompt writer unloads the image model.

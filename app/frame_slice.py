@@ -15,7 +15,7 @@ defaults to a free preview that returns the plan the script prints.
     GET  /frame-slice/projects                  list projects
     GET  /frame-slice/projects/{id}             storyboard + per-scene frame/clip status
     POST /frame-slice/projects/{id}/sheet       stage 'sheet'    (optional style/asset reference page)
-    POST /frame-slice/projects/{id}/frames      stage 'frames'   (OpenAI image API, paid with execute)
+    POST /frame-slice/projects/{id}/frames      stage 'frames'   (OpenAI image API, paid with execute; frame_engine gpt_minimax draws the middle/end frames on MiniMax H3-Image in ComfyUI instead)
     POST /frame-slice/projects/{id}/render      stage 'render'   (MiniMax H3 FL2VA sd-server, with execute)
     POST /frame-slice/projects/{id}/voice       stage 'voice'    (ElevenLabs speech-to-speech on the speaking clips, with execute)
     GET  /frame-slice/voices                    the ElevenLabs voices to choose a character's voice from
@@ -48,6 +48,8 @@ from app.clients import sfx_stable_audio_client
 from app.paths import REPO_ROOT
 from app.utils.io_utils import atomic_write_text
 from bench import h3_three_frame_pipeline as h3
+from h3_image_studio import config as h3_image_config
+from h3_image_studio.comfy import ComfyClient
 
 FS_ROOT = Path(
     os.environ.get("ATLAS_FRAME_SLICE_ROOT", "_storage/h3_three_frame_runs")
@@ -173,6 +175,11 @@ def _h3_server_reachable() -> bool:
         return False
 
 
+def _minimax_image_reachable() -> bool:
+    """ComfyUI with the MiniMax H3-Image models (h3_image_studio), the other frame engine."""
+    return ComfyClient(h3_image_config.COMFY_URL).is_up()
+
+
 def _local_runner_usable() -> bool:
     """The sd-cli fallback: runner and model must both be readable by this user.
     os.access answers False for a missing or unreadable path instead of raising."""
@@ -182,6 +189,7 @@ def _local_runner_usable() -> bool:
 def _capabilities() -> dict:
     return {
         "image_api_key": _openai_key_configured(),
+        "minimax_image": _minimax_image_reachable(),
         "voice_api_key": _elevenlabs_key_configured(),
         "gpu_render": _h3_server_reachable() or _local_runner_usable(),
         "sfx_model": sfx_stable_audio_client.model_ready(),
@@ -254,6 +262,9 @@ class FramesIn(BaseModel):
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
     workers: int = Field(default=4, ge=1, le=8)    # scenes generated at the same time
     replace: bool = False            # delete the selected scenes' existing frames first
+    frame_engine: str = Field(default="gpt", pattern="^(gpt|gpt_minimax)$")   # gpt_minimax: middle/end frames on MiniMax H3-Image
+    minimax_megapixels: float = Field(default=1, ge=1, le=24)
+    minimax_enhance: bool = True     # MiniMax's prompt writer looks at the frame and writes the edit prompt
 
 
 class VoiceIn(BaseModel):
@@ -474,8 +485,12 @@ def run_sheet(project_id: str, body: SheetIn) -> dict:
 def run_frames(project_id: str, body: FramesIn) -> dict:
     d = _project_dir(project_id)
     if body.execute:
-        _require(_capabilities()["image_api_key"],
+        caps = _capabilities()
+        _require(caps["image_api_key"],
                  "no OpenAI key: set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY (environment or repo .env)")
+        if body.frame_engine == "gpt_minimax":
+            _require(caps["minimax_image"], f"MiniMax H3-Image: ComfyUI is not reachable at {h3_image_config.COMFY_URL} "
+                                            "(set H3_COMFY_URL and restart)")
     if body.replace and body.execute:         # a preview never deletes anything
         data = _manifest(d)
         for scene in h3.selected_scenes(data, body.scene) if _valid_scenes(data, body.scene) else []:
@@ -483,7 +498,10 @@ def run_frames(project_id: str, body: FramesIn) -> dict:
                 h3.frame_path(d, scene["id"], phase).unlink(missing_ok=True)
     out = _run_stage(project_id, d, "frames",
                      [*_scene_args(body.scene), "--image-quality", body.image_quality,
-                      "--workers", str(body.workers), *(["--execute"] if body.execute else [])])
+                      "--workers", str(body.workers), "--frame-engine", body.frame_engine,
+                      "--minimax-megapixels", str(int(body.minimax_megapixels)),
+                      "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance",
+                      *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 
 
