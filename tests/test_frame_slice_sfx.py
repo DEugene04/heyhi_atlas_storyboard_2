@@ -180,7 +180,8 @@ def test_the_prompt_is_written_for_the_look_and_the_kind_of_shot():
     assert "Never cartoon sounds" in real and "cartoon sound design" not in real
     assert "talking on screen" in real and "you never give a time" in real and "[[" not in cartoon
     assert "never the presenter" in slides
-    assert "gets NO sound" in slides and "never fill it with marker, pen, pencil" in slides     # a drawn highlight is a pointer, not an event
+    assert "stays small" in slides and "strokes sound different from each other" in slides      # a drawn mark is sounded, quietly and per stroke
+    assert "fading out gets nothing" in slides and "No scribbling" in slides
     assert "soft click" not in slides and "Do not fall back on a generic click" in slides      # no first example to copy
 
 

@@ -93,10 +93,13 @@ LOOK_RULES = {
     "slides": """   The clip is a presentation slide explained by a presenter. Sound what actually happens on the slide: a panel sliding
    in, a bar or number growing, an object moving or tipping, paper or tape shifting, an icon appearing. Design a clean
    sound for each from what the element is made of and how it moves; these are for reasoning, not to copy.
-   A highlight, circle, underline or arrow that draws itself on the slide is the presenter's pointer, like a gesture:
-   it gets NO sound, however clearly you can see it being drawn. A drawn mark that is the only thing moving means a
-   silent clip, and that is a good answer: never fill it with marker, pen, pencil, scribble or paper-scratch sounds.
-   Keep what you do sound clean and not loud: the presenter carries the shot. No ambience: return an empty string for it.""",
+   A highlight, circle, underline or arrow that draws itself is the presenter's pointer, so its sound stays small: quiet,
+   short and dry, never the main thing in the shot. Make it fit THAT stroke, so strokes sound different from each other:
+   a circle is one looping sweep, an underline or the shaft of an arrow one straight pass, a highlight band a broad soft
+   swipe that fills in. The tip decides the texture (a thin felt-tip is light and fine, a broad highlighter is soft and
+   wide), and the sound is as long as the stroke takes to draw. Only sound the stroke that is being drawn: the old mark
+   fading out gets nothing. No scribbling, no repeated scratching, no ambience: return an empty string for it.
+   The presenter's bubble never gets a sound. Keep everything on the slide clean and not loud.""",
 }
 
 KIND_RULES = {
