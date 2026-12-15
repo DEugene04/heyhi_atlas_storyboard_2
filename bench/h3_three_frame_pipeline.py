@@ -566,8 +566,10 @@ def make_image_client():
     return OpenAI(api_key=api_key)
 
 
-def call_image_api(client, args: argparse.Namespace, prompt: str, references: list[Path], target: Path) -> None:
-    """One image call: text-to-image without references, an edit with them. Saves `target`."""
+def call_image_api(client, args: argparse.Namespace, prompt: str, references: list[Path], target: Path,
+                   out: Path) -> None:
+    """One image call: text-to-image without references, an edit with them. Saves `target`
+    and records what the call cost in `out`/cost_log.jsonl (one set of records per image, named by its file)."""
     target.parent.mkdir(parents=True, exist_ok=True)
     if not references:
         result = client.images.generate(
@@ -586,6 +588,14 @@ def call_image_api(client, args: argparse.Namespace, prompt: str, references: li
     if not encoded:
         raise RuntimeError(f"Image API returned no image for {target.name}")
     target.write_bytes(base64.b64decode(encoded))
+    sys.path.insert(0, str(ROOT))
+    from app.costs import image_usage_from_response, record_image_usage
+    usage = image_usage_from_response(result)
+    if any(usage.values()):
+        record_image_usage(out, layer="L4", provider="openai", model=args.image_model, usage=usage,
+                           asset=target.name, quality=args.image_quality, size=args.image_size)
+    else:
+        print(f"Note: the image API reported no usage for {target.name}; its cost is not recorded")
     print(f"Saved {target}")
 
 
@@ -602,7 +612,7 @@ def generate_sheet(args: argparse.Namespace, data: dict, out: Path, client=None)
     if not args.execute:
         print("Preview only. Add --execute to call the image API.")
         return
-    call_image_api(client or make_image_client(), args, sheet_prompt(data), [], target)
+    call_image_api(client or make_image_client(), args, sheet_prompt(data), [], target, out)
 
 
 def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: dict, out: Path,
@@ -628,7 +638,7 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             [frame_path(out, sid, "start")] if phase == "middle" else
             [frame_path(out, sid, "middle")]
         )
-        call_image_api(client, args, image_prompt(data, scene, phase), references, target)
+        call_image_api(client, args, image_prompt(data, scene, phase), references, target, out)
         if phase == "start" and pasted_presenter(data, scene):
             paste_presenter_bubble(frame_path(out, anchor_scene(data)["id"], "start"), target)
 

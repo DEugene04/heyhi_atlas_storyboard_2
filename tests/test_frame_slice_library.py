@@ -436,8 +436,8 @@ def test_the_first_slide_is_made_first_and_its_bubble_is_pasted_on_the_others(tm
     # the fake image API returns a stub, so the first slide gets a real bubble for the paste to find
     orig_call = h3.call_image_api
 
-    def call(client_, args, prompt, refs, target):
-        orig_call(client_, args, prompt, refs, target)
+    def call(client_, args, prompt, refs, target, out):
+        orig_call(client_, args, prompt, refs, target, out)
         if target.name == "scene1_shot1_start.png":
             _frame_with_bubble(target)
     h3.call_image_api = call

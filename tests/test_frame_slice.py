@@ -158,7 +158,7 @@ def test_sheet_project_status_and_preview(client, tmp_path):
     r = client.post("/frame-slice/projects", json=_sheet_manifest())
     assert r.status_code == 200, r.text
     pid = r.json()["project_id"]
-    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["sheet"] == {"configured": True, "exists": False}
+    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["sheet"] == {"configured": True, "exists": False, "cost_usd": None}
     log = client.post(f"/frame-slice/projects/{pid}/sheet", json={}).json()["log"]
     assert "style sheet" in log and "Preview only" in log
     images = tmp_path / pid / "images"

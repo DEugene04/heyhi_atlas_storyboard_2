@@ -47,6 +47,7 @@ from pydantic import BaseModel, Field
 from app.clients import sfx_stable_audio_client
 from app.paths import REPO_ROOT
 from app.utils.io_utils import atomic_write_text
+from app import costs
 from bench import h3_three_frame_pipeline as h3
 from h3_image_studio import config as h3_image_config
 from h3_image_studio.comfy import ComfyClient
@@ -109,6 +110,7 @@ def _sfx_plans(d: Path, scene: dict) -> dict:
 
 def _status(project_id: str, d: Path) -> dict:
     data = _manifest(d)
+    image_cost = costs.cost_by_asset(d, "L4")        # USD per image file, from the frames/sheet stages
     scenes = []
     for scene in data["scenes"]:
         sid = scene["id"]
@@ -117,6 +119,7 @@ def _status(project_id: str, d: Path) -> dict:
             "shape": scene.get("shape"),
             "upload": h3.uploaded(scene),
             "frames": {p: _exists(h3.frame_path(d, sid, p)) for p in h3.scene_frames(scene)},
+            "frame_cost_usd": {p: image_cost.get(h3.frame_path(d, sid, p).name) for p in h3.scene_frames(scene)},
             "clips": {p: _exists(h3.clip_path(d, sid, p)) for p, _, _ in h3.scene_halves(scene)},
             "voices": {p: _exists(h3.voice_path(d, sid, p)) for p in h3.speaking_halves(scene)},
             "narration": {p: _exists(h3.narration_path(d, sid, p)) for p in h3.narrated_halves(scene)},
@@ -125,7 +128,9 @@ def _status(project_id: str, d: Path) -> dict:
     return {
         "project_id": project_id,
         "running": _running.get(project_id),
-        "sheet": {"configured": "sheet" in data, "exists": _exists(h3.sheet_path(d))},
+        "sheet": {"configured": "sheet" in data, "exists": _exists(h3.sheet_path(d)),
+                  "cost_usd": image_cost.get(h3.sheet_path(d).name)},
+        "image_cost_usd": round(sum(image_cost.values()), 6),
         "scenes": scenes,
         "frames_done": sum(all(s["frames"].values()) for s in scenes),
         "clips_done": sum(all(s["clips"].values()) for s in scenes),

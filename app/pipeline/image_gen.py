@@ -236,13 +236,8 @@ class OpenAIImageClient:
         data = resp.data[0].b64_json if resp.data else None
         if not data:
             raise RuntimeError("OpenAI returned no image")
-        u = getattr(resp, "usage", None)
-        det = getattr(u, "input_tokens_details", None)
-        self.usage_log.append({
-            "input_text_tokens": getattr(det, "text_tokens", 0) or 0,
-            "input_image_tokens": getattr(det, "image_tokens", 0) or 0,
-            "output_tokens": getattr(u, "output_tokens", 0) or 0,
-        })
+        from app.costs import image_usage_from_response
+        self.usage_log.append(image_usage_from_response(resp))
         return base64.b64decode(data)
 
 

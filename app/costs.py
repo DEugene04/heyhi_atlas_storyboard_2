@@ -141,6 +141,21 @@ def record_image_usage(run_dir: str | Path, *, layer: str, provider: str,
                    unit=unit, quantity=n, measured=True, **extra)
 
 
+def image_usage_from_response(resp) -> dict:
+    """Token counts of one OpenAI image response, in the shape record_image_usage reads.
+
+    Zeros when the response carries no usage, so the caller records nothing
+    rather than a free image.
+    """
+    u = getattr(resp, "usage", None)
+    det = getattr(u, "input_tokens_details", None)
+    return {
+        "input_text_tokens": getattr(det, "text_tokens", 0) or 0,
+        "input_image_tokens": getattr(det, "image_tokens", 0) or 0,
+        "output_tokens": getattr(u, "output_tokens", 0) or 0,
+    }
+
+
 def usage_from_response(resp) -> dict:
     """Extract token counts from a google-genai or OpenAI response.
 
@@ -184,6 +199,18 @@ def load(run_dir: str | Path) -> list[dict]:
         except json.JSONDecodeError:
             continue          # a torn final line must not lose the rest
     return out
+
+
+def cost_by_asset(run_dir: str | Path, layer: str) -> dict[str, float]:
+    """USD spent per `asset` (file name) in one layer; every logged attempt counts.
+
+    Usage that could not be priced is skipped here — summarize() reports it.
+    """
+    out: dict[str, float] = defaultdict(float)
+    for r in load(run_dir):
+        if r.get("layer") == layer and r.get("asset") and r.get("cost_usd") is not None:
+            out[r["asset"]] += r["cost_usd"]
+    return {k: round(v, 6) for k, v in out.items()}
 
 
 def summarize(run_dir: str | Path) -> dict:
