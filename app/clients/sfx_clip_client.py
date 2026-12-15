@@ -90,12 +90,13 @@ LOOK_RULES = {
     "realistic": """   The pictures are photographs of real people and places, so the sound is natural recorded foley: real materials in
    real spaces. Never cartoon sounds: no boing, pop, sparkle, slide whistle or exaggeration. Name the material and the
    place where it matters ("a heavy wooden door", "a small tiled room").""",
-    "slides": """   The clip is a presentation slide explained by a presenter. What moves on the slide is a graphic element: a panel, a
-   bar, a line, a number, a block of text, an icon, a highlight. Design a clean motion-graphics sound for each, from what
-   the element is and how it moves (a broad panel sliding in is a different sound from a small icon popping up, a bar
-   growing, a line being drawn, a word being underlined, or text fading in). These are for reasoning, not to copy; make
-   each sound fit its own element. Keep them clean and not loud: the presenter carries the shot. No ambience: return an
-   empty string for it.""",
+    "slides": """   The clip is a presentation slide explained by a presenter. Sound what actually happens on the slide: a panel sliding
+   in, a bar or number growing, an object moving or tipping, paper or tape shifting, an icon appearing. Design a clean
+   sound for each from what the element is made of and how it moves; these are for reasoning, not to copy.
+   A highlight, circle, underline or arrow that draws itself on the slide is the presenter's pointer, like a gesture:
+   it gets NO sound, however clearly you can see it being drawn. A drawn mark that is the only thing moving means a
+   silent clip, and that is a good answer: never fill it with marker, pen, pencil, scribble or paper-scratch sounds.
+   Keep what you do sound clean and not loud: the presenter carries the shot. No ambience: return an empty string for it.""",
 }
 
 KIND_RULES = {
