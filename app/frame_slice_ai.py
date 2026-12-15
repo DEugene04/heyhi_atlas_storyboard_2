@@ -6,6 +6,7 @@ would otherwise type by hand into step 1. Four stages, each one button in the UI
 each stateless (the browser sends the draft it has, gets the new pieces back, and
 merges them into its draft; nothing is saved until the user saves the project):
 
+    POST /frame-slice/ai/outline  document + focus -> the chapter plan (app/frame_slice_source.py); optional, feeds `script`
     POST /frame-slice/ai/script   brief           -> cast + shots (id, title, beat, kind, voice)
     POST /frame-slice/ai/style    brief + script  -> style text + style sheet
     POST /frame-slice/ai/frames   + style + sheet -> start / middle / end / motion per shot
@@ -150,9 +151,18 @@ class CastMember(BaseModel):
     role: str = ""
 
 
+class OutlineChapter(BaseModel):
+    """One chapter planned from a source document (app/frame_slice_source.py): what it teaches, as facts."""
+    title: str = Field(min_length=1, max_length=120)
+    covers: str = Field(min_length=1, max_length=600)     # what the chapter teaches, in a sentence or two
+    points: list[str] = Field(min_length=1, max_length=10)   # the facts it carries, numbers exactly as in the source
+    source: str = Field(default="", max_length=200)       # where in the document they come from (pages, sections)
+
+
 class ScriptIn(Brief):
     scenes: int = Field(default=5, ge=1, le=8)             # chapters of the video
     shots_per_scene: int = Field(default=3, ge=1, le=5)    # 10 s shots per chapter
+    outline: list[OutlineChapter] | None = None           # chapter plan from a source document: fixes what each chapter teaches
 
 
 class StyleIn(Brief):
@@ -448,6 +458,16 @@ def _script_sample(look: str) -> list[dict]:
             for s in _example()["scenes"][:3]]
 
 
+def _outline_block(outline: list[OutlineChapter], shots: int) -> str:
+    chapters = "\n".join(
+        f"Chapter {i}: {c.title.strip()}\n  teaches: {c.covers.strip()}\n  facts:\n" + "\n".join(f"    - {p.strip()}" for p in c.points if p.strip())
+        for i, c in enumerate(outline, 1))
+    return ("The chapters come from the user's source document and are FIXED: write exactly these chapters, in this order, "
+            f"each one teaching what it says. Give each fact its own shot where you can (a chapter has {shots} shots), so the "
+            "shots go deeper step by step. Use no fact, number or claim beyond the ones listed, and keep every number exactly as "
+            f"written.\n{chapters}\n\n")
+
+
 @router.post("/script")
 def write_script(body: ScriptIn) -> dict:
     library = {_norm(n) for n in _library_names(body)}
@@ -456,8 +476,11 @@ def write_script(body: ScriptIn) -> dict:
     n = body.scenes * body.shots_per_scene
     if body.format == "dialogue" and math.floor(n * MAX_SPEAKING_SHARE) < 2:
         raise HTTPException(422, "a dialogue needs at least 4 shots: two characters speak, and at most 60% of the shots may be speaking")
+    if body.outline is not None and len(body.outline) != body.scenes:
+        raise HTTPException(422, f"the outline has {len(body.outline)} chapters but {body.scenes} were asked for: plan it again")
     user = (f"{_brief_block(body)}\n\nWrite {body.scenes} chapters of exactly {body.shots_per_scene} shots each "
             f"({n} shots of {2 * body.clip_seconds} seconds, {n * 2 * body.clip_seconds} seconds in total).\n"
+            + (_outline_block(body.outline, body.shots_per_scene) if body.outline else "") +
             "For orientation only, this is the kind of titles, kinds and beats a finished shot list ends up with "
             f"(a different topic; never reuse its content):\n{json.dumps(_script_sample(body.look), indent=1)}")
 

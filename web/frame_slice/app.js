@@ -16,7 +16,8 @@ const FIELDS = [["title", "Title (review label only)", 1], ["start", "Start fram
 
 const state = { id: null, manifest: null, status: null, caps: null, defaults: null,
   draft: null, draftFor: null, step: 1, working: false, bust: Date.now(), log: "",
-  ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated" } };
+  ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated",
+    file: null, text: "", focus: "", outline: null } };
 
 // ------------------------------------------------------------------ helpers
 // Like replaceChildren, but a panel that is not shown (null or false) leaves nothing behind;
@@ -158,7 +159,7 @@ function renderRail() {
   }, h("b", {}, s.n), h("span", {}, s.title, h("small", {}, s.sub)))));
   const c = state.caps || state.defaults?.capabilities;
   $("#capList").replaceChildren(...(c ? [
-    ["Image API key", c.image_api_key], ["ElevenLabs key", c.voice_api_key], ["MiniMax FL2VA server", c.gpu_render], ["ffmpeg", c.ffmpeg],
+    ["Image API key", c.image_api_key], ["MiniMax H3-Image (ComfyUI)", c.minimax_image], ["ElevenLabs key", c.voice_api_key], ["MiniMax FL2VA server", c.gpu_render], ["ffmpeg", c.ffmpeg],
   ].map(([l, ok]) => h("li", { class: ok ? "" : "no" }, `${ok ? "✓" : "✗"} ${l}`)) : []));
 }
 function renderAll() {
@@ -230,7 +231,10 @@ async function aiStage(stage, d) {
   d.language = base.language; d.format = base.format;   // saved with the project: H3's speech tag and the speakers' gaze depend on them
   const merge = out => out.scenes.forEach(o => { const sc = d.scenes.find(x => x.id === o.id); if (sc) Object.assign(sc, o); });
   if (stage === "script") {
-    const out = await post("/ai/script", { ...base, scenes: Number(a.scenes), shots_per_scene: Number(a.shots_per_scene) });
+    const o = a.outline;
+    if (o && o.chapters.length !== Number(a.scenes))
+      throw new Error(`The chapter plan from your document has ${o.chapters.length} chapters but Chapters is ${a.scenes}. Plan the document again, or set Chapters back to ${o.chapters.length}.`);
+    const out = await post("/ai/script", { ...base, scenes: Number(a.scenes), shots_per_scene: Number(a.shots_per_scene), outline: o ? o.chapters : null });
     d.scenes = out.scenes.map(o => ({ start: "", middle: "", end: "", motion_a: "", motion_b: "", ...o }));
     d.cast = out.cast;                           // the script's characters; the style stage builds the sheet from them
   } else if (stage === "style") {
@@ -256,6 +260,53 @@ async function aiRun(stages, d) {
     }
     notice(`${stages.map(s => AI_STAGES[s].label).join(", ")} written. Review and edit below, then save.`);
   });
+}
+// ------------------------------------------------------------------ source document -> chapter plan
+// The document is read once (POST /ai/outline) and cut into exactly the chapters set below; the plan is editable
+// and the Script step then writes the shot list around it. Nothing is spent on images or the GPU.
+async function planFromSource(d) {
+  const a = state.ai;
+  if (!a.file && !(a.text || "").trim()) { notice("Choose a document or paste its text first.", true); return; }
+  const fd = new FormData();                    // read the form now: run() redraws the page and resets it
+  if (a.file) fd.append("file", a.file); else fd.append("text", a.text);
+  Object.entries({ focus: a.focus || "", scenes: a.scenes, shots_per_scene: a.shots_per_scene, clip_seconds: clipSeconds(d),
+    language: a.language || "English", audience: a.audience || "" }).forEach(([k, v]) => fd.append(k, v));
+  if (a.outline && !await confirmAction("Planning again replaces the current chapter plan, including any edits you made to it.", "Replace")) return;
+  return run("Reading the document", "Reading the document and planning the chapters (about a minute; a long document takes longer)…", async () => {
+    a.outline = await api("/ai/outline", { method: "POST", body: fd });
+    if (!(a.brief || "").trim()) a.brief = a.outline.brief;
+    notice(`Planned ${a.outline.chapters.length} chapters${a.outline.info.condensed ? " (the document was long, so it was condensed first)" : ""}. Review them below, then write the script.`);
+  });
+}
+function sourceBlock(d) {
+  const a = state.ai, o = a.outline;
+  const stale = o && (o.info.scenes !== Number(a.scenes) || o.info.shots_per_scene !== Number(a.shots_per_scene) || o.chapters.length !== Number(a.scenes));
+  return h("div", { class: "form-grid" },
+    h("div", { class: "field span-2" }, h("label", {}, "Source document (optional): PDF, TXT or MD"),
+      a.file ? h("div", { class: "actions" }, h("span", {}, a.file.name),
+          h("button", { type: "button", class: "button small", onclick: () => { a.file = null; renderAll(); } }, "Remove"))
+        : h("input", { type: "file", accept: ".pdf,.txt,.md", onchange: e => { a.file = e.target.files[0] || null; renderAll(); } })),
+    !a.file && h("div", { class: "field span-2" }, h("label", {}, "…or paste the text"),
+      h("textarea", { rows: 3, placeholder: "Paste the document here", oninput: e => { a.text = e.target.value; } }, a.text)),
+    h("div", { class: "field span-2" }, h("label", {}, "Focus (optional): what to stress, or leave empty to let the AI pick the most important parts"),
+      h("textarea", { rows: 2, placeholder: "e.g. only the refund rules, and what changed in 2024", oninput: e => { a.focus = e.target.value; } }, a.focus)),
+    h("div", { class: "actions span-2" },
+      h("button", { class: "button", disabled: state.working, onclick: () => planFromSource(d),
+        title: "Fits the document into exactly the Chapters × Shots set below" }, o ? "Plan the chapters again" : "Read the document and plan the chapters"),
+      o && h("button", { class: "button secondary", disabled: state.working, onclick: () => { a.outline = null; renderAll(); } }, "Discard the plan")),
+    o && h("div", { class: "span-2" },
+      h("p", { class: stale ? "notice error" : "muted" }, stale
+        ? `This plan was made for ${o.info.scenes} chapters × ${o.info.shots_per_scene} shots. Chapters or shots changed: plan again.`
+        : `Plan for ${o.chapters.length} chapters × ${o.info.shots_per_scene} shots (${2 * clipSeconds(d) * o.info.shots_per_scene} s each). Edit anything, then press Script.`),
+      ...o.chapters.map((c, i) => h("div", { class: "panel" },
+        h("div", { class: "field" }, h("label", {}, `Chapter ${i + 1}${c.source ? ` (${c.source})` : ""}`),
+          h("input", { type: "text", value: c.title, oninput: e => { c.title = e.target.value; } })),
+        h("div", { class: "field" }, h("label", {}, "Teaches"),
+          h("textarea", { rows: 2, oninput: e => { c.covers = e.target.value; } }, c.covers)),
+        h("div", { class: "field" }, h("label", {}, "Facts it carries (one per line; keep the document's numbers)"),
+          h("textarea", { rows: Math.max(3, c.points.length), oninput: e => { c.points = e.target.value.split("\n").map(x => x.trim()).filter(Boolean); } }, c.points.join("\n"))))),
+      o.left_out.length > 0 && h("details", {}, h("summary", {}, `Left out (${o.left_out.length})`),
+        h("ul", {}, ...o.left_out.map(x => h("li", {}, x))))));
 }
 // Which ElevenLabs voice each speaking character gets. H3 speaks the line and lip-syncs it; the voice step then
 // converts that audio into this voice (keeping the timing), so a character sounds the same in every shot.
@@ -371,6 +422,7 @@ function aiPanel(d) {
   const btn = (stage, hint) => h("button", { class: "button", disabled: state.working, title: hint, onclick: () => aiRun([stage], d) }, AI_STAGES[stage].label);
   return h("div", { class: "panel" }, h("h3", {}, "Describe your video — the AI writes the storyboard"),
     h("p", { class: "muted" }, "Say what the video is about and what it should explain. GPT writes the script, style sheet, frame prompts and spoken lines below; you review and edit, then save. Nothing is spent on images or the GPU here."),
+    sourceBlock(d),
     h("div", { class: "form-grid" },
       text("brief", "What should the video explain?", 4, "e.g. A video for new employees about spotting phishing emails: check the sender, hover over links, don't trust urgency, report it."),
       select("Look", d.look || "illustrated", [["illustrated", "Illustrated (flat collage, icons)"], ["realistic", "Realistic (real people and places)"],
@@ -501,13 +553,15 @@ function stage2() {
   if (!state.id || !state.manifest) { swap(root, head(2, "Frames", ""), needProject()); return; }
   const missing = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && !s.upload.includes(p)).length, 0);
   const awaiting = state.status.scenes.reduce((n, s) => n + Object.entries(s.frames).filter(([p, v]) => !v && s.upload.includes(p)).length, 0);
+  const engineName = e => e === "gpt_minimax" ? "the OpenAI image API (start frames) and MiniMax H3-Image (middle and end frames)" : "the OpenAI image API";
   const doFrames = async execute => {
     // read the form before run() redraws the page: a redraw puts every field back to its default
-    const form = { replace: $("#fsReplace").checked, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value) };
+    const form = { replace: $("#fsReplace").checked, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value),
+      frame_engine: $("#fsEngine").value, minimax_enhance: $("#fsEnhance").checked };
     const replace = form.replace;
     if (execute && !await confirmAction(replace
-      ? "Delete the selected scenes' existing frames and generate them all again with the OpenAI image API?\nThis spends credits. Clips already rendered stay as they are, so render them again with “replace” too."
-      : `Generate ${missing} missing frame(s) with the OpenAI image API?\nThis spends credits. Existing frames are kept.`, replace ? "Replace" : "Generate")) return;
+      ? `Delete the selected scenes' existing frames and generate them all again with ${engineName(form.frame_engine)}?\nThis spends credits. Clips already rendered stay as they are, so render them again with “replace” too.`
+      : `Generate ${missing} missing frame(s) with ${engineName(form.frame_engine)}?\nThis spends credits. Existing frames are kept.`, replace ? "Replace" : "Generate")) return;
     return run(execute ? "Generating frames" : "Planning frames", "Each frame is one image call; start → middle → end run in order…", async () => {
       const stop = execute ? await trackProgress("frames", "frames ready") : () => {};
       try {
@@ -550,11 +604,17 @@ function stage2() {
         h("div", { class: "field" }, h("label", {}, "Scene"), sceneSelect("fsScene")),
         h("div", { class: "field" }, h("label", {}, "Image quality"),
           h("select", { id: "fsQuality" }, ...["medium", "low", "high"].map(q => h("option", { value: q }, q)))),
+        h("div", { class: "field" }, h("label", {}, "Frame engine"),
+          h("select", { id: "fsEngine" },
+            h("option", { value: "gpt" }, "GPT image (all frames)"),
+            h("option", { value: "gpt_minimax", disabled: !state.caps.minimax_image }, state.caps.minimax_image ? "GPT + MiniMax H3 (middle/end frames)" : "GPT + MiniMax H3 (ComfyUI not reachable)"))),
+        h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "fsEnhance", type: "checkbox", checked: true, style: "width:auto;margin-right:8px" }),
+          "MiniMax only: let its prompt writer look at the frame and write the edit prompt (slower; unticked sends the plain instruction)")),
         h("div", { class: "field" }, h("label", {}, "Scenes at the same time (1–8)"),
           h("input", { id: "fsWorkers", type: "number", min: 1, max: 8, value: 4 })),
         h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "fsReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
           "Replace existing frames of the selected scenes (use this to regenerate them; applies only when you generate, not on preview). Rendered clips are not touched"))),
-      h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free. Generating calls gpt-image-2 once per missing frame."),
+      h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview is free. Generating calls gpt-image-2 once per missing frame (with the MiniMax engine, only for start frames)."),
         h("div", { class: "actions" },
           h("button", { class: "button secondary", disabled: state.working, onclick: () => doFrames(false) }, "Preview plan"),
           h("button", { class: "button primary", disabled: state.working || !(missing || anyFrame) || !state.caps.image_api_key || sheetGate, onclick: () => doFrames(true) },
