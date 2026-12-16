@@ -272,6 +272,12 @@ class FramesIn(BaseModel):
     minimax_enhance: bool = True     # MiniMax's prompt writer looks at the frame and writes the edit prompt
 
 
+class RegenerateFrameIn(BaseModel):
+    image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
+    minimax_megapixels: float = Field(default=1, ge=1, le=24)
+    minimax_enhance: bool = True
+
+
 class VoiceIn(BaseModel):
     execute: bool = False
     scene: list[str] = []
@@ -459,12 +465,28 @@ def _video_prompts(data: dict) -> dict:
     return out
 
 
+def _frame_prompts(data: dict) -> dict:
+    """What every generated frame is told. `prompt` is the full GPT prompt (the start frame always uses it); a middle
+    or end frame is an edit of the frame before it, and `edit` is the instruction MiniMax gets for it."""
+    out = {}
+    for scene in data["scenes"]:
+        row = {}
+        for phase in h3.generated_frames(scene):
+            try:
+                row[phase] = {"prompt": h3.image_prompt(data, scene, phase),
+                              **({"edit": h3.edit_instruction(data, scene, phase)} if phase in h3.MINIMAX_PHASES else {})}
+            except (ValueError, KeyError) as exc:
+                row[phase] = {"error": f"missing {exc}"}
+        out[scene["id"]] = row
+    return out
+
+
 @router.get("/projects/{project_id}")
 def get_project(project_id: str) -> dict:
     d = _project_dir(project_id)
     data = _manifest(d)
     return {"manifest": data, "status": _status(project_id, d), "capabilities": _capabilities(),
-            "video_prompts": _video_prompts(data)}
+            "video_prompts": _video_prompts(data), "frame_prompts": _frame_prompts(data)}
 
 
 @router.post("/projects/{project_id}/sheet")
@@ -507,6 +529,45 @@ def run_frames(project_id: str, body: FramesIn) -> dict:
                       "--minimax-megapixels", str(int(body.minimax_megapixels)),
                       "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance",
                       *(["--execute"] if body.execute else [])])
+    return {**out, "status": _status(project_id, d)}
+
+
+@router.post("/projects/{project_id}/frames/{scene_id}/{phase}/regenerate")
+def regenerate_frame(project_id: str, scene_id: str, phase: str, body: RegenerateFrameIn) -> dict:
+    """Draw one frame again: a start frame on the OpenAI image API, a middle or end frame (an edit of the frame
+    before it) on MiniMax H3-Image. The old frame is put back if the new one fails."""
+    d = _project_dir(project_id)
+    scene = next((sc for sc in _manifest(d)["scenes"] if sc["id"] == scene_id), None)
+    if scene is None:
+        raise HTTPException(404, f"unknown scene '{scene_id}'")
+    if phase not in h3.scene_frames(scene):
+        raise HTTPException(422, f"scene '{scene_id}' has no '{phase}' frame")
+    if phase in h3.uploaded(scene):
+        raise HTTPException(422, f"the {phase} frame of '{scene_id}' is your own image: upload a new one instead")
+    if project_id in _running:
+        raise HTTPException(409, f"'{_running[project_id]}' is running for this project")
+    caps = _capabilities()
+    _require(caps["image_api_key"], "no OpenAI key: set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY (environment or repo .env)")
+    minimax = phase in h3.MINIMAX_PHASES
+    if minimax:
+        _require(caps["minimax_image"], f"MiniMax H3-Image: ComfyUI is not reachable at {h3_image_config.COMFY_URL} "
+                                        "(set H3_COMFY_URL and restart)")
+    target = h3.frame_path(d, scene_id, phase)
+    previous = target.with_name(target.name + ".prev")
+    kept = target.is_file()
+    if kept:
+        target.replace(previous)
+    try:
+        out = _run_stage(project_id, d, "frames",
+                         [f"--scene={scene_id}", "--phase", phase, "--image-quality", body.image_quality,
+                          "--frame-engine", "gpt_minimax" if minimax else "gpt",
+                          "--minimax-megapixels", str(int(body.minimax_megapixels)),
+                          "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance", "--execute"])
+    except BaseException:
+        if kept:
+            previous.replace(target)
+        raise
+    previous.unlink(missing_ok=True)
     return {**out, "status": _status(project_id, d)}
 
 

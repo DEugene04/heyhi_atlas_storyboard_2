@@ -621,6 +621,8 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
     so a scene is sequential inside; different scenes do not depend on each other."""
     sid = scene["id"]
     for phase in scene_frames(scene):
+        if getattr(args, "phase", None) not in (None, phase):
+            continue
         target = frame_path(out, sid, phase)
         if target.exists():
             print(f"Keeping approved frame: {target}")
@@ -655,7 +657,8 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
     pending, awaiting = [], []
     for scene in scenes:
         sid = scene["id"]
-        missing = [p for p in scene_frames(scene) if not frame_path(out, sid, p).exists()]
+        missing = [p for p in scene_frames(scene) if not frame_path(out, sid, p).exists()
+                   and getattr(args, "phase", None) in (None, p)]
         for phase in missing:
             if phase in uploaded(scene):
                 awaiting.append(f"{sid} {phase}")
@@ -1459,6 +1462,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image-model", default="gpt-image-2")
     parser.add_argument("--image-size", default="1536x864")
     parser.add_argument("--image-quality", choices=("low", "medium", "high"), default="medium")
+    parser.add_argument("--phase", choices=PHASES,
+                        help="frames: generate only this frame of the selected scenes (the others are left as they are)")
     parser.add_argument("--style-reference", type=Path)
     parser.add_argument("--frame-engine", choices=FRAME_ENGINES, default="gpt",
                         help="gpt: every frame on the OpenAI image API; gpt_minimax: start frames on OpenAI, "

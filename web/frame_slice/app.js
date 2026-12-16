@@ -120,7 +120,7 @@ async function refresh() {
   if (state.id) {
     try {
       const p = await api(`/projects/${state.id}`);
-      state.manifest = p.manifest; state.status = p.status; state.caps = p.capabilities; state.videoPrompts = p.video_prompts;
+      state.manifest = p.manifest; state.status = p.status; state.caps = p.capabilities; state.videoPrompts = p.video_prompts; state.framePrompts = p.frame_prompts;
       if (state.draftFor === null) {
         state.draft = JSON.parse(JSON.stringify(p.manifest)); state.draftFor = state.id;
         restoreBrief(p.manifest);
@@ -628,9 +628,25 @@ function stage2() {
           st.frames[p] ? h("a", { href: media(`images/${sc.id}_${p}.png`), target: "_blank" }, h("img", { src: media(`images/${sc.id}_${p}.png`), alt: `${sc.id} ${p}` }))
             : h("div", { class: "missing" }, st.upload.includes(p) ? "Waiting for your upload" : "Not generated"),
           h("figcaption", { class: "fig-cap" }, h("span", {}, PHASE_LABEL[p], st.upload.includes(p) ? " · yours" : ""),
+            !st.upload.includes(p) && h("button", { class: "button small", disabled: state.working || !state.caps.image_api_key || (p !== "start" && !state.caps.minimax_image),
+              title: p === "start" ? "Draw this frame again with GPT" : state.caps.minimax_image ? "Draw this frame again with MiniMax H3-Image, as an edit of the frame before it" : "MiniMax H3-Image: ComfyUI is not reachable",
+              onclick: () => regenerateFrame(sc.id, p, st.frames[p]) }, st.frames[p] ? "Regenerate" : "Generate"),
             h("label", { class: `button small${state.working ? " disabled" : ""}` }, st.frames[p] ? "Replace" : "Upload",
               h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", style: "display:none", disabled: state.working,
                 onchange: e => e.target.files[0] && uploadFrame(sc.id, p, e.target.files[0]) })))))),
+        // what each generated frame is told: the start frame's GPT prompt; a middle/end frame's edit instruction
+        ...phases.filter(p => !st.upload.includes(p)).map(p => {
+          const fp = state.framePrompts?.[sc.id]?.[p];
+          if (!fp) return null;
+          const edit = p !== "start";
+          return h("details", { class: "motion" },
+            h("summary", {}, h("b", {}, `${PHASE_LABEL[p]} frame prompt`), edit ? " — edit of the frame before it" : " — GPT"),
+            fp.error ? h("pre", { class: "log" }, `Cannot be built: ${fp.error}`) : h("div", {},
+              edit && h("p", { class: "muted" }, "Edit instruction (sent to MiniMax; with its prompt writer on, MiniMax rewrites it after looking at the frame):"),
+              h("pre", { class: "log" }, edit ? fp.edit : fp.prompt),
+              edit && h("p", { class: "muted" }, "Full GPT prompt (used when the frame engine is GPT):"),
+              edit && h("pre", { class: "log" }, fp.prompt)));
+        }),
         // the prompt the server will really send to H3 (built by the render's own function), dialogue included
         ...Object.keys(st.clips).map(k => {
           const vp = state.videoPrompts?.[sc.id]?.[k], line = (sc[`line_${k}`] || "").trim();
@@ -639,6 +655,16 @@ function stage2() {
               sc.kind === "speaking" ? ` — ${sc.voice} says: “${line || "(no line yet)"}”` : ""),
             h("pre", { class: "log" }, vp?.error ? `Cannot be built: ${vp.error}` : vp?.prompt || ""));
         }));
+    }));
+}
+function regenerateFrame(sid, phase, exists) {
+  const mini = phase !== "start";
+  const body = { image_quality: $("#fsQuality").value, minimax_enhance: $("#fsEnhance").checked };   // read before run() redraws the page
+  return confirmAction(`${exists ? "Draw" : "Generate"} the ${phase} frame of ${sid} ${exists ? "again " : ""}with ${mini ? "MiniMax H3-Image, as an edit of the frame before it" : "GPT image"}?\n`
+    + (exists ? "The current frame is replaced (kept if this fails). " : "") + "The frames after it and any rendered clips are not touched, so render again if they should follow.", "Regenerate")
+    .then(ok => ok && run("Regenerating frame", `${sid} ${phase}…`, async () => {
+      const out = await post(`/projects/${state.id}/frames/${sid}/${phase}/regenerate`, body);
+      state.log = out.log; state.bust = Date.now();
     }));
 }
 function uploadFrame(sid, phase, file) {
