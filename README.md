@@ -25,10 +25,6 @@ TTS · Google Lyria 3 Clip (music) · ffmpeg (render)
 | **[Deployment](docs/deployment.md)** | What has to change before real users can rely on this: persistence, long-running jobs, auth. Plus the prep for the IT conversation. |
 | **[Cost model](cost.md)** | Per-provider rates, transcribed into `PRICING` in `app/costs.py`. Rates go stale and nothing detects it — re-check the date at the top before trusting a total. |
 
-Change specs — the working history, each one a scoped batch of changes, all in
-[`docs/change-md/`](docs/change-md/): `change.md` · `change2.md` ·
-`change3_short_animation.md` · `change_kieai.md` · `change_get_elevenlabs_voice.md`
-
 The `CLAUDE.md` one directory up is the **original design document**, not a
 description of this code. It's diverged in several places (it still documents
 `keyframe`, a `topic-transition` B-Roll role, and Azure as the TTS layer). Trust the

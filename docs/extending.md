@@ -3,16 +3,36 @@
 The parts of the pipeline that are actively being changed, and what each change
 actually touches.
 
-Read the "no stacking" rule at the top of `change.md` first — it's the standing
-working agreement for this codebase, and it's stricter than most: fix at the source,
-delete what the fix obsoletes, don't wrap a working function to correct its output.
+## Standing rule — no stacking
+
+Fix at the source. Do not add code on top of the code that caused a problem.
+
+Forbidden:
+
+- Wrapper functions whose only job is to correct the output of the function they wrap.
+- Post-processing steps that undo something an earlier step should not have produced.
+- `if` branches that special-case a symptom rather than fix its cause.
+- New helpers that duplicate logic living elsewhere because editing the original felt risky.
+- Try/except blocks that swallow a fault so the pipeline keeps moving.
+- Dead code left in place "just in case" alongside its replacement.
+
+Required instead:
+
+1. Locate the actual cause (function and line) before writing anything. If you cannot, ask.
+2. Fix it at the source.
+3. Delete what the fix makes obsolete. A change that only adds lines is a warning sign.
+4. Read the existing code before extending it.
+5. If a clean fix is genuinely out of scope, mark the shim `# TEMPORARY:` with the reason and the real fix.
+
+This outranks speed of delivery. If the clean fix touches a file outside the stated scope, touch it and say so.
 
 ---
 
 ## Add a new `blueprint_type`
 
-The live example is `"illustration"` from `change3_short_animation.md` — specced,
-not implemented.
+The live example is `"illustration"` — a 10–15s motion-graphics type with its own
+director layer, specced, not implemented (see
+[open-questions.md](open-questions.md#4-decided--illustration-blueprint-type-is-specced-not-implemented)).
 
 `blueprint_type` currently selects blueprint **shape rules**, not a different
 director. Both existing values (`opening`, `summary`) go through the same

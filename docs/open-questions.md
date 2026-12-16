@@ -1406,7 +1406,7 @@ Pinned by `tests/test_patch_blueprint.py::test_prompt_prose_is_not_rewritten`.
 **Decision 2026-07-31: on hold**, pending a product decision on whether short
 motion-graphics videos are in scope. Not an oversight.
 
-`change3_short_animation.md` describes a third `blueprint_type` with its own
+The `"illustration"` spec describes a third `blueprint_type` with its own
 director layer for 10–15s motion-graphics videos with no characters, no
 storyboards and no TTS. None of it exists — `schemas.BlueprintType` is
 `("opening", "summary")` and `director.BLUEPRINT_TYPES` agrees.

@@ -226,7 +226,7 @@ anything unrecognised.
 Nothing else differs. The director prompt is identical for both — `blueprint_type`
 is passed into `DirectorConfig` but `build_director_prompt` never interpolates it.
 
-> `change3_short_animation.md` specs a third value, `"illustration"`, with its own
+> A third value, `"illustration"`, is specced with its own
 > director layer. **Not implemented.** See [open-questions.md](open-questions.md#4-decided--illustration-blueprint-type-is-specced-not-implemented).
 
 ### `style_type`

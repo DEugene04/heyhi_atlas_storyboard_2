@@ -100,7 +100,7 @@ VeoModel = Literal["Veo 3.1 Lite"]
 
 # Selects blueprint behavior. Currently only "opening" and "summary" are
 # implemented.
-# TODO: change3_short_animation.md specs a third value, "illustration", with its
+# TODO: a third value, "illustration" (10-15s motion graphics), is specced with its
 # own director. It is NOT implemented — adding it here would let it through
 # validation and then fail further down.
 BlueprintType = Literal["opening", "summary"]
