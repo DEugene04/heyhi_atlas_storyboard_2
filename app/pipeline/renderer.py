@@ -46,7 +46,7 @@ import random as _random
 import shutil
 import tempfile
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app.paths import FONT_DIR, TRANSITIONS_DIR
@@ -353,69 +353,33 @@ def _wrap_caption(text: str, width: int | None = None) -> str:
     return "\n".join(greedy(width))
 
 
-def build_srt(run_dir: str | Path, blueprint: dict,
-              scenes: list[tuple[str, Path, dict]] | None = None) -> Path:
-    """D6T6: SRT across the merged timeline. Per-phrase cues when L6 timings
-    exist; otherwise one whole-scene caption. B-Roll (no text) is skipped.
-    Text is scene.text, already authored in config.language.
+MIN_CUE_MS = 500                     # no caption is on screen for less than this
 
-    The scene layer sidecar timings are relative to their own scene; `offset_ms`
-    accumulates scene durations to convert them onto the merged timeline. It
-    accumulates the PROBED duration of each clip, not the blueprint length, which
-    is what keeps captions in sync after scene layer trimmed each scene to its own voice
-    track.
 
-    Three guards against unreadable output, in this order:
-      * MIN_CUE_MS floors every cue at 500ms, so a one-word phrase does not flash;
-      * a cue is then truncated at its own scene's end, and if that leaves it
-        under the floor, its START is pulled back instead of shortening it;
-      * cues closer together than MIN_CUE_MS are MERGED into one caption, so a
-        run of fragments becomes a single readable line rather than a strobe.
-    Only then are overlaps resolved by clamping the earlier cue's end to the
-    later one's start — two captions must never be on screen at once.
+def fit_cue(start_ms: int, dur_ms: int, slot_start_ms: int, slot_end_ms: int) -> tuple[int, int]:
+    """One caption's (start, end) inside the slot of video it belongs to.
 
-    The merge has to come before the clamp. Clamping first can shorten a cue to
-    1ms (two phrases sharing a start time), which drops its text from the video
-    without any error — see the comment on the merge loop below.
+    The duration is floored at MIN_CUE_MS so a one-word phrase does not flash; the cue is then truncated at the
+    slot's end, and if that leaves it under the floor its START is pulled back instead of shortening it."""
+    a = start_ms
+    b = min(start_ms + max(int(dur_ms), MIN_CUE_MS), slot_end_ms)
+    if b - a < MIN_CUE_MS:
+        a = max(slot_start_ms, slot_end_ms - MIN_CUE_MS)
+    return a, b
 
-    Writes run_0X/subs.srt and returns the path. The SRT is a real deliverable in
-    its own right, not only an input to the burn step.
-    """
-    run_dir = Path(run_dir)
-    scenes = scenes if scenes is not None else scene_probes(run_dir, blueprint)
-    by_id = {sc.get("id"): sc for sc in blueprint.get("scenes", [])}
 
-    cues: list[tuple[int, int, str]] = []
-    offset_ms = 0
-    MIN_CUE_MS = 500
-    for sid, path, pr in scenes:
-        dur_ms = int(round(pr["duration"] * 1000))
-        text = (by_id.get(sid, {}).get("text") or "").strip()
-        if text:
-            tim = _load_timings(run_dir, sid)
-            if tim and tim.get("phrases") and tim.get("starts_ms") and tim.get("durs_ms"):
-                scene_end = offset_ms + dur_ms
-                for phrase, st, du in zip(tim["phrases"], tim["starts_ms"], tim["durs_ms"]):
-                    txt = phrase.strip()
-                    if not txt:
-                        continue
-                    a = offset_ms + int(st)
-                    b = offset_ms + int(st) + max(int(du), MIN_CUE_MS)   # floor duration
-                    b = min(b, scene_end)
-                    if b - a < MIN_CUE_MS:            # ran into scene end -> pull start back
-                        a = max(offset_ms, scene_end - MIN_CUE_MS)
-                    cues.append((a, b, txt))
-            else:
-                cues.append((offset_ms, offset_ms + dur_ms, text))  # fallback
-        offset_ms += dur_ms
+def write_srt(cues: list[tuple[int, int, str]], out: Path) -> Path:
+    """Cues (start_ms, end_ms, text) on the final timeline -> an SRT at `out`.
 
-    # MERGE cues that are too close to be read separately, THEN clamp what is
-    # left. Order matters and the old order lost text.
-    #
-    # Merging is the right answer rather than clamping harder: two phrases at the
-    # same instant ARE one caption. It keeps the words, and it gives the result a
-    # readable duration instead of a sliver.
-    cues.sort()
+    Cues too close to be read separately are MERGED into one caption, then overlaps are clamped, then each caption
+    is wrapped. That order matters; the old order lost text:
+
+    Merging is the right answer rather than clamping harder: two phrases at the same instant ARE one caption. It
+    keeps the words, and it gives the result a readable duration instead of a sliver. Clamping first can shorten a
+    cue to 1ms (two phrases sharing a start time), which drops its text from the video without any error.
+
+    The SRT is a real deliverable in its own right, not only an input to the burn step."""
+    cues = sorted(cues)
     merged: list[tuple[int, int, str]] = []
     for a, b, t in cues:
         if merged:
@@ -436,7 +400,6 @@ def build_srt(run_dir: str | Path, blueprint: dict,
         if b > na:                       # clamp end to next cue's start
             cues[i] = (a, max(a + 1, na), t)
 
-    out = run_dir / "subs.srt"
     lines: list[str] = []
     for i, (a, b, txt) in enumerate(cues, 1):
         # Wrapped last, after merging — merging concatenates text, so wrapping
@@ -444,6 +407,47 @@ def build_srt(run_dir: str | Path, blueprint: dict,
         lines += [str(i), f"{_srt_ts(a)} --> {_srt_ts(b)}", _wrap_caption(txt), ""]
     out.write_text("\n".join(lines), encoding="utf-8")
     return out
+
+
+def build_srt(run_dir: str | Path, blueprint: dict,
+              scenes: list[tuple[str, Path, dict]] | None = None) -> Path:
+    """D6T6: SRT across the merged timeline. Per-phrase cues when L6 timings
+    exist; otherwise one whole-scene caption. B-Roll (no text) is skipped.
+    Text is scene.text, already authored in config.language.
+
+    The scene layer sidecar timings are relative to their own scene; `offset_ms`
+    accumulates scene durations to convert them onto the merged timeline. It
+    accumulates the PROBED duration of each clip, not the blueprint length, which
+    is what keeps captions in sync after scene layer trimmed each scene to its own voice
+    track.
+
+    The cue guards (floor, scene-end truncation, merge, clamp) are fit_cue and write_srt, shared with the frame
+    slice pipeline.
+
+    Writes run_0X/subs.srt and returns the path."""
+    run_dir = Path(run_dir)
+    scenes = scenes if scenes is not None else scene_probes(run_dir, blueprint)
+    by_id = {sc.get("id"): sc for sc in blueprint.get("scenes", [])}
+
+    cues: list[tuple[int, int, str]] = []
+    offset_ms = 0
+    for sid, path, pr in scenes:
+        dur_ms = int(round(pr["duration"] * 1000))
+        text = (by_id.get(sid, {}).get("text") or "").strip()
+        if text:
+            tim = _load_timings(run_dir, sid)
+            if tim and tim.get("phrases") and tim.get("starts_ms") and tim.get("durs_ms"):
+                scene_end = offset_ms + dur_ms
+                for phrase, st, du in zip(tim["phrases"], tim["starts_ms"], tim["durs_ms"]):
+                    txt = phrase.strip()
+                    if not txt:
+                        continue
+                    a, b = fit_cue(offset_ms + int(st), int(du), offset_ms, scene_end)
+                    cues.append((a, b, txt))
+            else:
+                cues.append((offset_ms, offset_ms + dur_ms, text))  # fallback
+        offset_ms += dur_ms
+    return write_srt(cues, run_dir / "subs.srt")
 
 
 _FONT_CANDIDATES = (
@@ -591,12 +595,12 @@ def _burn_libass(run_dir: Path, merged: Path, srt: Path, out: Path,
 
 
 def _burn_drawtext(run_dir: Path, merged: Path, srt: Path, out: Path,
-                   style: SubtitleStyle) -> None:
+                   style: SubtitleStyle, language: str) -> None:
     """libass-free burn: one drawtext per cue, timed with enable=between().
     Each cue's text goes to a bare textfile in run_dir to avoid escaping.
     Honours font size / colour / vertical margin from the style (drawtext has
     no rich ASS styling, so this is a best-effort match)."""
-    font = _find_font(read_language(run_dir))
+    font = _find_font(language)
     if not font:
         raise RenderError(
             "no subtitles filter (ffmpeg built without libass) and no usable "
@@ -631,7 +635,7 @@ def _burn_drawtext(run_dir: Path, merged: Path, srt: Path, out: Path,
             cf.unlink(missing_ok=True)
 
 def _burn_boxed(run_dir: Path, merged: Path, srt: Path, out: Path,
-                style: SubtitleStyle) -> None:
+                style: SubtitleStyle, language: str) -> None:
     """Rounded-box captions. Neither libass nor drawtext can draw rounded
     corners, so each cue is rendered to a transparent PNG (Pillow) and overlaid
     on its time window. Gives full control of radius, opacity and padding.
@@ -654,7 +658,7 @@ def _burn_boxed(run_dir: Path, merged: Path, srt: Path, out: Path,
     """
     from PIL import Image, ImageDraw, ImageFont
 
-    font_path = _find_font(read_language(run_dir))
+    font_path = _find_font(language)
     if not font_path:
         raise RenderError("boxed subtitles need a TTF font; none found on this system")
 
@@ -765,7 +769,7 @@ def _ass_rounded_rect(w: int, h: int, r: int) -> str:
 
 
 def _burn_ass_boxed(run_dir: Path, merged: Path, srt: Path, out: Path,
-                    style: SubtitleStyle) -> None:
+                    style: SubtitleStyle, language: str) -> None:
     """Rounded-box captions as a single ASS file — the flat-cost alternative to
     _burn_boxed (docs/open-questions.md #23).
 
@@ -790,7 +794,7 @@ def _burn_ass_boxed(run_dir: Path, merged: Path, srt: Path, out: Path,
     """
     from PIL import ImageFont
 
-    font_path = _find_font(read_language(run_dir))
+    font_path = _find_font(language)
     if not font_path:
         raise RenderError("ass subtitles need a TTF font; none found on this system")
 
@@ -889,8 +893,12 @@ def _burn_ass_boxed(run_dir: Path, merged: Path, srt: Path, out: Path,
 
 
 def burn_subtitles(run_dir: str | Path, merged_mp4: str | Path, srt: str | Path,
-                   method: str = "boxed", style: SubtitleStyle | None = None) -> Path:
+                   method: str = "boxed", style: SubtitleStyle | None = None,
+                   language: str | None = None) -> Path:
     """Burn subs into the merged video -> merged_subs.mp4. Audio copied.
+
+    `language` picks a font that can draw it; by default it is read from run_dir/config.json (the studio run's
+    config). A pipeline with no config.json, like the frame slice, passes its own.
 
     Methods:
       'boxed'    (default) rounded semi-transparent box behind each cue, drawn
@@ -909,22 +917,23 @@ def burn_subtitles(run_dir: str | Path, merged_mp4: str | Path, srt: str | Path,
     srt = Path(srt)
     out = run_dir / "merged_subs.mp4"
     style = style or DEFAULT_STYLE
+    language = language or read_language(run_dir)
 
     use = method
     if use == "auto":
         use = "libass" if has_filter("subtitles") else "drawtext"
 
     if use == "boxed":
-        _burn_boxed(run_dir, merged, srt, out, style)
+        _burn_boxed(run_dir, merged, srt, out, style, language)
     elif use == "ass":
         if not has_filter("subtitles"):
             raise RenderError(
                 "method='ass' needs an ffmpeg built with libass; use 'boxed'")
-        _burn_ass_boxed(run_dir, merged, srt, out, style)
+        _burn_ass_boxed(run_dir, merged, srt, out, style, language)
     elif use == "libass":
         _burn_libass(run_dir, merged, srt, out, style)
     elif use == "drawtext":
-        _burn_drawtext(run_dir, merged, srt, out, style)
+        _burn_drawtext(run_dir, merged, srt, out, style, language)
     else:
         raise RenderError(f"unknown subtitle method '{method}'")
     return out
@@ -1302,6 +1311,10 @@ class TitleStyle:
     wave_bounce_s: float = 0.35
     idle_amp: int = 5
     idle_period_s: float = 1.5
+    line_gap: int = 16               # px between wrapped lines
+
+# All pixel values in TitleStyle are authored for a frame whose short side is this.
+TITLE_REF_SHORT_SIDE = 720
 
 
 
@@ -1323,6 +1336,19 @@ CARTOON_TITLE_STYLE = TitleStyle(
     font_size=104,
     anim="wave",
 )
+
+def scale_title_style(style: TitleStyle, width: int, height: int) -> TitleStyle:
+    """Rescale every pixel measure of `style` to the real frame.
+
+    The style is authored for a 720px short side; the H3 model renders at 480P, where
+    an unscaled 96px title is a third larger relative to the frame than intended.
+    Scaling by the short side keeps the proportions in portrait too."""
+    k = min(width, height) / TITLE_REF_SHORT_SIDE
+    px = lambda v: max(1, round(v * k))
+    return replace(style, font_size=px(style.font_size), outline_w=px(style.outline_w),
+                   anim_travel=px(style.anim_travel), wave_amp=px(style.wave_amp),
+                   idle_amp=px(style.idle_amp), line_gap=px(style.line_gap))
+
 
 def title_style_for(style_type: str) -> TitleStyle:
     """cartoon -> energetic no-dim treatment; realism/semi-realism -> current."""
@@ -1371,8 +1397,7 @@ def _drawtext_text_esc(s: str) -> str:
 
 
 def _wave_letter_drawtexts(title: str, style: TitleStyle, font_path: str,
-                           W: int, H: int, s: float, e: float, alpha: str,
-                           line_gap: int = 16) -> str:
+                           W: int, H: int, s: float, e: float, alpha: str) -> str:
     """Change 2: cartoon title in-animation. One drawtext per visible letter,
     laid out with Pillow-measured advances (same idiom as _burn_boxed), each
     given a single delayed bounce so a wave travels left-to-right. Letters settle
@@ -1385,6 +1410,7 @@ def _wave_letter_drawtexts(title: str, style: TitleStyle, font_path: str,
     font = ImageFont.truetype(font_path, style.font_size)
     asc, desc = font.getmetrics()
     line_h = asc + desc
+    line_gap = style.line_gap
     lines = _wrap_title(title, style.max_chars_per_line).split("\n")
     block_h = len(lines) * line_h + (len(lines) - 1) * line_gap
     top = (H - block_h) / 2.0
@@ -1452,6 +1478,8 @@ def apply_opening_title(run_dir: str | Path, blueprint: dict, video: str | Path,
         return video
 
     s, e = span
+    vp = probe(video)                    # one probe: frame size + audio test
+    style = scale_title_style(style, int(vp["w"] or 1280), int(vp["h"] or 720))
     font = _title_font(style, read_language(run_dir))
 
     fin, fout = s, max(s, e - style.fade_s)
@@ -1462,7 +1490,6 @@ def apply_opening_title(run_dir: str | Path, blueprint: dict, video: str | Path,
     scrim = (f"drawbox=x=0:y=0:w=iw:h=ih:color=black@{style.scrim_opacity:.2f}:"
              f"t=fill:enable='between(t,{s:.3f},{e:.3f})'")
 
-    vp = probe(video)                    # one probe: frame size + audio test
     if style.anim == "wave":
         # cartoon: per-letter travelling wave (Change 2). No _title.txt needed.
         W, H = int(vp["w"] or 1280), int(vp["h"] or 720)
@@ -1487,7 +1514,7 @@ def apply_opening_title(run_dir: str | Path, blueprint: dict, video: str | Path,
             f"x=(w-text_w)/2:text_align=center:y='{y_expr}':fontsize={style.font_size}:"
             f"fontcolor=0x{style.font_hex}:"
             f"borderw={style.outline_w}:bordercolor=0x{style.outline_hex}:"
-            f"line_spacing=16:alpha='{alpha}':enable='between(t,{s:.3f},{e:.3f})'"
+            f"line_spacing={style.line_gap}:alpha='{alpha}':enable='between(t,{s:.3f},{e:.3f})'"
         )
 
     out = run_dir / "merged_title.mp4"

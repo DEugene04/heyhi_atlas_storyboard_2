@@ -9,11 +9,15 @@ const STEPS = [
   { n: 1, title: "Config & source", sub: "Create a run" },
   { n: 2, title: "Director", sub: "Blueprint" },
   { n: 3, title: "Cast", sub: "Characters & voices" },
-  { n: 4, title: "Assets", sub: "Backgrounds & storyboards" },
+  { n: 4, title: "Assets", sub: "Backgrounds & start frames" },
   { n: 5, title: "Scenes", sub: "Video + voice" },
   { n: 6, title: "Music", sub: "Background bed" },
   { n: 7, title: "Render", sub: "Final video" },
 ];
+
+// Extra director attempts after a blueprint fails validation (0-5; the server rejects more).
+// Each attempt is another paid Gemini call, so this is the cap on spend when a source is awkward.
+const DIRECTOR_MAX_RETRIES = 4;
 
 const state = {
   runId: null,
@@ -84,6 +88,24 @@ function showBusy(title, text) {
   $("#busy").classList.remove("hidden");
 }
 const hideBusy = () => $("#busy").classList.add("hidden");
+
+// In-page replacement for window.confirm(). The native popup returns false without
+// showing anything once a browser suppresses dialogs (or in an embedded browser that
+// has none), which made a paid button look dead: no prompt, no request.
+function confirmAction(message, okLabel = "Continue") {
+  return new Promise(resolve => {
+    const done = answer => { document.removeEventListener("keydown", onKey); overlay.remove(); resolve(answer); };
+    const onKey = e => { if (e.key === "Escape") done(false); };
+    const overlay = h("div", { class: "busy", role: "alertdialog", "aria-modal": "true" },
+      h("div", { class: "busy-card" },
+        h("p", { style: "white-space:pre-line;color:inherit" }, message),
+        h("div", { class: "actions", style: "justify-content:center;margin-top:18px" },
+          h("button", { class: "button secondary", onclick: () => done(false) }, "Cancel"),
+          h("button", { class: "button danger", onclick: () => done(true) }, okLabel))));
+    document.addEventListener("keydown", onKey);
+    document.body.append(overlay);
+  });
+}
 
 // Run one action with the page locked. Paid actions only ever run from a click.
 async function run(title, text, fn, { overlay = true } = {}) {
@@ -270,10 +292,10 @@ function renderDirector() {
 
 const metric = (label, value) => h("div", {}, h("span", {}, label), h("strong", {}, String(value)));
 
-function generateBlueprint(force) {
-  if (force && !confirm("Regenerate the blueprint?\n\nThis spends credits and DELETES your character/voice selection for this run. Generated assets are not removed but may no longer match.")) return;
+async function generateBlueprint(force) {
+  if (force && !await confirmAction("Regenerate the blueprint?\n\nThis spends credits and DELETES your character/voice selection for this run. Generated assets are not removed but may no longer match.", "Regenerate")) return;
   return run("Directing", "GPT-4o is writing the blueprint (can take a minute).", async () => {
-    await post("/direct", { run_id: state.runId, force });
+    await post("/direct", { run_id: state.runId, force, max_retries: DIRECTOR_MAX_RETRIES });
     state.cast = {};
     notice("Blueprint generated.");
   });
@@ -377,8 +399,8 @@ function renderAssets() {
   const el = $("#stage4"), s = state.status;
   if (!unlocked(4)) return locked(el, 4, "Save the character and voice selection first.");
   const bp = state.blueprint, have = s.backgrounds > 0;
-  const kids = [head(4, "Assets", "GPT Image 2 paints the backgrounds and the 2×2 storyboards that Veo uses as references.",
-    { cls: have ? "ok" : "", text: have ? `${s.backgrounds} backgrounds · ${s.storyboards} storyboards` : "Not generated" })];
+  const kids = [head(4, "Assets", "GPT Image 2 paints the backgrounds and one start frame per group — the character placed into its background.",
+    { cls: have ? "ok" : "", text: have ? `${s.backgrounds} backgrounds · ${s.start_frames} start frames` : "Not generated" })];
 
   kids.push(h("div", { class: "approval-bar" }, spendHint("GPT Image 2"), h("div", { class: "actions" },
     have
@@ -389,7 +411,7 @@ function renderAssets() {
 
   if (have) {
     kids.push(h("div", { class: "panel" }, h("h3", {}, "Backgrounds"), gallery("backgrounds", bp.backgrounds.map(b => b.id))));
-    kids.push(h("div", { class: "panel" }, h("h3", {}, "Storyboards"), gallery("storyboard", bp.storyboard.map(b => b.id))));
+    kids.push(h("div", { class: "panel" }, h("h3", {}, "Start frames"), gallery("start_frame", bp.start_frame.map(b => b.id))));
   }
   el.replaceChildren(...kids);
 }
@@ -400,9 +422,9 @@ function gallery(dir, ids) {
     h("figcaption", {}, id))));
 }
 
-function genAssets(mode) {
-  if (mode === "force" && !confirm("Regenerate ALL backgrounds and storyboards? This spends credits again.")) return;
-  return run("Generating assets", "Painting backgrounds and storyboards…", async () => {
+async function genAssets(mode) {
+  if (mode === "force" && !await confirmAction("Regenerate ALL backgrounds and start frames? This spends credits again.", "Regenerate")) return;
+  return run("Generating assets", "Painting backgrounds and start frames…", async () => {
     await post("/assets", { run_id: state.runId, force: mode === "force", resume: mode === "resume" });
     state.bust = Date.now();
     notice("Assets generated.");
@@ -424,6 +446,10 @@ function renderScenes() {
       h("option", { value: "gemini" }, "Gemini (billed per scene)"),
       h("option", { value: "whisper" }, "Whisper (local, needs optional install)")))));
 
+  kids.push(h("div", { class: "panel" }, h("div", { class: "field" },
+    h("label", { for: "turbo" }, h("input", { id: "turbo", type: "checkbox", disabled: state.working, checked: state.turbo, onchange: e => { state.turbo = e.target.checked; } }),
+      " Turbo mode — 4 steps + speed LoRA, faster but may be lower quality. Use the same run to A/B against normal."))));
+
   const act = (label, cls, mode) => h("button", { class: `button ${cls}`, disabled: state.working, onclick: () => genScenes(mode) }, label);
   kids.push(h("div", { class: "approval-bar" }, spendHint("MiniMax H3 + ElevenLabs + diarizer"), h("div", { class: "actions" },
     !any ? act("Generate scenes →", "primary", "new")
@@ -433,32 +459,57 @@ function renderScenes() {
          done ? h("button", { class: "button primary", onclick: () => go(6) }, "Continue →") : null])));
 
   const pct = s.scenes_total ? Math.round(100 * s.scenes_ready / s.scenes_total) : 0;
+  const readyIds = new Set(s.scene_states.filter(x => x.ready).map(x => x.id));
+  // One scene on its own: it may be generated or redone without touching the rest. A
+  // scene that continues from an earlier one needs that one first (its last frame is the seed).
+  const sceneActions = sc => {
+    const blocker = sc.continues_from && !readyIds.has(sc.continues_from) ? sc.continues_from : null;
+    const btn = (label, cls, mode, title) => h("button", {
+      class: `button ${cls} small`, disabled: state.working || (mode !== "tts_only" && !!blocker),
+      title: (mode !== "tts_only" && blocker) ? `Generate ${blocker} first - this scene continues from its last frame` : title,
+      onclick: () => genScenes(mode, sc.id),
+    }, label);
+    return h("div", { class: "actions" },
+      sc.ready ? btn("Regenerate", "danger", "force", "Run the video model again for this scene only")
+               : btn("Generate", "primary", "new", "Generate this scene only"),
+      sc.type !== "B-Roll" && sc.raw ? btn("Re-voice", "secondary", "tts_only", "Redo the voice on the existing clip - no video generation") : null,
+      blocker ? h("small", { class: "muted" }, `needs ${blocker}`) : null);
+  };
   kids.push(h("div", { class: "panel" }, h("div", { class: "progress" }, h("i", { style: `width:${pct}%` })),
-    h("table", {}, h("thead", {}, h("tr", {}, ["Scene", "Type", "Video clip", "Voiced / ready", "Preview"].map(t => h("th", {}, t)))),
+    h("table", {}, h("thead", {}, h("tr", {}, ["Scene", "Type", "Mode", "Video clip", "Voiced / ready", "Preview", "This scene"].map(t => h("th", {}, t)))),
       h("tbody", {}, s.scene_states.map(sc => h("tr", {},
         h("td", {}, sc.id),
         h("td", {}, h("span", { class: `tag${sc.type === "B-Roll" ? " broll" : ""}` }, sc.type === "B-Roll" ? "B-Roll" : "Speaking")),
+        h("td", {}, sc.turbo == null ? "—" : sc.turbo ? "Turbo" : "Normal"),
         h("td", {}, sc.raw ? "✓" : "…"), h("td", {}, sc.ready ? "✓" : "…"),
-        h("td", {}, sc.ready ? h("video", { src: media(`scenes/${sc.id}.mp4`), controls: true, preload: "none", width: 200 }) : "—")))))));
+        h("td", {}, sc.ready ? h("video", { src: media(`scenes/${sc.id}.mp4`), controls: true, preload: "none", width: 200 }) : "—"),
+        h("td", {}, sceneActions(sc))))))));
   el.replaceChildren(...kids);
 }
 
-function genScenes(mode) {
-  if (mode === "force" && !confirm("Regenerate EVERY scene? This re-runs MiniMax H3 for all scenes and spends credits again.")) return;
+// `sceneId` limits the run to that one scene; without it the whole run is processed.
+async function genScenes(mode, sceneId) {
+  if (mode === "force" && !await confirmAction(sceneId
+      ? `Regenerate ${sceneId}? This re-runs MiniMax H3 for this scene and spends credits again.`
+      : "Regenerate EVERY scene? This re-runs MiniMax H3 for all scenes and spends credits again.", "Regenerate")) return;
   const body = {
     run_id: state.runId, tts_provider: "elevenlabs", video_provider: "minimax_h3",
-    diarizer: $("#diarizer")?.value || "gemini",
-    force: mode === "force", resume: mode === "resume", tts_only: mode === "tts_only",
+    diarizer: $("#diarizer")?.value || "gemini", turbo: !!state.turbo,
+    // scene_id already means "just this scene", so it replaces force/resume.
+    force: !sceneId && mode === "force", resume: mode === "resume", tts_only: mode === "tts_only",
   };
+  if (sceneId) body.scene_id = sceneId;
   // Synchronous POST; progress comes from polling /status, which the server
   // answers concurrently because handlers run in the threadpool.
   state.poll = setInterval(async () => {
     try { state.status = await api(`/status?run_id=${state.runId}`); renderScenes(); renderNav(); } catch { /* transient */ }
   }, 3000);
-  return run("Generating scenes", "", async () => {
+  return run(sceneId ? `Generating ${sceneId}` : "Generating scenes", "", async () => {
     const out = await post("/scenes", body);
     state.bust = Date.now();
-    notice(`Scenes done. Run total so far: $${out.total_cost_usd.toFixed(2)}${out.reused ? ` (${out.reused} reused)` : ""}.`);
+    const stale = out.stale_dependents?.length
+      ? ` ${out.stale_dependents.join(", ")} continued from this scene's old last frame - regenerate ${out.stale_dependents.length > 1 ? "them" : "it"} to follow on from the new one.` : "";
+    notice(`${sceneId ? `${sceneId} done.` : "Scenes done."} Run total so far: $${out.total_cost_usd.toFixed(2)}${out.reused ? ` (${out.reused} reused)` : ""}.${stale}`);
   }, { overlay: false }).finally(() => { clearInterval(state.poll); state.poll = null; });
 }
 
@@ -478,8 +529,8 @@ function renderMusic() {
   el.replaceChildren(...kids);
 }
 
-function genMusic(force) {
-  if (force && !confirm("Replace the existing music track? This spends credits.")) return;
+async function genMusic(force) {
+  if (force && !await confirmAction("Replace the existing music track? This spends credits.", "Replace")) return;
   return run("Generating music", "Lyria is composing…", async () => {
     await post("/music", { run_id: state.runId, force });
     state.bust = Date.now();
@@ -523,7 +574,7 @@ async function loadRuns() {
   try {
     const runs = await api("/runs");
     picker.replaceChildren(h("option", { value: "" }, runs.length ? "Choose a run…" : "No previous runs"),
-      runs.map(r => h("option", { value: r.run_id, selected: r.run_id === state.runId },
+      ...runs.map(r => h("option", { value: r.run_id, selected: r.run_id === state.runId },
         `${r.run_id} · ${r.title || "untitled"} · ${r.stage}`)));
   } catch (e) { notice(`Could not list runs: ${e.message}`, true); }
 }

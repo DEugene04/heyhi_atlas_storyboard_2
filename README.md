@@ -19,14 +19,11 @@ TTS · Google Lyria 3 Clip (music) · ffmpeg (render)
 | **[Architecture](docs/architecture.md)** | How the eight layers fit together, module map, where every external call happens. **Start here.** |
 | **[blueprint.json schema](docs/blueprint-schema.md)** | Schema v3 field reference, the `reference_from` routing grammar, and how `blueprint_type` / `style_type` change generation. |
 | **[Setup and running](docs/setup-and-run.md)** | Dependencies, environment, asset libraries, an end-to-end walkthrough, troubleshooting. |
+| **[MiniMax three-frame storyboard](docs/h3-three-frame-pipeline.md)** | Generate and review start/middle/end frames, render two FL2VA clips per scene, then assemble a video. |
 | **[Extension points](docs/extending.md)** | Adding a blueprint type, a style type, a provider; changing the character pipeline. |
 | **[Open questions](docs/open-questions.md)** | 28 numbered items — every bug, limitation and deliberate trade-off, each with an outcome and the reason for it. Nothing is currently undecided. **Read before changing anything**, and add to it rather than fixing something quietly. |
 | **[Deployment](docs/deployment.md)** | What has to change before real users can rely on this: persistence, long-running jobs, auth. Plus the prep for the IT conversation. |
 | **[Cost model](cost.md)** | Per-provider rates, transcribed into `PRICING` in `app/costs.py`. Rates go stale and nothing detects it — re-check the date at the top before trusting a total. |
-
-Change specs — the working history, each one a scoped batch of changes, all in
-[`docs/change-md/`](docs/change-md/): `change.md` · `change2.md` ·
-`change3_short_animation.md` · `change_kieai.md` · `change_get_elevenlabs_voice.md`
 
 The `CLAUDE.md` one directory up is the **original design document**, not a
 description of this code. It's diverged in several places (it still documents
@@ -85,7 +82,7 @@ Full walkthrough with curl: [setup-and-run.md](docs/setup-and-run.md#5-running-i
 L1  /pipeline/config, /pipeline/upload    config.json, source.txt
 L2  /pipeline/direct       💸             blueprint.json          ← the human gate
 L3  /pipeline/select                      blueprint.json resolved
-L4  /pipeline/assets       💸             backgrounds/, storyboard/
+L4  /pipeline/assets       💸             backgrounds/, start_frame/
 L5  /pipeline/scenes       💸💸           veo_raw/, scenes/       ← L5 and L6 interleave
 L6  (same endpoint)        💸             tts/, scenes/ rewritten
 L7  /pipeline/music        💸             music_bg/track.mp3

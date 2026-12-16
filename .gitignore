@@ -26,3 +26,7 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+# local-only notes and change specs, kept on disk but not shared
+docs/change-md/
+pals_change.md
+docs/research/h3-lipsync-accuracy.md

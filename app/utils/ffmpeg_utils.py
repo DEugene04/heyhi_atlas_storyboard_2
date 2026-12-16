@@ -27,19 +27,43 @@ def _require(bin_name: str) -> str:
 _STD_FLAGS = ("-y", "-hide_banner", "-loglevel", "error")
 
 
+# Longest one ffmpeg command may run. Every pass in the pipeline finishes in well
+# under a minute on a healthy machine; a command that exceeds this is stuck (ffmpeg
+# can spin at 100% CPU after writing its output without ever exiting), and without a
+# limit the request waiting on it never returns.
+DEFAULT_TIMEOUT_S = 600.0
+
+
+def _default_timeout() -> float:
+    raw = os.environ.get("ATLAS_FFMPEG_TIMEOUT_S", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_TIMEOUT_S
+    return value if value > 0 else DEFAULT_TIMEOUT_S
+
+
 def run_ffmpeg(args: list, *, expect: str | Path | None = None,
                cwd: str | Path | None = None, input: bytes | None = None,
                flags: tuple[str, ...] = _STD_FLAGS, check: bool = True,
-               label: str = "ffmpeg") -> subprocess.CompletedProcess:
+               label: str = "ffmpeg",
+               timeout: float | None = None) -> subprocess.CompletedProcess:
     """Run one ffmpeg command.
 
-    Raises FfmpegError if ffmpeg fails or the expected output file is missing.
-    Set check=False to return the CompletedProcess without validation.
+    Raises FfmpegError if ffmpeg fails, the expected output file is missing, or the
+    command runs longer than `timeout` seconds (default: ATLAS_FFMPEG_TIMEOUT_S, else
+    600); on a timeout the process is killed first. Set check=False to return the
+    CompletedProcess without validating the exit code or output; a timeout still raises.
     """
+    limit = timeout if timeout is not None else _default_timeout()
     cmd = [_require("ffmpeg"), *flags, *[str(a) for a in args]]
-    proc = subprocess.run(cmd, capture_output=True, input=input,
-                          text=input is None,
-                          cwd=str(cwd) if cwd is not None else None)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, input=input,
+                              text=input is None,
+                              cwd=str(cwd) if cwd is not None else None,
+                              timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise FfmpegError(f"{label} timed out after {limit:g}s and was killed")
     if not check:
         return proc
     if proc.returncode != 0 or (expect is not None and not Path(expect).is_file()):
@@ -175,6 +199,21 @@ def extract_audio(mp4_path: str | Path, out_wav: str | Path,
                 "-f", "wav", out_wav], expect=out_wav, label="extract_audio")
     return out_wav
 
+def strip_audio(mp4_path: str | Path) -> Path:
+    """Remove the audio track in place (video stream copied, not re-encoded)."""
+    mp4_path = Path(mp4_path)
+    if not mp4_path.is_file():
+        raise FfmpegError(f"strip_audio: input not found {mp4_path}")
+    tmp = Path(tempfile.mkstemp(dir=str(mp4_path.parent), suffix=".mp4")[1])
+    try:
+        run_ffmpeg(["-i", mp4_path, "-c:v", "copy", "-an", tmp],
+                   expect=tmp, label="strip_audio")
+    except FfmpegError:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, mp4_path)
+    return mp4_path
+
 def trim_video(mp4_path: str | Path, seconds: float, out_mp4: str | Path | None = None) -> Path:
     """Trim a video to the first `seconds`.
 
@@ -241,3 +280,35 @@ def detect_speech_end(path: str | Path, threshold_db: float = -30.0,
     if starts and len(starts) > len(ends):
         return min(int(starts[-1] * 1000), total_ms)
     return total_ms
+
+def mute_leading_blip(in_wav: str | Path, out_wav: str | Path, *, max_blip_s: float = 0.4,
+                      min_gap_s: float = 0.25, threshold_db: float = -35.0) -> float:
+    """Mute a stray sound at the very start of a clip, before the real speech begins.
+
+    H3 sometimes emits a fragment of a syllable in the first fraction of a second, then a
+    short silence, then the line. Left in, a voice converter turns that fragment into a word.
+    The blip is a sound shorter than `max_blip_s` that is followed by at least `min_gap_s` of
+    silence and then more sound; it is muted (the file keeps its length). Clips that start
+    with silence, or whose first sound is real speech, are copied unchanged.
+
+    Returns the number of seconds muted (0.0 when nothing was).
+    """
+    in_wav, out_wav = Path(in_wav), Path(out_wav)
+    if not in_wav.is_file():
+        raise FfmpegError(f"mute_leading_blip: input not found {in_wav}")
+    proc = run_ffmpeg(["-i", in_wav, "-af", f"silencedetect=noise={threshold_db}dB:d={min_gap_s}",
+                       "-f", "null", "-"], flags=("-hide_banner",), check=False)
+    starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[0-9.]+)", proc.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", proc.stderr)]
+    muted = 0.0
+    # silencedetect also reports a silence_end at the end of the file when the silence runs to
+    # it, so "sound follows the gap" means the gap ends before the file does.
+    if (starts and ends and 0.0 < starts[0] <= max_blip_s and ends[0] > starts[0]
+            and ends[0] < get_duration(in_wav) - 0.05):
+        muted = ends[0]
+    if not muted:
+        shutil.copyfile(in_wav, out_wav)
+        return 0.0
+    run_ffmpeg(["-i", in_wav, "-af", f"volume=enable='lt(t,{muted:.3f})':volume=0", out_wav],
+               expect=out_wav, label="mute_leading_blip")
+    return muted

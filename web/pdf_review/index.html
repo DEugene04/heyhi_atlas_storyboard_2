@@ -55,6 +55,14 @@
           <span class="status-chip neutral" id="sourceStatus">Waiting for source</span>
         </div>
 
+        <div class="panel" style="margin-bottom:16px">
+          <div class="field full">
+            <label for="projectPicker">Continue a previous project</label>
+            <div class="input-action"><select id="projectPicker"></select><button id="openProject" class="button secondary">Open project</button></div>
+            <small>Reopens a project at the step it reached, with its script, crops, character, scenes, music and final video as saved. No AI or video call is made.</small>
+          </div>
+        </div>
+
         <div class="panel source-panel">
           <div class="field full">
             <label for="pdfUrl">S3 PDF URL</label>
@@ -143,7 +151,6 @@
             </div>
             <div class="character-gen-info">
               <p id="characterPromptText" class="character-prompt-text hidden"></p>
-              <p id="characterCredits" class="hidden"></p>
             </div>
           </div>
           <div class="character-gen-actions">
@@ -156,6 +163,32 @@
               <input id="characterRegenPrompt" type="text" placeholder="e.g. Make the character older, wearing a blue suit">
               <button id="regenerateCharacter" class="button secondary">Regenerate</button>
             </div>
+          </div>
+        </div>
+        <div id="voicePanel" class="panel character-gen-panel hidden">
+          <h4>Presenter voice</h4>
+          <p class="hint">Each scene's speech is converted to this ElevenLabs voice (speech-to-speech) so the voice stays the same in every scene. Required before generating videos.</p>
+          <div class="field"><label for="voiceSelect">Voice</label><select id="voiceSelect"><option value="">Loading voices…</option></select></div>
+          <audio id="voicePreview" controls preload="none" class="hidden"></audio>
+          <p id="voiceStatus" class="hint"></p>
+        </div>
+        <div class="panel character-gen-panel">
+          <h4>Background &amp; starting frame</h4>
+          <p class="hint">A background is generated from the script. The starting frame places the approved character on the left of the background with a flat green rectangle on the right (large 4:3, so it holds landscape and portrait slides alike), built from the exact character and background pixels (no re-drawing). Every scene video starts from this frame, so build it before generating videos.</p>
+          <div class="frame-previews">
+            <figure><div class="frame-box"><span id="backgroundPlaceholder">Background appears here</span><img id="backgroundPreviewImg" class="hidden" alt="Generated background"></div><figcaption>Background</figcaption></figure>
+            <figure><div class="frame-box"><span id="startFramePlaceholder">Starting frame appears here</span><img id="startFrameImg" class="hidden" alt="Starting frame, green panel"></div><figcaption>Starting frame <small id="startFrameInfo"></small></figcaption></figure>
+          </div>
+          <p id="backgroundPromptText" class="character-prompt-text hidden"></p>
+          <div class="character-gen-actions">
+            <button id="generateBackground" class="button primary">Generate background from script</button>
+          </div>
+          <div class="field start-frame-source">
+            <label for="backgroundSelect">Starting-frame background <em>the generated one, or a file from the shared image library</em></label>
+            <select id="backgroundSelect"><option value="">Generated background (this project)</option></select>
+          </div>
+          <div class="character-gen-actions">
+            <button id="buildStartFrame" class="button secondary" disabled>Build starting frame</button>
           </div>
         </div>
         <div class="approval-bar">
@@ -182,7 +215,7 @@
               <div class="spec-row"><label for="specMode">Mode</label><span>reference (green-screen + composite)</span></div>
               <div class="spec-row"><label for="specResolution">Resolution</label><span>768p · 24 fps</span></div>
               <div class="spec-row"><label for="specAspect">Aspect ratio</label><select id="specAspect"><option value="16:9" selected>16:9</option><option value="9:16">9:16</option><option value="1:1">1:1</option></select></div>
-              <div class="spec-row"><label for="specDuration">Duration (sec)</label><input id="specDuration" type="number" min="4" max="15" value="8"></div>
+              <div class="spec-row"><label>Duration</label><span>Per scene, from the narration (words ÷ 2.5 per second)</span></div>
               <div class="spec-row"><label for="specAudio">Audio</label><span>Generated with the video</span></div>
             </div>
           </div>
@@ -194,10 +227,25 @@
             <div><strong>Generate video · MiniMax H3</strong><p id="genCostNote">Each scene uses GPU time on the company server; reference images stay on the private network. Generate scenes individually, or all at once.</p></div>
             <button id="generateAll" class="button primary">Generate all scenes</button>
           </div>
-          <div class="field"><label for="backgroundSelect">Background reference <em>optional · from the shared image library</em></label><select id="backgroundSelect"><option value="">None</option></select></div>
-          <div class="field"><label for="referenceVideoSelect">Reference video <em>optional · from the shared video library · slows each clip</em></label><select id="referenceVideoSelect"><option value="">None</option></select></div>
+          <div class="field"><label for="turboToggle"><input id="turboToggle" type="checkbox"> Turbo mode <em>4 steps + speed LoRA · faster, A/B against normal</em></label></div>
           <div id="genStatus" class="gen-status"></div>
           <div id="genList" class="gen-list"></div>
+        </div>
+        <div class="generation-panel" id="finalPanel">
+          <div class="gen-head">
+            <div><strong>Music &amp; final video</strong><p>When every scene is generated, stitch them into one video: a transition over each cut between scenes, subtitles, and background music if you add it. Rendering is local and free.</p></div>
+          </div>
+          <div class="field"><label for="musicPrompt">Background music <em>optional · written from the script by OpenAI, made by Lyria (about 30 s, looped under the video)</em></label>
+            <textarea id="musicPrompt" rows="3" placeholder="Leave empty for no music, or click Suggest prompt"></textarea></div>
+          <div class="input-action">
+            <button id="suggestMusicPrompt" class="button secondary">Suggest prompt from script</button>
+            <button id="generateMusic" class="button secondary">Generate music</button>
+            <button id="dropMusic" class="button secondary hidden">Remove music</button>
+          </div>
+          <audio id="musicPreview" controls preload="none" class="hidden"></audio>
+          <div class="gen-head"><button id="renderFinal" class="button primary" disabled>Render final video</button></div>
+          <div id="renderStatus" class="gen-status"></div>
+          <video id="finalVideo" controls preload="metadata" class="hidden" style="width:100%;max-width:720px"></video>
         </div>
       </section>
     </main>

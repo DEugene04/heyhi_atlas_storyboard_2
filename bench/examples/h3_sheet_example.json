@@ -1,0 +1,55 @@
+{
+  "style": "Flat editorial 2D illustration, thin dark charcoal outlines, flat fills with no gradients, rounded cubes and cards, dotted dashed paths with small arrowheads, warm cream paper background with restrained teal and amber accents, ample whitespace, simple friendly shapes. Keep one consistent line weight and palette in every frame.",
+  "sheet": {
+    "palette": "Cream paper (#FBF6EC), deep teal (#2F7F86), amber (#E9A23B), charcoal outline (#2B2B2B), soft background tints: light blue (#DCEAF2), pale yellow (#F7ECA8), peach (#F6D9C8), mint (#D6EBE3).",
+    "characters": [
+      "a small teal cube mascot with a simple smiling face, tiny legs and arms",
+      "a woman with dark hair in an amber top and cream trousers, standing, half-body gestures",
+      "a man with short hair in a teal shirt, standing, holding a magnifying glass"
+    ],
+    "props": [
+      "a magnifying glass",
+      "a glowing lightbulb card",
+      "a gear",
+      "a teal cube and an amber cube",
+      "a dotted route line with arrowheads",
+      "a puzzle piece",
+      "a small bar chart with three bars",
+      "a rounded task card with a check mark icon"
+    ],
+    "backgrounds": [
+      "plain light blue panel",
+      "plain pale yellow panel",
+      "plain peach panel"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "scene01",
+      "title": "Spot the problem",
+      "start": "Light blue background. The teal cube mascot stands at the left looking at a scatter of loose amber and teal cards with a question-mark icon; a dotted line wanders between them. Wide composition, plenty of whitespace.",
+      "middle": "Same light blue background and mascot. The mascot has stepped to the center and picked up one card; the dotted line now curves toward a lightbulb card that has appeared at the right.",
+      "end": "Same background. The mascot holds the lightbulb card up, the loose cards are tidied into a neat row beneath it, the dotted line is now a straight arrow.",
+      "motion_a": "The mascot walks to the center, picks up a card, and a lightbulb card pops in at the right.",
+      "motion_b": "The mascot lifts the lightbulb card while the loose cards slide into a tidy row."
+    },
+    {
+      "id": "scene02",
+      "title": "Work it out together",
+      "start": "Pale yellow background. A woman in an amber top and a man in a teal shirt stand on either side of a plain table that holds an unfinished puzzle with one gap. Two people only.",
+      "middle": "Same yellow background and people. The woman is lifting a puzzle piece toward the gap; the man raises his magnifying glass over the gap.",
+      "end": "Same scene. The puzzle piece sits in the gap, a small amber spark marks it, the man lowers the magnifying glass and both look at the finished puzzle.",
+      "motion_a": "The woman lifts the puzzle piece toward the gap while the man raises the magnifying glass.",
+      "motion_b": "The piece clicks into place, a spark appears, and the man lowers the magnifying glass."
+    },
+    {
+      "id": "scene03",
+      "title": "Measure the result",
+      "start": "Peach background. A small empty bar chart axis with a dotted trend line waiting, a teal cube and an amber cube resting at the bottom left.",
+      "middle": "Same peach background. Two bars have grown, the teal cube sits on top of the first bar, the dotted trend line has started to rise.",
+      "end": "Same peach background. Three bars of increasing height, the dotted trend line rises across them to an amber lightbulb card at the top right.",
+      "motion_a": "Two bars grow from the axis and the teal cube hops onto the first bar.",
+      "motion_b": "A third bar grows and the trend line draws itself up to the lightbulb card."
+    }
+  ]
+}

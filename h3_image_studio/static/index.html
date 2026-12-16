@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>H3 Image Studio</title>
+<style>
+  :root { --bg:#111214; --panel:#191b1f; --line:#2b2e34; --text:#e8e9ec; --muted:#8b909a; --accent:#f96854; --ok:#5fb98a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif; }
+  header { padding:14px 22px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:14px; }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  header span { color:var(--muted); font-size:12px; }
+  main { display:grid; grid-template-columns:minmax(340px,440px) 1fr; gap:22px; padding:22px; max-width:1500px; margin:0 auto; }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:14px; }
+  h2 { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin:0 0 10px; font-weight:600; }
+  .seg { display:flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .seg button { flex:1; background:none; border:0; color:var(--muted); padding:8px 6px; font:inherit; cursor:pointer; }
+  .seg button + button { border-left:1px solid var(--line); }
+  .seg button.on { background:var(--accent); color:#fff; font-weight:600; }
+  textarea, input, select { width:100%; background:#0e0f11; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; }
+  textarea { min-height:130px; resize:vertical; }
+  label { display:block; color:var(--muted); font-size:12px; margin-bottom:4px; }
+  .row { display:flex; gap:10px; } .row > * { flex:1; }
+  .field { margin-bottom:12px; }
+  button.act { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:10px 14px; font:inherit; font-weight:600; cursor:pointer; }
+  button.act:disabled { opacity:.5; cursor:wait; }
+  button.ghost { background:none; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 12px; font:inherit; cursor:pointer; }
+  button.ghost:disabled { opacity:.5; cursor:wait; }
+  .bar { display:flex; gap:10px; align-items:center; margin-top:8px; }
+  .bar .note { color:var(--muted); font-size:12px; flex:1; }
+  #drop { border:1px dashed var(--line); border-radius:8px; padding:14px; text-align:center; color:var(--muted); cursor:pointer; }
+  #drop.over { border-color:var(--accent); color:var(--text); }
+  #thumbs { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .thumb { position:relative; width:84px; }
+  .thumb img { width:84px; height:84px; object-fit:cover; border-radius:6px; border:1px solid var(--line); display:block; }
+  .thumb b { position:absolute; left:4px; top:4px; background:rgba(0,0,0,.7); border-radius:4px; padding:0 5px; font-size:11px; }
+  .thumb button { position:absolute; right:3px; top:3px; background:rgba(0,0,0,.7); color:#fff; border:0; border-radius:4px; cursor:pointer; line-height:1; padding:2px 5px; }
+  .hint { color:var(--muted); font-size:12px; margin-top:6px; }
+  .err { color:#ff8a7a; font-size:13px; margin-top:8px; white-space:pre-wrap; }
+  #result { min-height:420px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; color:var(--muted); }
+  #result img { max-width:100%; max-height:78vh; border-radius:8px; border:1px solid var(--line); }
+  #meta { font-size:12px; color:var(--muted); text-align:center; }
+  a { color:var(--accent); }
+  .banner { background:#3a2220; border:1px solid #6b3a35; color:#ffb4a8; padding:10px 14px; border-radius:8px; margin:14px 22px 0; display:none; }
+  .fixed { padding:8px 10px; border:1px solid var(--line); border-radius:8px; color:var(--muted); }
+</style>
+</head>
+<body>
+<header><h1>H3 Image Studio</h1><span>MiniMax-H3-Image on the GPU box</span></header>
+<div class="banner" id="banner"></div>
+<main>
+  <div>
+    <section>
+      <h2>Mode</h2>
+      <div class="seg" id="modes">
+        <button data-mode="text_to_image" class="on">Text → Image</button>
+        <button data-mode="edit">Edit image</button>
+        <button data-mode="swap">Swap character</button>
+      </div>
+    </section>
+
+    <section id="pictures-box" hidden>
+      <h2>Pictures</h2>
+      <div id="drop">Drop pictures here or click to choose<input id="file" type="file" accept="image/*" multiple hidden></div>
+      <div id="thumbs"></div>
+      <div class="hint" id="pictures-hint"></div>
+    </section>
+
+    <section>
+      <h2>Prompt</h2>
+      <textarea id="prompt" placeholder="Describe the image…"></textarea>
+      <div class="bar">
+        <select id="style" style="width:auto" title="Prompt writer style (text to image only)">
+          <option value="detailed">Detailed sections</option>
+          <option value="official">Official MiniMax</option>
+        </select>
+        <button class="ghost" id="enhance">Enhance prompt</button>
+        <button class="ghost" id="undo" hidden>Undo</button>
+        <span class="note" id="enhance-note"></span>
+      </div>
+      <div class="err" id="enhance-err"></div>
+    </section>
+
+    <section>
+      <h2>Settings</h2>
+      <div class="row field">
+        <div id="aspect-field"><label for="aspect">Aspect ratio</label><select id="aspect"></select></div>
+        <div id="shape-field" hidden><label>Aspect ratio</label><div class="fixed">Keeps picture 1's shape</div></div>
+        <div><label for="mp">Megapixels</label><select id="mp"></select></div>
+      </div>
+      <div class="row field">
+        <div><label for="steps">Steps</label><input id="steps" type="number" min="1" max="100"></div>
+        <div><label for="cfg">CFG</label><input id="cfg" type="number" step="0.1" min="0" max="20"></div>
+        <div><label for="seed">Seed</label><input id="seed" type="number" placeholder="random"></div>
+      </div>
+      <div class="hint" id="sampler"></div>
+    </section>
+
+    <button class="act" id="generate" style="width:100%">Generate</button>
+    <div class="err" id="gen-err"></div>
+  </div>
+
+  <section id="result"><div id="placeholder">The result appears here.</div></section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let mode = "text_to_image", files = [], originalPrompt = null, maxPictures = 16;
+
+const HINTS = {
+  edit: "Picture 1 is the one that gets edited. Add more pictures as references and name them in the prompt as <Picture 2>, <Picture 3>…",
+  swap: "Picture 1 = the scene. Picture 2 = the character that replaces the person in it. Rendered with the character-swap LoRA (tested at 1 MP).",
+};
+const PLACEHOLDERS = {
+  text_to_image: "Describe the image…",
+  edit: "What should change? e.g. make the jacket red and add snow",
+  swap: "e.g. swap the man on the left with my character",
+};
+
+function setMode(m) {
+  mode = m;
+  document.querySelectorAll("#modes button").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+  const t2i = m === "text_to_image";
+  $("pictures-box").hidden = t2i;
+  $("aspect-field").hidden = !t2i;
+  $("shape-field").hidden = t2i;
+  $("style").hidden = !t2i;
+  $("pictures-hint").textContent = HINTS[m] || "";
+  $("prompt").placeholder = PLACEHOLDERS[m];
+  clearEnhanced();
+}
+
+function renderThumbs() {
+  $("thumbs").innerHTML = "";
+  files.forEach((f, i) => {
+    const d = document.createElement("div"); d.className = "thumb";
+    d.innerHTML = `<img src="${f.url}"><b>${i + 1}</b><button title="Remove">×</button>`;
+    d.querySelector("button").onclick = () => { URL.revokeObjectURL(f.url); files.splice(i, 1); renderThumbs(); };
+    $("thumbs").appendChild(d);
+  });
+}
+function addFiles(list) {
+  for (const file of list) {
+    if (!file.type.startsWith("image/") || files.length >= maxPictures) continue;
+    files.push({ file, url: URL.createObjectURL(file) });
+  }
+  renderThumbs();
+}
+
+// The prompt writer only looks at ~1 MP, so for it the pictures are shrunk here: the link to the GPU box can be
+// very slow (a few KB/s) and a full-size photo would take minutes to upload.
+async function shrink(file, pixels = 1024 * 1024) {
+  const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+  const s = Math.min(1, Math.sqrt(pixels / (bmp.width * bmp.height)));
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(bmp.width * s)); c.height = Math.max(1, Math.round(bmp.height * s));
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return new Promise(res => c.toBlob(res, "image/jpeg", 0.9));
+}
+async function form(extra, small = false) {
+  const fd = new FormData();
+  fd.append("mode", mode);
+  fd.append("prompt", $("prompt").value);
+  if (mode !== "text_to_image") {
+    for (const f of files) fd.append("pictures", small ? await shrink(f.file) : f.file, f.file.name);
+  }
+  for (const [k, v] of Object.entries(extra)) fd.append(k, v);
+  return fd;
+}
+async function post(url, fd) {
+  const r = await fetch(url, { method: "POST", body: fd });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || `${r.status} ${r.statusText}`);
+  return body;
+}
+function ticker(el, label) {
+  const t0 = Date.now();
+  const tick = () => el.textContent = `${label} ${Math.round((Date.now() - t0) / 1000)} s`;
+  tick(); const id = setInterval(tick, 500);
+  return () => clearInterval(id);
+}
+
+function clearEnhanced() { originalPrompt = null; $("undo").hidden = true; $("enhance-note").textContent = ""; $("enhance-err").textContent = ""; }
+
+$("enhance").onclick = async () => {
+  $("enhance-err").textContent = "";
+  $("enhance").disabled = true;
+  const stop = ticker($("enhance-note"), "Writing the prompt…");
+  try {
+    const r = await post("/api/enhance", await form({ style: $("style").value }, true));
+    originalPrompt = $("prompt").value;
+    $("prompt").value = r.prompt;
+    $("undo").hidden = false;
+    if (r.aspect_ratio && mode === "text_to_image") $("aspect").value = r.aspect_ratio;
+    stop(); $("enhance-note").textContent = `Enhanced in ${r.seconds} s` + (r.aspect_ratio && mode === "text_to_image" ? ` · aspect ratio ${r.aspect_ratio}` : "");
+  } catch (e) { stop(); $("enhance-note").textContent = ""; $("enhance-err").textContent = e.message; }
+  $("enhance").disabled = false;
+};
+$("undo").onclick = () => { $("prompt").value = originalPrompt; clearEnhanced(); };
+
+$("generate").onclick = async () => {
+  $("gen-err").textContent = "";
+  $("generate").disabled = true;
+  const stop = ticker($("generate"), "Generating…");
+  try {
+    const job = await post("/api/generate", await form({
+      aspect_ratio: $("aspect").value, megapixels: $("mp").value, steps: $("steps").value, cfg: $("cfg").value, seed: $("seed").value }));
+    $("result").innerHTML = `<div>${job.width} × ${job.height} · seed ${job.seed} · rendering…</div>`;
+    const done = await poll(job.id);
+    showResult(done);
+  } catch (e) { $("gen-err").textContent = e.message; $("result").innerHTML = "<div>The result appears here.</div>"; }
+  stop(); $("generate").disabled = false; $("generate").textContent = "Generate";
+};
+async function poll(id) {
+  for (;;) {
+    await new Promise(r => setTimeout(r, 1500));
+    const j = await (await fetch(`/api/jobs/${id}`)).json();
+    if (j.status === "error") throw new Error(j.error);
+    if (j.status === "done") return j;
+  }
+}
+function showResult(j) {
+  const src = `/api/jobs/${j.id}/image`;
+  $("result").innerHTML = `<img src="${src}?size=preview" alt="result">
+    <div id="meta">${j.width} × ${j.height} (${(j.width * j.height / 1048576).toFixed(1)} MP) · ${j.steps} steps · cfg ${j.cfg} · seed ${j.seed} · ${j.seconds} s<br>
+    <a href="${src}?size=full" download>Download full-size PNG</a></div>`;
+  $("seed").placeholder = `last seed ${j.seed}`;
+}
+
+async function init() {
+  const o = await (await fetch("/api/options")).json();
+  maxPictures = o.max_pictures;
+  $("aspect").innerHTML = o.aspect_ratios.map(a => `<option>${a}</option>`).join("");
+  $("mp").innerHTML = o.megapixels.map(m => `<option value="${m}">${m} MP</option>`).join("");
+  $("steps").value = o.steps; $("cfg").value = o.cfg;
+  $("sampler").textContent = `Sampler: ${o.sampler} (official), ${o.scheduler} scheduler. The model is distilled for ${o.steps} steps at CFG ${o.cfg}.`;
+  const s = await (await fetch("/api/status")).json();
+  if (!s.comfy_up) { $("banner").style.display = "block"; $("banner").textContent = "ComfyUI is not reachable. Start it on the GPU box (tmux session h3img_comfy)."; }
+  else if (s.missing_models.length) { $("banner").style.display = "block"; $("banner").textContent = "Missing models: " + s.missing_models.join(", "); }
+}
+document.querySelectorAll("#modes button").forEach(b => b.onclick = () => setMode(b.dataset.mode));
+$("drop").onclick = () => $("file").click();
+$("file").onchange = e => { addFiles(e.target.files); e.target.value = ""; };
+$("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+$("drop").ondrop = e => { e.preventDefault(); $("drop").classList.remove("over"); addFiles(e.dataTransfer.files); };
+init(); setMode("text_to_image");
+</script>
+</body>
+</html>

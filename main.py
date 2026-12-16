@@ -9,7 +9,7 @@ Endpoints
   GET  /pipeline/characters L3  list the character library
   GET  /pipeline/audios     L3  list the audio/voice library
   POST /pipeline/select     L3  persist selection + resolve blueprint placeholders
-  POST /pipeline/assets     L4  generate backgrounds/storyboards                  [network+credits]
+  POST /pipeline/assets     L4  generate backgrounds/start frames                 [network+credits]
   POST /pipeline/scenes     L5+L6  generate Veo scenes + TTS interleave           [network+credits]
   POST /pipeline/music      L7  generate the background bed (Lyria)          [network+credits]
   POST /pipeline/render     L8  merge + title + transitions + subs + music   [local ffmpeg]
@@ -37,7 +37,7 @@ the pipeline's ordering constraints, expressed as file existence:
     blueprint.json              /pipeline/direct       required by select, music
     blueprint.placeholder.json  /pipeline/select       pristine pre-patch snapshot
     selections.json             /pipeline/select       required by assets, scenes
-    backgrounds/, storyboard/   /pipeline/assets       required by scenes
+    backgrounds/, start_frame/  /pipeline/assets       required by scenes
     veo_raw/<id>.mp4            /pipeline/scenes       pristine clips; enable tts_only
     scenes/<id>.mp4             /pipeline/scenes       voiced + trimmed; required by render
     tts/                        L6                     voice wavs + timings sidecars
@@ -90,7 +90,9 @@ from app.clients.sts_elevenlabs_client import STSError, ElevenLabsSTSClient
 from app.pipeline.external_tts import L6Error
 from app.pipeline.audio_providers import DIARIZERS, PROVIDERS, resolve_voices
 from app.pipeline.video_providers import VIDEO_PROVIDERS
-from app.pipeline.scene_gen import SceneGenerator
+from app.pipeline.scene_gen import (
+    SceneGenerator, continuations_of, continues_from, scene_ready,
+)
 from app.utils.ffmpeg_utils import FfmpegError
 from app.utils.io_utils import atomic_write_text
 
@@ -99,13 +101,14 @@ from app.schemas import (
     ScenesIn, ScenesOut, SelectIn, SelectOut, UploadOut, MusicIn, MusicOut,
     RenderIn, RenderOut, VoiceEntry
 )
-from app.libraries import CharacterEntry, load_audio_index, load_character_index
+from app.libraries import CharacterEntry, character_library_root, load_audio_index, load_character_index
 
 from app.pipeline.patch_blueprint import patch_run, PatchError
-from app.pdf_review import (
-    IMAGE_LIBRARY_ROOT, VIDEO_LIBRARY_ROOT, _safe_child, router as pdf_review_router,
-)
+from app.pdf_review import router as pdf_review_router
 from app.studio_ui import landing_router, router as studio_router
+from app.frame_slice import router as frame_slice_router
+from app.frame_slice_ai import router as frame_slice_ai_router
+from app.frame_slice_source import router as frame_slice_source_router
 
 # storage root is env-overridable so tests/prod never share a tree
 STORAGE_ROOT = Path(
@@ -113,9 +116,7 @@ STORAGE_ROOT = Path(
 ).resolve()
 
 # libraries are GLOBAL (not per-run); siblings of the run tree by default
-CHAR_LIB_ROOT = Path(
-    os.environ.get("ATLAS_CHAR_LIB", str(STORAGE_ROOT.parent / "character_library"))
-).resolve()
+CHAR_LIB_ROOT = character_library_root()
 AUDIO_LIB_ROOT = Path(
     os.environ.get("ATLAS_AUDIO_LIB", str(STORAGE_ROOT.parent / "audio_library"))
 ).resolve()
@@ -133,6 +134,11 @@ app.include_router(pdf_review_router)
 # Landing page (mode picker) at / and the default-API front-end at /studio/.
 app.include_router(landing_router)
 app.include_router(studio_router)
+
+# Three-frame (start/middle/end) H3 workflow: UI at /frame-slice/ over bench/h3_three_frame_pipeline.py.
+app.include_router(frame_slice_router)
+app.include_router(frame_slice_ai_router)
+app.include_router(frame_slice_source_router)
 
 def _run_dir(run_id: str, must_exist: bool = True) -> Path:
     """Resolve a run_id to its directory. Shape check + containment check (never
@@ -192,22 +198,24 @@ def _run_status(d: Path) -> dict:
     """Where a run is, from which stage files exist. Mirrors the precondition
     checks of the endpoints above, so 'selected' means /pipeline/assets will
     accept the run, and so on."""
-    from app.pipeline.external_tts import scene_is_done
+    from app import costs
 
     bp = _read_json(d / "blueprint.json")
     scenes = []
+    # Latest L5 record per scene says which H3 mode made the clip (None = unknown).
+    turbo_by_scene = {e.get("scene_id"): e.get("turbo")
+                      for e in costs.load(d) if e.get("layer") == "L5"}
     for sc in (bp or {}).get("scenes", []):
         sid = sc["id"]
-        speaking = sc.get("type") == "video-with-audio"
         scenes.append({
             "id": sid,
             "type": sc.get("type"),
             "topic": sc.get("topic"),
             "raw": (d / "veo_raw" / f"{sid}.mp4").is_file(),
-            # a speaking scene is only finished once L6 wrote its marker; the
-            # working copy in scenes/ exists earlier, before the voice is laid on
-            "ready": scene_is_done(d, sid) if speaking
-                     else (d / "scenes" / f"{sid}.mp4").is_file(),
+            "turbo": turbo_by_scene.get(sid),
+            "ready": scene_ready(d, sc),
+            # earlier scene whose last frame seeds this one: it must exist first
+            "continues_from": continues_from(sc),
         })
 
     flags = {
@@ -236,7 +244,7 @@ def _run_status(d: Path) -> dict:
         **flags,
         "title": (bp or {}).get("title"),
         "backgrounds": _count(d / "backgrounds", "*.png"),
-        "storyboards": _count(d / "storyboard", "*.png"),
+        "start_frames": _count(d / "start_frame", "*.png"),
         "veo_raw": _count(d / "veo_raw", "*.mp4"),
         "scenes_ready": ready,
         "scenes_total": len(scenes),
@@ -296,7 +304,7 @@ def _contained_file(root: Path, relative: str) -> Path:
 
 @app.get("/pipeline/files/{run_id}/{relative_path:path}")
 def run_file(run_id: str, relative_path: str) -> FileResponse:
-    """A generated artifact of a run: backgrounds, storyboards, scene clips,
+    """A generated artifact of a run: backgrounds, start frames, scene clips,
     music, subtitles, final.mp4."""
     return FileResponse(_contained_file(_run_dir(run_id), relative_path))
 
@@ -448,15 +456,21 @@ def run_director(body: DirectIn) -> DirectOut:
         for stale in ("blueprint.placeholder.json", "selections.json"):
             (d / stale).unlink(missing_ok=True)
 
-    # Two post-processing steps between validation and disk, so what lands in
-    # blueprint.json is NOT byte-identical to what Gemini returned:
+    # Three post-processing steps between validation and disk, so what lands in
+    # blueprint.json is NOT byte-identical to what the director returned:
+    #   fill_speaking_lengths — sets each speaking scene's `length` from its own
+    #     word count (words / pace, rounded down, 4s floor). The director leaves it
+    #     null; L5 sizes the clip from it.
     #   enforce_opening_length — forces the opening B-Roll to 4s on an 'opening'
     #     run so it can carry the title card (no-op on 'summary'). Has to happen
     #     before L5 or Veo renders the plate too short.
     #   derive_style_type — keyword-maps the free-text style into the StyleType the
     #     renderer's title treatment keys on. Stored once so nothing re-derives it.
-    from app.pipeline.director import enforce_opening_length, derive_style_type
+    from app.pipeline.director import (
+        derive_style_type, enforce_opening_length, fill_speaking_lengths,
+    )
     bp_dict = enforce_opening_length(bp.model_dump(mode="json"), d)
+    bp_dict = fill_speaking_lengths(bp_dict, config.words_per_second)
     bp_dict["style_type"] = derive_style_type(bp_dict.get("style", ""))
     atomic_write_text(bp_path, json.dumps(bp_dict, indent=2, ensure_ascii=False))
     return DirectOut(
@@ -621,7 +635,7 @@ def run_assets(body: AssetsIn) -> AssetsOut:
     return AssetsOut(
         run_id=body.run_id, assets_dir=str(d),
         backgrounds=len(res["backgrounds"]),
-        storyboard=len(res["storyboard"]),
+        start_frame=len(res["start_frame"]),
         reused=len(gen.reused),
     )
 
@@ -638,37 +652,50 @@ def _scene_clients(tts_provider: str, video_provider: str = "minimax_h3",
     return VIDEO_PROVIDERS[video_provider](gemini), PROVIDERS[tts_provider](gemini, diarizer=dia)
 
 
-def _library_file(root: Path, name: str) -> Path | None:
-    """Resolve an optional file name inside a shared library, or None when unset."""
-    if not name:
-        return None
-    target = _safe_child(root, name)
-    if not target.is_file():
-        raise HTTPException(404, f"'{name}' not found in {root.name}")
-    return target
-
-
 @app.post("/pipeline/scenes", response_model=ScenesOut)
 def run_scenes(body: ScenesIn) -> ScenesOut:
     d = _run_dir(body.run_id)
     _check_force_resume(body)
+    if body.scene_id and (body.force or body.resume):
+        raise HTTPException(
+            422, "scene_id already means 'redo just this scene' - don't combine it with force or resume")
     if not (d / "selections.json").is_file():
         raise HTTPException(409, "run /pipeline/select first (resolved blueprint required)")
     bg_dir = d / "backgrounds"
     if not (bg_dir.is_dir() and any(bg_dir.glob("*.png"))):
-        raise HTTPException(409, "run /pipeline/assets first (backgrounds/storyboards required)")
+        raise HTTPException(409, "run /pipeline/assets first (backgrounds/start frames required)")
     scenes_dir = d / "scenes"
 
-    if not body.tts_only:
+    full_bp = json.loads((d / "blueprint.json").read_text(encoding="utf-8"))
+    # A single-scene request works on a blueprint holding just that scene, so voice
+    # checks and the generator never touch the others.
+    bp = full_bp
+    target = None
+    if body.scene_id:
+        target = next((sc for sc in full_bp.get("scenes", []) if sc["id"] == body.scene_id), None)
+        if target is None:
+            raise HTTPException(404, f"scene '{body.scene_id}' is not in this blueprint")
+        bp = {**full_bp, "scenes": [target]}
+        prev_id = continues_from(target)
+        if prev_id and not body.tts_only:
+            prev = next((sc for sc in full_bp["scenes"] if sc["id"] == prev_id), None)
+            if prev is None or not scene_ready(d, prev):
+                raise HTTPException(
+                    409, f"scene '{body.scene_id}' continues from '{prev_id}' - generate "
+                         f"'{prev_id}' first, so its last frame can seed this one")
+
+    if body.tts_only:
+        raw_dir = d / "veo_raw"
+        have_raw = ((raw_dir / f"{body.scene_id}.mp4").is_file() if body.scene_id
+                    else raw_dir.is_dir() and any(raw_dir.glob("*.mp4")))
+        if not have_raw:
+            raise HTTPException(409, "no raw video clip for "
+                                f"{'scene ' + repr(body.scene_id) if body.scene_id else 'this run'}"
+                                " - generate it first (tts_only needs veo_raw/)")
+    elif not body.scene_id:
         if (scenes_dir.is_dir() and any(scenes_dir.glob("*.mp4"))
                 and not (body.force or body.resume)):
             raise HTTPException(409, "scenes exist - pass resume=true to generate only what is missing, force=true to regenerate everything, or tts_only=true to re-render TTS")
-    else:
-        raw_dir = d / "veo_raw"
-        if not (raw_dir.is_dir() and any(raw_dir.glob("*.mp4"))):
-            raise HTTPException(409, "no raw Veo clips - run /pipeline/scenes first (tts_only needs veo_raw/)")
-
-    bp = json.loads((d / "blueprint.json").read_text(encoding="utf-8"))
 
     sel = json.loads((d / "selections.json").read_text(encoding="utf-8"))
     voice_source = sel.get("voice_source", "index")
@@ -696,16 +723,16 @@ def run_scenes(body: ScenesIn) -> ScenesOut:
     if problems:
         raise HTTPException(422, {"errors": problems})
 
-    if body.video_provider != "minimax_h3" and (body.background or body.reference_video):
-        raise HTTPException(422, "background / reference_video are only supported by video_provider='minimax_h3'")
-    bg = _library_file(IMAGE_LIBRARY_ROOT, body.background)
-    ref_video = _library_file(VIDEO_LIBRARY_ROOT, body.reference_video)
+    if body.video_provider != "minimax_h3" and body.turbo:
+        raise HTTPException(422, "turbo is only supported by video_provider='minimax_h3'")
 
     gen = SceneGenerator(d, veo, backoff_s=retry_backoff_from_env(),
-                         background=bg, reference_video=ref_video, seed=body.seed)
+                         seed=body.seed, turbo=body.turbo)
     try:
         if body.tts_only:
             paths = gen.rerender_tts(bp, voice_for=voice_for, audio=audio)
+        elif target is not None:
+            paths = [gen.run_one(target, voice_for, audio)]
         else:
             paths = gen.run_all(bp, voice_for=voice_for, audio=audio, resume=body.resume)
     except (VeoError, L6Error, TTSError, STSError, FfmpegError) as e:
@@ -716,9 +743,13 @@ def run_scenes(body: ScenesIn) -> ScenesOut:
     # reports those here too. Previously this summed Veo lines only and called the
     # result a total.
     from app.costs import summarize
+    by_id = {sc["id"]: sc for sc in full_bp.get("scenes", [])}
+    stale = ([sid for sid in continuations_of(full_bp, body.scene_id)
+              if scene_ready(d, by_id[sid])] if body.scene_id else [])
     return ScenesOut(run_id=body.run_id, scenes_dir=str(scenes_dir),
                      scenes=len(paths), reused=len(gen.reused),
-                     total_cost_usd=round(summarize(d)["total_usd"], 4))
+                     total_cost_usd=round(summarize(d)["total_usd"], 4),
+                     stale_dependents=stale)
 
 # ----------------------------------------------------------------------
 # Layer 7 — music generation (Google Lyria). NETWORK + CREDITS.

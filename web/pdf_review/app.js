@@ -90,17 +90,10 @@ async function importSource(mode) {
       });
       data = await api(`/import-file?${params}`, { method: "POST", body: form });
     }
-    state.project = data;
-    state.selected = new Set(data.recommended_pages);
-    state.script = null;
-    state.scenes = [];
-    state.visualChoices.clear();
-    state.visualSelected.clear();
-    state.crops.clear();
-    state.cropResults.clear();
-    state.videos.clear();
-    renderSource();
+    startProject(data, new Set(data.recommended_pages));
+    remember(data.project_id);
     await maybeUploadCharacter(data.project_id);
+    loadProjects();
     notice(`${data.page_count} slides extracted. Review the recommended scope before continuing.`);
   } catch (error) {
     notice(error.message, true);
@@ -194,12 +187,11 @@ function renderScript() {
     <article class="script-section" data-index="${index}">
       <div class="source-tag">SLIDE ${section.page}</div>
       <div class="narration-text">${escapeHtml(section.narration)}</div>
-      <div class="duration-box">SECONDS<input type="number" min="5" max="15" value="${section.duration_s}"></div>
+      <div class="duration-box" title="From the narration: words ÷ 2.5 per second, rounded down">SECONDS<input type="number" value="${section.duration_s}" readonly></div>
       <button class="regen-btn" data-index="${index}">Regenerate</button>
     </article>`).join("");
   $$(".script-section").forEach(card => {
     const index = Number(card.dataset.index);
-    $("input", card).addEventListener("input", event => { state.script.sections[index].duration_s = Number(event.target.value); syncRuntime(); });
     $(".regen-btn", card).addEventListener("click", () => toggleRegenForm(card, index));
   });
   syncRuntime();
@@ -252,7 +244,7 @@ function syncScriptGate(total) {
   const warning = $("#lengthWarning");
   warning.classList.toggle("hidden", !tooLong);
   if (tooLong) {
-    warning.textContent = `Total runtime is ${total} sec — it must be ${MAX_RUNTIME_SECONDS} seconds or less. Shorten section durations before continuing.`;
+    warning.textContent = `Total runtime is ${total} sec — it must be ${MAX_RUNTIME_SECONDS} seconds or less. Regenerate a section with shorter narration before continuing.`;
   }
   $("#toScenes").disabled = !$("#approveScript").checked || tooLong;
 }
@@ -260,9 +252,14 @@ function syncScriptGate(total) {
 $("#approveScript").addEventListener("change", () => syncScriptGate());
 $("#toScenes").addEventListener("click", () => {
   state.script.title = $("#scriptTitle").value.trim();
-  // Step 03 is automated and never shown: scenes are built verbatim from the approved script,
-  // then the flow jumps straight into Step 04 (source visuals).
-  state.scenes = state.script.sections.map((section, index) => ({
+  state.scenes = buildScenes();
+  enterCrops();
+});
+
+// Step 03 is automated and never shown: scenes are built verbatim from the approved script,
+// then the flow jumps straight into Step 04 (source visuals).
+function buildScenes() {
+  return state.script.sections.map((section, index) => ({
     id: `scene_${String(index + 1).padStart(2, "0")}`,
     page: section.page,
     duration_s: Number(section.duration_s),
@@ -270,8 +267,7 @@ $("#toScenes").addEventListener("click", () => {
     prompt: section.visual_direction || "A professional presenter stands to the left of a large display, speaking to camera and naturally gesturing toward the approved source visual on the right. Preserve the source visual faithfully and keep all labels legible.",
     crop_path: "",
   }));
-  enterCrops();
-});
+}
 
 // enterCrops() is the Step 04 entry. It used to sit behind the (now hidden) Step 03
 // "Review source visuals" button; the automated script step calls it directly.
@@ -462,31 +458,31 @@ $("#toPreflight").addEventListener("click", async () => {
   go(5);
 });
 
-// --- Step 05: Character generation (kie.ai Nano Banana) ---
+// --- Step 05: Character generation (gpt-image-2) ---
 
 async function generateCharacterFromScript() {
-  showBusy("Generating character", "OpenAI analyses the script, then kie.ai generates a presenter image. This may take a minute.");
+  showBusy("Generating character", "OpenAI analyses the script, then gpt-image-2 generates a presenter image. This may take a minute.");
   try {
     const data = await jsonPost("/generate-character", { project_id: state.project.project_id });
     state.project.character_path = data.character_path;
-    showCharacterPreview(data.character_url, data.character_prompt, data.credits_consumed);
-    notice(`Character generated (${data.credits_consumed ?? "?"} credits). Review it and adjust if needed.`);
+    showCharacterPreview(data.character_url, data.character_prompt);
+    notice("Character generated. Review it and adjust if needed.");
   } catch (error) { notice(error.message, true); } finally { hideBusy(); }
 }
 
 async function regenerateCharacterWithPrompt() {
   const userPrompt = $("#characterRegenPrompt").value.trim();
   if (!userPrompt) { notice("Enter a prompt describing how to adjust the character.", true); return; }
-  showBusy("Regenerating character", "Editing the previous image with your prompt via kie.ai. This may take a minute.");
+  showBusy("Regenerating character", "Editing the previous image with your prompt (gpt-image-2). This may take a minute.");
   try {
     const data = await jsonPost("/regenerate-character", { project_id: state.project.project_id, prompt: userPrompt });
     state.project.character_path = data.character_path;
-    showCharacterPreview(data.character_url, null, data.credits_consumed);
-    notice(`Character regenerated (${data.credits_consumed ?? "?"} credits). Review the result.`);
+    showCharacterPreview(data.character_url, null);
+    notice("Character regenerated. Review the result.");
   } catch (error) { notice(error.message, true); } finally { hideBusy(); }
 }
 
-function showCharacterPreview(url, prompt, credits) {
+function showCharacterPreview(url, prompt) {
   const img = $("#characterPreviewImg");
   img.src = `${url}?v=${Date.now()}`;
   img.classList.remove("hidden");
@@ -495,14 +491,13 @@ function showCharacterPreview(url, prompt, credits) {
     $("#characterPromptText").textContent = `Prompt: ${prompt}`;
     $("#characterPromptText").classList.remove("hidden");
   }
-  if (credits != null) {
-    $("#characterCredits").textContent = `Credits consumed: ${credits}`;
-    $("#characterCredits").classList.remove("hidden");
-  }
   $("#characterRegenPanel").classList.remove("hidden");
+  $("#voicePanel").classList.remove("hidden");
+  loadVoices();
   $("#characterGenStatus").textContent = "Generated · review required";
   $("#approveCharacter").checked = false;
   syncCharacterApproval();
+  syncStartFrameButton();
 }
 
 function syncCharacterApproval() {
@@ -510,6 +505,59 @@ function syncCharacterApproval() {
   $("#toPreflightFromChar").disabled = !$("#approveCharacter").checked || !hasImage;
 }
 
+// --- Step 05: Background + starting frame ---
+
+function showImage(imgSel, placeholderSel, url) {
+  const img = $(imgSel);
+  img.src = `${url}?v=${Date.now()}`;   // bust the cache: the file name is reused on regenerate
+  img.classList.remove("hidden");
+  $(placeholderSel).classList.add("hidden");
+}
+
+// Needs a character, and either a library background chosen or a generated one.
+function syncStartFrameButton() {
+  const hasCharacter = Boolean(state.project?.character_path);
+  const hasGenerated = !$("#backgroundPreviewImg").classList.contains("hidden");
+  $("#buildStartFrame").disabled = !(hasCharacter && (hasGenerated || $("#backgroundSelect").value));
+}
+
+async function generateBackgroundFromScript() {
+  showBusy("Generating background", "OpenAI picks a setting from the script, then gpt-image-2 renders it. This may take a minute.");
+  try {
+    const data = await jsonPost("/generate-background", { project_id: state.project.project_id });
+    showImage("#backgroundPreviewImg", "#backgroundPlaceholder", data.background_url);
+    $("#backgroundPromptText").textContent = `Prompt: ${data.background_prompt}`;
+    $("#backgroundPromptText").classList.remove("hidden");
+    // A new background makes any earlier starting frame stale.
+    clearStartFrame();
+    syncStartFrameButton();
+    notice("Background generated. Build the starting frame next.");
+  } catch (error) { notice(error.message, true); } finally { hideBusy(); }
+}
+
+function clearStartFrame() {
+  $("#startFrameImg").classList.add("hidden");
+  $("#startFramePlaceholder").classList.remove("hidden");
+  $("#startFrameInfo").textContent = "";
+}
+
+async function buildStartFrame() {
+  showBusy("Building starting frame", "Cutting out the character and compositing it onto the background. No image model is used.");
+  try {
+    const data = await jsonPost("/compose-start-frame", {
+      project_id: state.project.project_id,
+      background: $("#backgroundSelect").value,   // "" = the generated background
+    });
+    const frame = data.start_frame;
+    showImage("#startFrameImg", "#startFramePlaceholder", `${frame.url}?v=${Date.now()}`);
+    $("#startFrameInfo").textContent = `· ${data.size[0]}×${data.size[1]} · green panel ${frame.panel.w}×${frame.panel.h}`;
+    notice("Starting frame built and verified.");
+  } catch (error) { notice(error.message, true); } finally { hideBusy(); }
+}
+
+$("#generateBackground").addEventListener("click", generateBackgroundFromScript);
+$("#buildStartFrame").addEventListener("click", buildStartFrame);
+$("#backgroundSelect").addEventListener("change", syncStartFrameButton);
 $("#generateCharacter").addEventListener("click", generateCharacterFromScript);
 $("#regenerateCharacter").addEventListener("click", regenerateCharacterWithPrompt);
 $("#characterRegenPrompt").addEventListener("keydown", event => { if (event.key === "Enter") regenerateCharacterWithPrompt(); });
@@ -545,7 +593,7 @@ function renderGeneration() {
       ? `<video src="${video.url}?v=${Date.now()}" controls preload="metadata"></video>`
       : (crop ? `<img src="${crop.url}" alt="Reference for scene ${index + 1}">` : "No reference crop");
     const meta = video
-      ? `Generated · ${video.task ?? "h3"}${video.composited === false ? " · no composite" : ""}`
+      ? `Generated · ${video.turbo ? "TURBO" : "normal"}${video.seconds ? ` · ${Math.round(video.seconds)}s` : ""} · ${video.task ?? "h3"}${video.composited === false ? " · no composite" : ""}`
       : `Slide ${scene.page} · ${scene.duration_s}s`;
     return `<article class="gen-card" data-scene="${scene.id}">
       <div class="gen-media">${preview}</div>
@@ -553,6 +601,7 @@ function renderGeneration() {
       <button class="button secondary gen-one" data-scene="${scene.id}">${video ? "Regenerate" : "Generate"}</button>
     </article>`;
   }).join("");
+  syncRenderButton();
   $$(".gen-one").forEach(button => button.addEventListener("click", () => {
     const scene = state.scenes.find(item => item.id === button.dataset.scene);
     if (scene) generateOne(scene);
@@ -562,13 +611,13 @@ function renderGeneration() {
 function videoContract() {
   return {
     aspect_ratio: $("#specAspect").value,
-    duration_s: Math.max(4, Math.min(15, Number($("#specDuration").value) || 8)),
   };
 }
 
 async function generateOne(scene) {
+  if (!state.project.voice_id) { notice("Choose a presenter voice in step 05 first.", true); return false; }
   const contract = videoContract();
-  showBusy(`Generating scene ${scene.id}`, "MiniMax H3 job — generating with green-screen, then compositing the slide. This can take several minutes.");
+  showBusy(`Generating scene ${scene.id}`, "MiniMax H3 job — generating from the starting frame, then compositing the slide. This can take several minutes.");
   try {
     const data = await jsonPost("/generate-scene", {
       project_id: state.project.project_id,
@@ -576,12 +625,12 @@ async function generateOne(scene) {
       prompt: scene.prompt,
       narration: scene.narration,
       crop_path: scene.crop_path || "",
-      duration_s: contract.duration_s,
+      duration_s: scene.duration_s,       // from the narration, set when the script was drafted
       aspect_ratio: contract.aspect_ratio,
-      background: $("#backgroundSelect").value,
-      reference_video: $("#referenceVideoSelect").value,
+      turbo: $("#turboToggle").checked,
     });
-    state.videos.set(scene.id, { url: data.url, task: data.task, jobId: data.job_id, composited: data.composited });
+    state.videos.set(scene.id, { url: data.url, task: data.task, jobId: data.job_id, composited: data.composited,
+      turbo: data.turbo, seconds: data.generation_seconds, seed: data.seed });
     renderGeneration();
     notice(`Scene ${scene.id} generated.`);
     return true;
@@ -591,15 +640,65 @@ async function generateOne(scene) {
   } finally { hideBusy(); }
 }
 
-api("/backgrounds").then((d) => {
-  const select = $("#backgroundSelect");
-  for (const name of d.backgrounds) select.add(new Option(name, name));
-}).catch(() => {});
+// --- Voice (ElevenLabs speech-to-speech, one per project) ---
+let voices = null;
+async function loadVoices() {
+  if (voices) return;
+  try {
+    voices = await api("/voices");
+    const select = $("#voiceSelect");
+    select.length = 1;
+    select.options[0].textContent = "Choose a voice…";
+    for (const v of voices) {
+      select.add(new Option(`${v.name} · ${v.gender}${v.languages?.length ? ` · ${v.languages.join(", ")}` : ""}`, v.voice_id));
+    }
+  } catch (error) { $("#voiceStatus").textContent = `Voice list failed: ${error.message}`; }
+}
 
-api("/reference-videos").then((d) => {
-  const select = $("#referenceVideoSelect");
-  for (const name of d.reference_videos) select.add(new Option(name, name));
-}).catch(() => {});
+function previewVoice(voice) {
+  const preview = $("#voicePreview");
+  preview.classList.toggle("hidden", !voice?.preview_url);
+  if (voice?.preview_url) preview.src = voice.preview_url;
+}
+
+$("#voiceSelect").addEventListener("change", async event => {
+  const voice = (voices || []).find(v => v.voice_id === event.target.value);
+  previewVoice(voice);
+  if (!voice) { state.project.voice_id = ""; return; }
+  try {
+    await jsonPost("/select-voice", { project_id: state.project.project_id, voice_id: voice.voice_id, voice_name: voice.name });
+    state.project.voice_id = voice.voice_id;
+    $("#voiceStatus").textContent = `Voice saved: ${voice.name}`;
+  } catch (error) { notice(error.message, true); }
+});
+
+// Image-library backgrounds; the first option ("") is the project's generated background.
+async function loadBackgroundOptions() {
+  const select = $("#backgroundSelect");
+  const keep = select.value;
+  const d = await api("/backgrounds");
+  select.length = 1;
+  for (const name of d.backgrounds) select.add(new Option(name, name));
+  select.value = [...select.options].some(o => o.value === keep) ? keep : "";
+  syncStartFrameButton();
+}
+// A freshly imported project has no background or starting frame yet.
+function resetBackgroundPanel() {
+  $("#backgroundPreviewImg").classList.add("hidden");
+  $("#backgroundPlaceholder").classList.remove("hidden");
+  $("#backgroundPromptText").classList.add("hidden");
+  clearStartFrame();
+  syncStartFrameButton();
+  loadBackgroundOptions().catch(() => {});
+  $("#voicePanel").classList.add("hidden");
+  $("#voiceSelect").value = "";
+  $("#voicePreview").classList.add("hidden");
+  $("#voiceStatus").textContent = "";
+  resetFinalPanel();
+}
+loadBackgroundOptions().catch(() => {});
+
+
 
 $("#generateAll").addEventListener("click", async () => {
   const total = state.scenes.length;
@@ -615,3 +714,261 @@ $("#generateAll").addEventListener("click", async () => {
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>'"]/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character]);
 }
+
+// --- Music (optional) and the final stitched video ---
+function syncRenderButton() {
+  const ready = state.scenes.length > 0 && state.scenes.every(scene => state.videos.has(scene.id));
+  $("#renderFinal").disabled = !ready;
+}
+
+function resetFinalPanel() {
+  $("#musicPrompt").value = "";
+  $("#musicPreview").classList.add("hidden");
+  $("#dropMusic").classList.add("hidden");
+  $("#finalVideo").classList.add("hidden");
+  $("#renderStatus").textContent = "";
+}
+
+$("#suggestMusicPrompt").addEventListener("click", async () => {
+  showBusy("Writing music prompt", "OpenAI reads the script and describes a fitting instrumental track.");
+  try {
+    const data = await jsonPost("/suggest-music-prompt", { project_id: state.project.project_id });
+    $("#musicPrompt").value = data.prompt;
+  } catch (error) { notice(error.message, true); } finally { hideBusy(); }
+});
+
+$("#generateMusic").addEventListener("click", async () => {
+  const prompt = $("#musicPrompt").value.trim();
+  if (!prompt) { notice("Write or suggest a music prompt first, or skip music.", true); return; }
+  showBusy("Generating music", "Lyria is composing the background track. This may take a minute.");
+  try {
+    const data = await jsonPost("/generate-music", { project_id: state.project.project_id, prompt });
+    const audio = $("#musicPreview");
+    audio.src = `${data.music_url}?v=${Date.now()}`;
+    audio.classList.remove("hidden");
+    $("#dropMusic").classList.remove("hidden");
+    notice("Music generated. It will be mixed in when you render.");
+  } catch (error) { notice(error.message, true); } finally { hideBusy(); }
+});
+
+$("#dropMusic").addEventListener("click", async () => {
+  try {
+    await jsonPost("/remove-music", { project_id: state.project.project_id });
+    $("#musicPreview").classList.add("hidden");
+    $("#dropMusic").classList.add("hidden");
+    notice("Music removed. The video will have voice only.");
+  } catch (error) { notice(error.message, true); }
+});
+
+$("#renderFinal").addEventListener("click", async () => {
+  showBusy("Rendering final video", "Merging scenes, adding transitions, subtitles and music. Local ffmpeg; no credits are used.");
+  try {
+    const data = await jsonPost("/render", { project_id: state.project.project_id, scene_ids: state.scenes.map(scene => scene.id) });
+    const video = $("#finalVideo");
+    video.src = `${data.final_url}?v=${Date.now()}`;
+    video.classList.remove("hidden");
+    $("#renderStatus").textContent = `Final video ready${data.music ? " · with music" : " · no music"}.${data.font_warning ? ` Warning: ${data.font_warning}` : ""}`;
+  } catch (error) { notice(error.message, true); } finally { hideBusy(); }
+});
+
+// --- Opening an existing project (Studio's "continue a previous run") ---
+// Every step already saves its result in the project folder. /state returns all of it and
+// the UI is rebuilt from that, so a project can be reopened and any step tweaked without
+// importing the PDF again or repeating a paid step.
+const LAST_PROJECT_KEY = "atlas_pdf_review_project";
+
+function remember(projectId) {
+  try { projectId ? localStorage.setItem(LAST_PROJECT_KEY, projectId) : localStorage.removeItem(LAST_PROJECT_KEY); } catch { /* storage blocked */ }
+}
+
+async function loadProjects() {
+  const picker = $("#projectPicker");
+  try {
+    const projects = await api("/projects");
+    picker.replaceChildren(
+      new Option(projects.length ? "Choose a project…" : "No previous projects", ""),
+      ...projects.map(item => new Option(`${item.project_id} · ${item.title} · ${item.stage}`, item.project_id)));
+    if (projects.some(item => item.project_id === state.project?.project_id)) picker.value = state.project.project_id;
+  } catch (error) { notice(`Could not list projects: ${error.message}`, true); }
+}
+
+// A different project is now in view: drop everything the previous one left on screen.
+function startProject(project, selected) {
+  state.project = project;
+  state.selected = selected;
+  state.script = null;
+  state.scenes = [];
+  state.visualChoices.clear();
+  state.visualSelected.clear();
+  state.crops.clear();
+  state.cropResults.clear();
+  state.videos.clear();
+  $$(".nav-step").forEach(button => { button.disabled = Number(button.dataset.step) !== 1; });
+  $("#approveSource").checked = false;
+  $("#scriptEditor").classList.add("hidden");
+  $("#scriptEmpty").classList.remove("hidden");
+  $("#scriptStatus").textContent = "Not drafted";
+  $("#approveScript").checked = false;
+  $("#cropWorkspace").classList.add("hidden");
+  $("#cropStatus").textContent = "Visual selection required";
+  $("#approveCrops").checked = false;
+  $("#toPreflight").disabled = true;
+  $("#characterPreviewImg").classList.add("hidden");
+  $("#characterPlaceholder").classList.remove("hidden");
+  $("#characterPromptText").classList.add("hidden");
+  $("#characterRegenPanel").classList.add("hidden");
+  $("#characterGenStatus").textContent = "Not generated";
+  $("#approveCharacter").checked = false;
+  syncCharacterApproval();
+  $("#manifestJson").textContent = "Preparing manifest…";
+  $("#finalCropPreview").removeAttribute("src");
+  $("#displayPlaceholder").classList.remove("hidden");
+  $("#genList").replaceChildren();
+  $("#genStatus").textContent = "";
+  renderSource();
+  resetBackgroundPanel();
+}
+
+function applySettings(saved) {
+  if (saved.objective) $("#objective").value = saved.objective;
+  if (saved.language) $("#language").value = saved.language;
+  if (saved.target_seconds) {
+    $("#duration").value = String(saved.target_seconds);
+    $("#heroDuration").textContent = `${saved.target_seconds} sec`;
+  }
+  $("#avatarUrl").value = saved.avatar_url || "";
+}
+
+function restoreCrops(crops) {
+  crops.forEach(crop => {
+    state.crops.set(crop.page, { page: crop.page, x: crop.x, y: crop.y, width: crop.width, height: crop.height, label: crop.label });
+    state.cropResults.set(crop.page, crop);
+  });
+  state.visualSelected = new Set(state.crops.keys());
+  // A scene whose own slide has no crop uses the first one, as confirmVisuals does. Scenes
+  // from the saved preflight already carry both fields.
+  state.scenes.forEach(scene => {
+    scene.visual_page ??= state.crops.has(scene.page) ? scene.page : crops[0].page;
+    scene.crop_path ||= state.cropResults.get(scene.visual_page)?.crop_path || "";
+  });
+  $("#cropWorkspace").classList.remove("hidden");
+  renderCrops();
+  $("#cropStatus").textContent = `${state.crops.size} previews restored`;
+  $("#approveCrops").checked = true;
+  syncCropApproval();
+}
+
+async function restoreProject(saved) {
+  const { project } = saved;
+  applySettings(project.settings || {});
+  startProject(project, new Set(saved.script ? saved.script.sections.map(section => section.page) : project.recommended_pages));
+  let step = 1;
+
+  if (saved.script) {
+    $("#approveSource").checked = true;      // the slides were reviewed to get a script
+    syncSelected();
+    state.script = saved.script;
+    renderScript();
+    unlock(2);
+    step = 2;
+  }
+
+  // Steps past the script open only once their own output exists, so a project reopens at
+  // the step it reached and never re-runs a paid step on the way.
+  const plan = saved.preflight?.scenes;
+  if (saved.script && (plan || saved.crops.length)) {
+    state.scenes = plan || buildScenes();
+    $("#approveScript").checked = true;
+    syncScriptGate();
+    unlock(4);
+  }
+  if (saved.crops.length) {
+    restoreCrops(saved.crops);
+    unlock(5);
+    step = 5;
+  }
+
+  if (saved.character_url) {
+    showCharacterPreview(saved.character_url, project.character_prompt);
+    await loadVoices();
+    if (project.voice_id) {
+      $("#voiceSelect").value = project.voice_id;
+      previewVoice((voices || []).find(voice => voice.voice_id === project.voice_id));
+      $("#voiceStatus").textContent = `Voice saved: ${project.voice_name || project.voice_id}`;
+    }
+  }
+  if (saved.background_url) {
+    showImage("#backgroundPreviewImg", "#backgroundPlaceholder", saved.background_url);
+    if (project.background_prompt) {
+      $("#backgroundPromptText").textContent = `Prompt: ${project.background_prompt}`;
+      $("#backgroundPromptText").classList.remove("hidden");
+    }
+  }
+  if (saved.start_frame) {
+    showImage("#startFrameImg", "#startFramePlaceholder", saved.start_frame.url);
+    $("#startFrameInfo").textContent = `· green panel ${saved.start_frame.panel.w}×${saved.start_frame.panel.h}`;
+  }
+  await loadBackgroundOptions().catch(() => {});
+  if (project.start_frame_background && project.start_frame_background !== "generated") {
+    $("#backgroundSelect").value = project.start_frame_background;
+  }
+  syncStartFrameButton();
+
+  if (saved.preflight) {
+    $("#manifestJson").textContent = JSON.stringify(saved.preflight, null, 2);
+    const first = [...state.cropResults.values()][0];
+    if (first) {
+      $("#finalCropPreview").src = first.url;
+      $("#displayPlaceholder").classList.add("hidden");
+    }
+    $("#approveCharacter").checked = true;
+    syncCharacterApproval();
+    for (const [sceneId, video] of Object.entries(saved.videos)) {
+      state.videos.set(sceneId, { url: video.url, task: video.task, jobId: video.job_id, composited: video.composited,
+        turbo: video.turbo, seconds: video.generation_seconds, seed: video.seed });
+    }
+    renderGeneration();
+    unlock(6);
+    step = 6;
+  }
+
+  $("#musicPrompt").value = project.music_prompt || "";
+  if (saved.music_url) {
+    const audio = $("#musicPreview");
+    audio.src = `${saved.music_url}?v=${Date.now()}`;
+    audio.classList.remove("hidden");
+    $("#dropMusic").classList.remove("hidden");
+  }
+  if (saved.final_url) {
+    const video = $("#finalVideo");
+    video.src = `${saved.final_url}?v=${Date.now()}`;
+    video.classList.remove("hidden");
+    $("#renderStatus").textContent = "Final video ready.";
+  }
+  go(step);
+}
+
+async function openProject(projectId) {
+  showBusy("Opening project", "Loading everything saved for this project. No AI or video call is made.");
+  try {
+    const saved = await api(`/state?project_id=${encodeURIComponent(projectId)}`);
+    await restoreProject(saved);
+    remember(projectId);
+    await loadProjects();
+    notice(`Opened ${projectId} (${saved.stage}).`);
+    return true;
+  } catch (error) {
+    notice(`Could not open ${projectId}: ${error.message}`, true);
+    return false;
+  } finally { hideBusy(); }
+}
+
+$("#openProject").addEventListener("click", () => { const id = $("#projectPicker").value; if (id) openProject(id); });
+
+(async function boot() {
+  let last = null;
+  try { last = localStorage.getItem(LAST_PROJECT_KEY); } catch { /* storage blocked */ }
+  if (last && await openProject(last)) return;
+  if (last) remember(null);          // that project is gone; do not retry it on every load
+  loadProjects();
+})();

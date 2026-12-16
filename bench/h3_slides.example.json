@@ -1,0 +1,48 @@
+{
+  "style": "Modern corporate presentation design: flat vector, navy and white with red and yellow accents, bold sans-serif type, generous spacing, high contrast.",
+  "look": "slides",
+  "language": "English",
+  "format": "presenter",
+  "voices": {},
+  "library": {
+    "Maya": "char_female_formal_realism_2"
+  },
+  "scenes": [
+    {
+      "id": "slide1",
+      "kind": "speaking",
+      "voice": "Maya",
+      "start": "Clean white slide with a navy title bar across the top. Title text in the bar: 'Q3 Sales Results'. Left: a large number '73%' in navy with the caption 'growth vs Q2' below it. Right of it: a simple bar chart of three bars labelled 'Jul', 'Aug', 'Sep', rising in height.",
+      "middle": "Same slide, nothing else changes, except a red hand-drawn circle now surrounds the number '73%'.",
+      "end": "Same slide, the red circle is gone and instead a red arrow points from the number '73%' to the tallest bar 'Sep'.",
+      "motion_a": "A red hand-drawn circle is drawn around the number 73% on the slide.",
+      "motion_b": "The circle fades and a red arrow slides from the number 73% to the tallest bar.",
+      "line_a": "Our sales grew seventy three percent compared to the second quarter.",
+      "line_b": "And as you can see, September was by far our strongest month."
+    },
+    {
+      "id": "slide2",
+      "kind": "speaking",
+      "voice": "Maya",
+      "start": "Clean white slide with a navy title bar across the top. Title text in the bar: 'Next Steps'. Below it a numbered list with three lines: '1  Hire two sales reps', '2  Launch the partner program', '3  Expand to Asia'. Only the first line is in full dark color; lines 2 and 3 are light gray.",
+      "middle": "Same slide, nothing else changes, except line 2 '2  Launch the partner program' is now in full dark color with a yellow highlight behind it, and line 1 turns light gray.",
+      "end": "Same slide, nothing else changes, except line 3 '3  Expand to Asia' is now in full dark color with a yellow highlight behind it, and line 2 turns light gray.",
+      "motion_a": "The yellow highlight moves from line 1 down to line 2 as it turns dark.",
+      "motion_b": "The yellow highlight moves from line 2 down to line 3 as it turns dark.",
+      "line_a": "First we hire two reps, then we launch the partner program.",
+      "line_b": "Finally, we expand our reach into Asia."
+    }
+  ],
+  "sheet": {
+    "palette": "Navy #1B2A49, white, red #E63946, yellow #FFD60A, light gray #D9DEE7",
+    "props": [
+      "a bar chart with three rising bars",
+      "a red hand-drawn circle highlight",
+      "a red arrow",
+      "a numbered list with a yellow highlight bar"
+    ],
+    "backgrounds": [
+      "white slide with a navy title bar across the top"
+    ]
+  }
+}

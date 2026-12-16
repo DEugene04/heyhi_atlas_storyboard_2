@@ -30,7 +30,11 @@ def detect_green_rect(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     hi = np.array([CHROMA_HUE_RANGE[1], 255, 255])
     mask = cv2.inRange(hsv, lo, hi)
 
+    # Pad with background first: morphology treats the area outside the image as
+    # foreground, so a panel near an edge would otherwise be closed out to that edge.
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    pad = 3 * kernel.shape[0]
+    mask = cv2.copyMakeBorder(mask, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=3)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=2)
 
@@ -38,7 +42,8 @@ def detect_green_rect(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     if not contours:
         return None
     biggest = max(contours, key=cv2.contourArea)
-    return cv2.boundingRect(biggest)
+    x, y, w, h = cv2.boundingRect(biggest)
+    return x - pad, y - pad, w, h
 
 
 def _soft_green_mask(frame_bgr: np.ndarray, rect: tuple[int, int, int, int]) -> np.ndarray:
@@ -165,7 +170,7 @@ def composite_video(
     if slide is None:
         raise RuntimeError(f"Cannot read slide: {slide_path}")
     sh, sw = slide.shape[:2]
-    scale = min(rw / sw, rh / sh) * 0.90
+    scale = min(rw / sw, rh / sh) * 0.97
     new_sw, new_sh = int(sw * scale), int(sh * scale)
     slide_resized = cv2.resize(slide, (new_sw, new_sh), interpolation=cv2.INTER_AREA)
 

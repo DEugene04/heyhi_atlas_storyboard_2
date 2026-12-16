@@ -15,6 +15,7 @@ load_dotenv() runs on import so .env is available everywhere.
 
 import os
 from google import genai
+from google.genai import types as genai_types
 from dotenv import load_dotenv
 from typing import Protocol
 from dataclasses import dataclass
@@ -36,9 +37,10 @@ class DirectorConfig:
     aspect_ratio: AspectRatio = "16:9"
     blueprint_type: BlueprintType = "opening"
 
-    # Internal pacing limits used by both prompt generation and validation.
-    # Speaking scenes are capped at:
-    #   words_per_second × max_scene_seconds (default: 2.5 × 8 = 20 words).
+    # Internal pacing limits used by prompt generation, validation, and the
+    # length fill. 2.5 words/second = 150 words/minute. Speaking scenes are capped at:
+    #   words_per_second × max_scene_seconds (default: 2.5 × 8 = 20 words),
+    # and each one's `length` is floor(words / words_per_second), minimum 4s.
     # Increasing max_scene_seconds alone is insufficient because Veo only
     # supports 4/6/8-second clips.
     words_per_second: float = 2.5
@@ -66,7 +68,9 @@ def make_client(api_key_env: str = "HEYHI_GEMINI_API_KEY"):
     key = os.environ.get(api_key_env)
     if not key:
         raise RuntimeError(f"{api_key_env} not set in environment")
-    return genai.Client(api_key=key)
+    # Pinned: JSON mode, Veo and Lyria need v1beta, and newer SDKs default to v1.
+    return genai.Client(
+        api_key=key, http_options=genai_types.HttpOptions(api_version="v1beta"))
 
 
 def make_openai_client(api_key_env: str = "OPENAI_API_KEY"):

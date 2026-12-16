@@ -26,7 +26,7 @@ pydantic>=2.7                # v2 only: model_validate / model_dump / ConfigDict
 python-dotenv>=1.0
 
 # --- providers -------------------------------------------------------------
-google-genai>=1.0            # director, Gemini image, Veo, Lyria, diarization
+google-genai>=1.0,<3        # director, Gemini image, Veo, Lyria, diarization
 openai>=2.0                  # PDF review: script, visual selection, crop analysis
 elevenlabs>=1.0              # speech-to-speech + paginated voice list
 azure-cognitiveservices-speech>=1.37   # only needed for tts_provider="azure"
@@ -67,5 +67,6 @@ PyMuPDF>=1.24,<2.0           # PDF review: 2.0 auto-loads an unrelated layout mo
 #     both objects and dicts BECAUSE this has already changed once.
 # Verify all of the above on the first live run after any upgrade.
 opencv-python-headless>=4.8  # PDF review: chroma-key composite of the slide crop onto the green panel
+rembg[cpu]>=2.0           # PDF review: cuts the presenter out of its studio backdrop (app/utils/start_frame.py)
 numpy>=1.26                  # used with OpenCV in app/utils/chroma_composite.py
 # faster-whisper             # OPTIONAL: only for diarizer="whisper" (imported lazily); not installed by default
