@@ -312,3 +312,58 @@ def test_render_resolution_reaches_the_script(client, monkeypatch):
     log = client.post(f"/frame-slice/projects/{pid}/render", json={"resolution": "768P", "steps": 12}).json()["log"]
     assert "768P resolution, steps 12" in log
     assert client.post(f"/frame-slice/projects/{pid}/render", json={"resolution": "big"}).status_code == 422
+
+
+def _first_scene(client, pid):
+    return client.get(f"/frame-slice/projects/{pid}").json()["manifest"]["scenes"][0]["id"]
+
+
+def test_project_lists_the_prompt_of_every_generated_frame(client):
+    pid = _create(client)
+    prompts = client.get(f"/frame-slice/projects/{pid}").json()["frame_prompts"]
+    row = prompts[_first_scene(client, pid)]
+    assert "edit" not in row["start"] and row["start"]["prompt"]
+    assert row["middle"]["edit"] and row["end"]["edit"]          # what MiniMax is told
+    assert row["middle"]["prompt"] != row["middle"]["edit"]      # the full GPT prompt is shown apart
+
+
+def test_regenerate_frame_picks_the_engine_by_phase_and_draws_only_that_frame(client, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": True})
+    seen = []
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda pid_, d, stage, args: seen.append(args) or {"stage": stage, "log": ""})
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    url = f"/frame-slice/projects/{pid}/frames/{sid}"
+    for phase in ("start", "middle", "end"):
+        assert client.post(f"{url}/{phase}/regenerate", json={}).status_code == 200
+    engines = [a[a.index("--frame-engine") + 1] for a in seen]
+    assert engines == ["gpt", "gpt_minimax", "gpt_minimax"]
+    assert [a[a.index("--phase") + 1] for a in seen] == ["start", "middle", "end"] and "--execute" in seen[0]
+    assert client.post(f"{url}/nope/regenerate", json={}).status_code == 422
+
+
+def test_regenerate_frame_keeps_the_old_frame_when_the_new_one_fails(client, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": True})
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    target = frame_slice.h3.frame_path(tmp_path / pid, sid, "middle")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"old")
+
+    def fail(*_a):
+        assert not target.exists()                 # the old frame is out of the way while drawing
+        raise HTTPException(422, "boom")
+    monkeypatch.setattr(frame_slice, "_run_stage", fail)
+    assert client.post(f"/frame-slice/projects/{pid}/frames/{sid}/middle/regenerate", json={}).status_code == 422
+    assert target.read_bytes() == b"old" and not target.with_name(target.name + ".prev").exists()
+
+
+def test_regenerate_frame_refuses_your_own_upload_and_needs_minimax_for_edits(client, monkeypatch):
+    pid = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": False})
+    assert client.post(f"/frame-slice/projects/{pid}/frames/shot01/start/regenerate", json={}).status_code == 422
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    r = client.post(f"/frame-slice/projects/{pid}/frames/{sid}/end/regenerate", json={})
+    assert r.status_code == 503 and "ComfyUI" in r.json()["detail"]
