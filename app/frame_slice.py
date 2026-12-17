@@ -819,6 +819,7 @@ def run_assemble(
     music_volume: float = Form(0.10),
     sfx_volume: float = Form(h3.DEFAULT_SFX_VOLUME),
     subtitles: str = Form("boxed"),
+    output_resolution: str = Form("720P"),
     voice: UploadFile | None = File(None),
     music: UploadFile | None = File(None),
 ) -> dict:
@@ -829,7 +830,10 @@ def run_assemble(
         _save_audio(d, "music", music)
     if subtitles not in h3.SUBTITLE_METHODS:
         raise HTTPException(400, f"subtitles must be one of {', '.join(h3.SUBTITLE_METHODS)}")
-    args = ["--music-volume", str(music_volume), "--sfx-volume", str(sfx_volume), "--subtitles", subtitles]
+    if output_resolution not in h3.OUTPUT_SIZES:
+        raise HTTPException(400, f"output_resolution must be one of {', '.join(h3.OUTPUT_SIZES)}")
+    args = ["--music-volume", str(music_volume), "--sfx-volume", str(sfx_volume), "--subtitles", subtitles,
+            "--output-resolution", output_resolution]
     for kind in ("voice", "music"):
         saved = next((d / "inputs").glob(f"{kind}.*"), None) if (d / "inputs").is_dir() else None
         if saved:
