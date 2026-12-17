@@ -14,7 +14,7 @@ const STEPS = [
 const FIELDS = [["title", "Title (review label only)", 1], ["start", "Start frame", 3], ["middle", "Middle frame", 3],
   ["end", "End frame", 3], ["motion_a", "Motion: start → middle", 2], ["motion_b", "Motion: middle → end", 2]];
 
-const state = { frameDrafts: {}, id: null, manifest: null, status: null, caps: null, defaults: null,
+const state = { runSpent: 0, aiSpent: [], frameDrafts: {}, id: null, manifest: null, status: null, caps: null, defaults: null,
   draft: null, draftFor: null, step: 1, working: false, bust: Date.now(), log: "",
   ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated",
     file: null, text: "", focus: "", outline: null } };
@@ -224,6 +224,37 @@ const aiShots = d => d.scenes.map(({ id, title, beat, kind, voice, motion_a, mot
   ({ id, title: title || "", beat: beat || "", kind: kind || "action", voice: voice || "narrator",
      motion_a: motion_a || "", motion_b: motion_b || "", line_a: line_a || "", line_b: line_b || "" }));
 const hasContent = d => d.scenes.some(sc => (sc.start || sc.beat || "").trim());
+// What the AI stages cost. Each answer says how many tokens it used; they are written to the project's cost log
+// (priced by the server) as soon as there is a project, and kept here until the draft is saved.
+const fmtUsd = v => v == null ? "unknown" : v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`;
+async function recordUsage(out) {
+  if (out.usage) state.aiSpent.push(out.usage);
+  return flushUsage(state.id);
+}
+async function recordedPost(path, body) {
+  const out = await post(path, body);
+  state.runSpent += out.usage?.cost_usd || 0;
+  await recordUsage(out);
+  return out;
+}
+async function flushUsage(id) {
+  if (!id || !state.aiSpent.length) return;
+  const batch = state.aiSpent.splice(0);
+  try {
+    const r = await post(`/projects/${id}/ai-usage`, { usage: batch.map(({ stage, model, input_tokens, output_tokens }) => ({ stage, model, input_tokens, output_tokens })) });
+    state.status = r.status;
+  } catch (e) { state.aiSpent.unshift(...batch); notice(`Could not save the AI cost: ${e.message}`, true); }
+}
+function aiCostLine() {
+  const all = { ...(state.id ? state.status?.ai_cost_by_stage : {}) };
+  let unknown = false;
+  for (const u of state.aiSpent) { if (u.cost_usd == null) unknown = true; else all[u.stage] = (all[u.stage] || 0) + u.cost_usd; }
+  const total = Object.values(all).reduce((a, b) => a + b, 0);
+  if (!total && !unknown) return null;
+  return h("p", { class: "muted" }, `AI writing cost so far: ${fmtUsd(total)}${unknown ? " + some unpriced" : ""}`,
+    Object.keys(all).length > 1 ? ` (${Object.entries(all).map(([k, v]) => `${k} ${fmtUsd(v)}`).join(", ")})` : "",
+    state.id ? "" : ". Kept until you save the project.");
+}
 async function aiStage(stage, d) {
   const a = state.ai, base = { brief: a.brief, audience: a.audience, language: a.language || "English",
     look: d.look || "illustrated", format: isSlides(d) ? "presenter" : a.format,
@@ -234,18 +265,18 @@ async function aiStage(stage, d) {
     const o = a.outline;
     if (o && o.chapters.length !== Number(a.scenes))
       throw new Error(`The chapter plan from your document has ${o.chapters.length} chapters but Chapters is ${a.scenes}. Plan the document again, or set Chapters back to ${o.chapters.length}.`);
-    const out = await post("/ai/script", { ...base, scenes: Number(a.scenes), shots_per_scene: Number(a.shots_per_scene), outline: o ? o.chapters : null });
+    const out = await recordedPost("/ai/script", { ...base, scenes: Number(a.scenes), shots_per_scene: Number(a.shots_per_scene), outline: o ? o.chapters : null });
     d.scenes = out.scenes.map(o => ({ start: "", middle: "", end: "", motion_a: "", motion_b: "", ...o }));
     d.cast = out.cast;                           // the script's characters; the style stage builds the sheet from them
   } else if (stage === "style") {
-    const out = await post("/ai/style", { ...base, visual_style: a.visual_style, cast: d.cast || [], shots: aiShots(d).filter(s => s.beat) });
+    const out = await recordedPost("/ai/style", { ...base, visual_style: a.visual_style, cast: d.cast || [], shots: aiShots(d).filter(s => s.beat) });
     d.style = out.style; d.sheet = out.sheet;
   } else if (stage === "frames") {
     if (!d.style || !d.sheet) throw new Error("Write the style sheet first: the frame prompts reuse its characters and props.");
-    merge(await post("/ai/frames", { ...base, style: d.style, sheet: d.sheet, shots: aiShots(d) }));
+    merge(await recordedPost("/ai/frames", { ...base, style: d.style, sheet: d.sheet, shots: aiShots(d) }));
   } else {
     // narrator_lines keeps the characters' lines (already inside lip-synced clips) and rewrites only the narrator's
-    merge(await post("/ai/lines", { ...base, shots: aiShots(d), narrator_only: stage === "narrator_lines" }));
+    merge(await recordedPost("/ai/lines", { ...base, shots: aiShots(d), narrator_only: stage === "narrator_lines" }));
   }
 }
 async function aiRun(stages, d) {
@@ -253,12 +284,13 @@ async function aiRun(stages, d) {
   if (stages.includes("script") && hasContent(d) &&
       !await confirmAction("Writing a new script replaces all current scenes, including their frame prompts and narration.", "Replace")) return;
   return run("Writing with AI", AI_STAGES[stages[0]].busy, async () => {
+    state.runSpent = 0;
     for (const st of stages) {
       $("#busyText").textContent = `${AI_STAGES[st].busy} (${stages.indexOf(st) + 1} of ${stages.length}; about a minute each)`;
       await aiStage(st, d);
       state.draftFor ??= state.id ?? "example";   // keep this draft through the refresh that follows
     }
-    notice(`${stages.map(s => AI_STAGES[s].label).join(", ")} written. Review and edit below, then save.`);
+    notice(`${stages.map(s => AI_STAGES[s].label).join(", ")} written for ${fmtUsd(state.runSpent)}. Review and edit below, then save.`);
   });
 }
 // ------------------------------------------------------------------ source document -> chapter plan
@@ -274,8 +306,9 @@ async function planFromSource(d) {
   if (a.outline && !await confirmAction("Planning again replaces the current chapter plan, including any edits you made to it.", "Replace")) return;
   return run("Reading the document", "Reading the document and planning the chapters (about a minute; a long document takes longer)…", async () => {
     a.outline = await api("/ai/outline", { method: "POST", body: fd });
+    await recordUsage(a.outline);
     if (!(a.brief || "").trim()) a.brief = a.outline.brief;
-    notice(`Planned ${a.outline.chapters.length} chapters${a.outline.info.condensed ? " (the document was long, so it was condensed first)" : ""}. Review them below, then write the script.`);
+    notice(`Planned ${a.outline.chapters.length} chapters${a.outline.info.condensed ? " (the document was long, so it was condensed first)" : ""} for ${fmtUsd(a.outline.usage?.cost_usd)}. Review them below, then write the script.`);
   });
 }
 function sourceBlock(d) {
@@ -438,6 +471,7 @@ function aiPanel(d) {
           title: "Rendering, narration, dialogue length and the final cut all follow this. Re-render clips after changing it.",
           onchange: e => { d.clip_seconds = Number(e.target.value); renderAll(); } })),
       text("visual_style", "Extra visual direction (optional; each look has a default)", 2, "e.g. warm watercolor children's book, or: bright modern office, natural daylight")),
+    aiCostLine(),
     h("div", { class: "approval-bar" },
       h("div", { class: "actions" },
         btn("script", "Step 1: the shot list"), btn("style", "Step 2: style and style sheet"),
@@ -534,6 +568,7 @@ function sheetEditor(d) {
 function saveProject() {
   return run("Saving", "Validating storyboard…", async () => {
     const out = await post("/projects", cleanDraft());
+    await flushUsage(out.project_id);
     state.draftFor = null;
     setProject(out.project_id);
     notice(`Project ${out.project_id} saved.`);

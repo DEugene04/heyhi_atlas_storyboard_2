@@ -41,11 +41,13 @@ import json
 import math
 import os
 import re
+import threading
 from typing import Callable, Literal, NamedTuple
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
+from app import costs
 from app.paths import REPO_ROOT
 from bench import h3_three_frame_pipeline as h3
 
@@ -195,8 +197,35 @@ def _client():
     return OpenAI(api_key=key, timeout=600)
 
 
+class Spend:
+    """What one AI stage cost: the tokens of every model call it made (retries and the document digests included).
+    Thread-safe, because the digests of a long document are written in parallel."""
+
+    def __init__(self, stage: str):
+        self.stage, self.calls, self.input_tokens, self.output_tokens = stage, 0, 0, 0
+        self._lock = threading.Lock()
+
+    def add(self, resp) -> None:
+        used = costs.usage_from_response(resp)
+        with self._lock:
+            self.calls += 1
+            self.input_tokens += used.get("input_tokens", 0)
+            self.output_tokens += used.get("output_tokens", 0)
+
+    def summary(self) -> dict:
+        try:
+            usd = round(costs.price(MODEL, "token_in", self.input_tokens) + costs.price(MODEL, "token_out", self.output_tokens), 6)
+        except costs.UnknownRate:
+            usd = None                               # a model without a rate (ATLAS_FRAME_SLICE_LLM): tokens still count
+        return {"stage": self.stage, "model": MODEL, "calls": self.calls, "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens, "cost_usd": usd}
+
+    def attach(self, result: dict) -> dict:
+        return {**result, "usage": self.summary()}
+
+
 def _generate(system: str, user: str, name: str, schema: dict, check: Callable[[dict], dict],
-              attempts: int = 2) -> dict:
+              attempts: int = 2, spend: Spend | None = None) -> dict:
     """Ask for schema-constrained JSON, run `check` (raises ValueError listing every problem),
     and on failure ask again with the problems spelled out."""
     import openai
@@ -212,6 +241,8 @@ def _generate(system: str, user: str, name: str, schema: dict, check: Callable[[
                                  "json_schema": {"name": name, "strict": True, "schema": schema}})
         except openai.OpenAIError as exc:
             raise HTTPException(502, f"OpenAI request failed: {exc}")
+        if spend is not None:
+            spend.add(resp)
         raw = resp.choices[0].message.content or ""
         try:
             return check(json.loads(raw))
@@ -534,7 +565,8 @@ def write_script(body: ScriptIn) -> dict:
                         "kind": s["kind"], "voice": s["speaker"].strip() if s["kind"] == "speaking" else NARRATOR}
                        for ci, ch in enumerate(chapters, 1) for si, s in enumerate(ch["shots"], 1)]}
 
-    return _generate(_script_system(body.look, body.format, bool(library), body.clip_seconds), user, "shot_list", _script_schema(), check, attempts=3)
+    spend = Spend("script")
+    return spend.attach(_generate(_script_system(body.look, body.format, bool(library), body.clip_seconds), user, "shot_list", _script_schema(), check, attempts=3, spend=spend))
 
 
 # ------------------------------------------------------------------ 2. style + style sheet
@@ -740,7 +772,8 @@ def write_style(body: StyleIn) -> dict:
             raise ValueError("\n".join(problems))
         return {"style": data["style"].strip(), "sheet": sheet}
 
-    return _generate(_style_system(body.look, library), user, "style_sheet", _style_schema(), check, attempts=3)
+    spend = Spend("style")
+    return spend.attach(_generate(_style_system(body.look, library), user, "style_sheet", _style_schema(), check, attempts=3, spend=spend))
 
 
 # ------------------------------------------------------------------ 3. frame prompts
@@ -1000,7 +1033,8 @@ def write_frames(body: FramesIn) -> dict:
                             **({"characters": [lib[_norm(k)] for k in g["uses"] if _norm(k) in lib]} if library else {})}
                            for g in got]}
 
-    return _generate(_frames_system(body.look, bool(library), body.clip_seconds), user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3)
+    spend = Spend("frames")
+    return spend.attach(_generate(_frames_system(body.look, bool(library), body.clip_seconds), user, "frame_prompts", _frames_schema(list(phrases)), check, attempts=3, spend=spend))
 
 
 # ------------------------------------------------------------------ 4. lines (dialogue + narration)
@@ -1153,4 +1187,5 @@ def write_lines(body: LinesIn) -> dict:
         return {"scenes": [{"id": g["id"], "line_a": g["first"].strip(), "line_b": g["second"].strip()}
                            for g in got]}
 
-    return _generate(_lines_system(body.look, body.clip_seconds), user, "lines", _lines_schema(), check)
+    spend = Spend("lines")
+    return spend.attach(_generate(_lines_system(body.look, body.clip_seconds), user, "lines", _lines_schema(), check, spend=spend))
