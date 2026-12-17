@@ -508,6 +508,18 @@ def image_prompt(data: dict, scene: dict, phase: str) -> str:
     )
 
 
+def edit_prompt(data: dict, scene: dict, instruction: str) -> str:
+    """Change one thing in an existing start frame: the picture is attached as Image 1 and everything else must stay."""
+    look = look_text(data)
+    people = scene_characters(data, scene)
+    art = look["art_rules_no_presenter"] if pasted_presenter(data, scene) else look["art_rules"]
+    keep = (" Every person keeps exactly the face, skin, hair, build and clothes they have in Image 1."
+            if people and not pasted_presenter(data, scene) else "")
+    return ("Image 1 is the approved frame and the edit target. Change ONLY what is asked below; everything else stays "
+            f"exactly as in Image 1: the same composition, characters, background and style.{keep}{look['edit_keep']} "
+            f"Style: {data['style'].strip()}\nRequested change: {instruction.strip()}\n{art}")
+
+
 # Who draws the frames. "gpt": every frame on the OpenAI image API. "gpt_minimax": start frames (and the sheet) on the
 # OpenAI API, the middle and end frames, which are edits of the frame before, on MiniMax H3-Image in ComfyUI.
 FRAME_ENGINES = ("gpt", "gpt_minimax")
@@ -656,6 +668,9 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
         if phase in uploaded(scene):
             raise FileNotFoundError(f"{sid} {phase} is marked as yours but is missing: upload it to {target}")
         written = getattr(args, "prompt", None)       # your own wording for the one frame --phase names
+        if getattr(args, "edit_from", None):          # change the picture you have instead of drawing a new one
+            call_image_api(client, args, edit_prompt(data, scene, written), [args.edit_from], target, out)
+            continue
         if minimax is not None and phase in MINIMAX_PHASES:
             source = frame_path(out, sid, "start" if phase == "middle" else "middle")
             # your wording for a MiniMax frame is its finished prompt: it is used as it is, not written again
@@ -682,6 +697,11 @@ def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], ou
     sheet = "sheet" in data
     if getattr(args, "prompt", None) and not (getattr(args, "phase", None) and len(scenes) == 1):
         raise ValueError("--prompt replaces the prompt of one frame: give it one --scene and a --phase")
+    if getattr(args, "edit_from", None):
+        if not (getattr(args, "prompt", None) and getattr(args, "phase", None) == "start" and len(scenes) == 1):
+            raise ValueError("--edit-from edits one start frame: give it one --scene, --phase start and --prompt (the change)")
+        if not args.edit_from.is_file():
+            raise FileNotFoundError(args.edit_from)
     if sheet and args.style_reference:
         raise ValueError("--style-reference cannot be combined with a manifest 'sheet'")
     if args.style_reference and not args.style_reference.is_file():
@@ -1500,6 +1520,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="frames: generate only this frame of the selected scenes (the others are left as they are)")
     parser.add_argument("--prompt", help="frames: use this text instead of the written prompt for the frame --phase names "
                                          "(one --scene): the GPT prompt, or the finished prompt for a MiniMax frame (used as it is, not written again)")
+    parser.add_argument("--edit-from", type=Path,
+                        help="frames: edit this picture (the current start frame) instead of drawing a new one; "
+                             "--prompt is then the change to make")
     parser.add_argument("--style-reference", type=Path)
     parser.add_argument("--frame-engine", choices=FRAME_ENGINES, default="gpt",
                         help="gpt: every frame on the OpenAI image API; gpt_minimax: start frames on OpenAI, "

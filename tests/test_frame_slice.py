@@ -457,3 +457,56 @@ def test_minimax_settings_are_validated_and_reach_the_stage(client, monkeypatch)
         assert (flag("--minimax-megapixels"), flag("--minimax-steps"), flag("--minimax-cfg"), flag("--minimax-seed")) == ("4", "8", "1.5", "42")
     client.post(urls[0], json={})
     assert seen[-1][seen[-1].index("--minimax-steps") + 1] == "6" and seen[-1][seen[-1].index("--minimax-cfg") + 1] == "1.0"   # the official recipe
+
+
+def test_edit_start_frame_attaches_the_current_picture_and_only_your_change(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": False})
+    seen = []
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda pid_, d, stage, args: seen.append(args) or {"stage": stage, "log": ""})
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    url = f"/frame-slice/projects/{pid}/frames/{sid}/start/edit"
+    assert client.post(url, json={"instruction": "Make the jacket blue."}).status_code == 409      # nothing to edit yet
+    start = frame_slice.h3.frame_path(tmp_path / pid, sid, "start")
+    start.parent.mkdir(parents=True, exist_ok=True)
+    start.write_bytes(b"old")
+    assert client.post(url, json={"instruction": ""}).status_code == 422
+    assert client.post(url, json={"instruction": "  Make the jacket blue.  "}).status_code == 200
+    args = seen[0]
+    assert args[args.index("--prompt") + 1] == "Make the jacket blue." and args[args.index("--phase") + 1] == "start"
+    assert args[args.index("--edit-from") + 1].endswith(".prev") and "--frame-engine" not in args
+
+
+def test_edit_start_frame_keeps_the_old_picture_when_it_fails(client, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": False})
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    start = frame_slice.h3.frame_path(tmp_path / pid, sid, "start")
+    start.parent.mkdir(parents=True, exist_ok=True)
+    start.write_bytes(b"old")
+
+    def fail(*_a):
+        raise HTTPException(422, "boom")
+    monkeypatch.setattr(frame_slice, "_run_stage", fail)
+    assert client.post(f"/frame-slice/projects/{pid}/frames/{sid}/start/edit", json={"instruction": "x"}).status_code == 422
+    assert start.read_bytes() == b"old" and not start.with_name(start.name + ".prev").exists()
+    pair = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
+    assert client.post(f"/frame-slice/projects/{pair}/frames/shot01/start/edit", json={"instruction": "x"}).status_code == 422
+
+
+def test_frames_stage_edits_the_attached_picture_with_only_the_change(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from bench import h3_three_frame_pipeline as h3
+    data = h3.load_manifest(frame_slice.EXAMPLE_MANIFEST)
+    scene = data["scenes"][0]
+    old = tmp_path / "old.png"
+    old.write_bytes(b"old")
+    calls = []
+    monkeypatch.setattr(h3, "call_image_api", lambda client, args, prompt, refs, target, out: calls.append((prompt, refs)))
+    base = dict(image_model="m", image_size="s", image_quality="low", style_reference=None, execute=True, workers=1, phase="start")
+    args = SimpleNamespace(**base, prompt="Make the jacket blue.", edit_from=old)
+    h3.generate_frames(args, data, [scene], tmp_path, client=object())
+    assert calls[0][1] == [old] and "Requested change: Make the jacket blue." in calls[0][0] and "Image 1" in calls[0][0]
+    with pytest.raises(ValueError, match="edits one start frame"):
+        h3.generate_frames(SimpleNamespace(**{**base, "phase": "middle"}, prompt="x", edit_from=old), data, [scene], tmp_path, client=object())
