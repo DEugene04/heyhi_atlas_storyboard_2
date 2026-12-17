@@ -101,14 +101,18 @@ class Engine:
             shot = entry["outputs"][out]["images"][0]
             return self.comfy.view(shot["filename"], shot.get("subfolder", ""), shot["type"])
 
-    def edit(self, picture: bytes, instruction: str, *, megapixels: float = 1, seed: int | None = None,
-             steps: int = config.DEFAULT_STEPS, cfg: float = config.DEFAULT_CFG, enhance: bool = True) -> bytes:
-        """`picture` changed as `instruction` says, at its own shape scaled to `megapixels`. The prompt writer sees
-        the picture and writes the real prompt unless `enhance` is False."""
+    def edit_prompt(self, picture: bytes, instruction: str) -> str:
+        """The prompt MiniMax is given for an edit: the prompt writer looks at `picture` and rewrites `instruction`
+        (every character, object and background tagged). Show it, let the user change it, then pass it to `edit`."""
         mode, instruction = check_mode(enhancer.EDIT, instruction, 1)
+        return self.enhance(mode, instruction, enhancer.OFFICIAL, [picture])["prompt"]
+
+    def edit(self, picture: bytes, prompt: str, *, megapixels: float = 1, seed: int | None = None,
+             steps: int = config.DEFAULT_STEPS, cfg: float = config.DEFAULT_CFG) -> bytes:
+        """`picture` edited with exactly `prompt`, at its own shape scaled to `megapixels`."""
+        mode, prompt = check_mode(enhancer.EDIT, prompt, 1)
         if megapixels not in sizes.MEGAPIXELS:
             raise RequestError(f"megapixels must be one of {sizes.MEGAPIXELS}")
-        prompt = self.enhance(mode, instruction, enhancer.OFFICIAL, [picture])["prompt"] if enhance else instruction
         image = decode(picture, 1)
         width, height = sizes.fit_size(image.width, image.height, megapixels)
         return self.render(mode=mode, prompt=prompt, width=width, height=height, steps=steps, cfg=cfg,

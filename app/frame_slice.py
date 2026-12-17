@@ -276,7 +276,7 @@ class RegenerateFrameIn(BaseModel):
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
     minimax_megapixels: float = Field(default=1, ge=1, le=24)
     minimax_enhance: bool = True
-    prompt: str = Field(default="", max_length=8000)   # your own wording for this frame; empty = the written prompt
+    prompt: str = Field(default="", max_length=8000)   # your own wording for this frame (for a MiniMax frame its finished prompt, used as it is); empty = the written prompt
 
 
 class VoiceIn(BaseModel):
@@ -466,16 +466,19 @@ def _video_prompts(data: dict) -> dict:
     return out
 
 
-def _frame_prompts(data: dict) -> dict:
+def _frame_prompts(d: Path, data: dict) -> dict:
     """What every generated frame is told. `prompt` is the full GPT prompt (the start frame always uses it); a middle
-    or end frame is an edit of the frame before it, and `edit` is the instruction MiniMax gets for it."""
+    or end frame is an edit of the frame before it: `edit` is the instruction the prompt writer starts from and
+    `minimax` is the prompt MiniMax was really given (None until it has been written)."""
     out = {}
     for scene in data["scenes"]:
         row = {}
         for phase in h3.generated_frames(scene):
             try:
                 row[phase] = {"prompt": h3.image_prompt(data, scene, phase),
-                              **({"edit": h3.edit_instruction(data, scene, phase)} if phase in h3.MINIMAX_PHASES else {})}
+                              **({"edit": h3.edit_instruction(data, scene, phase),
+                                  "minimax": h3.saved_minimax_prompt(d, scene["id"], phase)}
+                                 if phase in h3.MINIMAX_PHASES else {})}
             except (ValueError, KeyError) as exc:
                 row[phase] = {"error": f"missing {exc}"}
         out[scene["id"]] = row
@@ -487,7 +490,7 @@ def get_project(project_id: str) -> dict:
     d = _project_dir(project_id)
     data = _manifest(d)
     return {"manifest": data, "status": _status(project_id, d), "capabilities": _capabilities(),
-            "video_prompts": _video_prompts(data), "frame_prompts": _frame_prompts(data)}
+            "video_prompts": _video_prompts(data), "frame_prompts": _frame_prompts(d, data)}
 
 
 @router.post("/projects/{project_id}/sheet")
@@ -531,6 +534,38 @@ def run_frames(project_id: str, body: FramesIn) -> dict:
                       "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance",
                       *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
+
+
+@router.post("/projects/{project_id}/frames/{scene_id}/{phase}/minimax-prompt")
+def write_minimax_prompt(project_id: str, scene_id: str, phase: str) -> dict:
+    """Write the prompt MiniMax would be given for a middle or end frame, from the frame before it as it is now, and
+    keep it so it can be read and changed before the frame is drawn. Draws nothing."""
+    d = _project_dir(project_id)
+    data = _manifest(d)
+    scene = next((sc for sc in data["scenes"] if sc["id"] == scene_id), None)
+    if scene is None:
+        raise HTTPException(404, f"unknown scene '{scene_id}'")
+    if phase not in h3.MINIMAX_PHASES or phase not in h3.scene_frames(scene):
+        raise HTTPException(422, f"scene '{scene_id}' has no middle or end frame called '{phase}'")
+    source = h3.frame_path(d, scene_id, "start" if phase == "middle" else "middle")
+    if not source.is_file():
+        raise HTTPException(409, f"the frame before it ({source.stem.rsplit('_', 1)[1]}) does not exist yet: the prompt is written by looking at it")
+    _require(_capabilities()["minimax_image"], f"MiniMax H3-Image: ComfyUI is not reachable at {h3_image_config.COMFY_URL} "
+                                               "(set H3_COMFY_URL and restart)")
+    with _running_lock:                        # the prompt writer unloads the image model: never under a running render
+        if project_id in _running:
+            raise HTTPException(409, f"'{_running[project_id]}' is running for this project")
+        _running[project_id] = "minimax-prompt"
+    try:
+        writer = h3.make_minimax_frames(1, 0, True)
+        prompt = writer.write_prompt(h3.edit_instruction(data, scene, phase), source, h3.frame_path(d, scene_id, phase))
+        path = h3.minimax_prompt_path(d, scene_id, phase)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(prompt, encoding="utf-8")
+    finally:
+        with _running_lock:
+            _running.pop(project_id, None)
+    return {"prompt": prompt}
 
 
 @router.post("/projects/{project_id}/frames/{scene_id}/{phase}/regenerate")
