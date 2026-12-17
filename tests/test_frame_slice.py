@@ -367,3 +367,38 @@ def test_regenerate_frame_refuses_your_own_upload_and_needs_minimax_for_edits(cl
     sid = _first_scene(client, pid)
     r = client.post(f"/frame-slice/projects/{pid}/frames/{sid}/end/regenerate", json={})
     assert r.status_code == 503 and "ComfyUI" in r.json()["detail"]
+
+
+def test_regenerate_frame_sends_your_own_prompt_only_when_you_wrote_one(client, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": True})
+    seen = []
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda pid_, d, stage, args: seen.append(args) or {"stage": stage, "log": ""})
+    pid = _create(client)
+    url = f"/frame-slice/projects/{pid}/frames/{_first_scene(client, pid)}/middle/regenerate"
+    assert client.post(url, json={}).status_code == 200
+    assert client.post(url, json={"prompt": "   "}).status_code == 200
+    assert client.post(url, json={"prompt": "  Make the lamp brighter.  "}).status_code == 200
+    assert client.post(url, json={"prompt": "x" * 8001}).status_code == 422
+    assert "--prompt" not in seen[0] and "--prompt" not in seen[1]
+    assert seen[2][seen[2].index("--prompt") + 1] == "Make the lamp brighter."
+
+
+def test_frames_stage_uses_your_prompt_for_the_one_frame_it_names(tmp_path):
+    from types import SimpleNamespace
+    from bench import h3_three_frame_pipeline as h3
+    data = h3.load_manifest(frame_slice.EXAMPLE_MANIFEST)
+    scene = data["scenes"][0]
+    base = dict(image_model="m", image_size="s", image_quality="low", style_reference=None, execute=True, workers=1, minimax_megapixels=1)
+    calls = []
+
+    class Mini:
+        def draw(self, instruction, source, target):
+            calls.append(instruction)
+            target.write_bytes(b"x")
+    h3.frame_path(tmp_path, scene["id"], "start").parent.mkdir(parents=True, exist_ok=True)
+    h3.frame_path(tmp_path, scene["id"], "start").write_bytes(b"x")
+    args = SimpleNamespace(**base, phase="middle", prompt="My own edit.")
+    h3.generate_frames(args, data, [scene], tmp_path, client=object(), minimax=Mini())
+    assert calls == ["My own edit."] and not h3.frame_path(tmp_path, scene["id"], "end").exists()
+    with pytest.raises(ValueError, match="one --scene and a --phase"):
+        h3.generate_frames(SimpleNamespace(**base, phase=None, prompt="x"), data, [scene], tmp_path, client=object())

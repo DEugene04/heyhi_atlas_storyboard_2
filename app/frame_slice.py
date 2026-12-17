@@ -276,6 +276,7 @@ class RegenerateFrameIn(BaseModel):
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
     minimax_megapixels: float = Field(default=1, ge=1, le=24)
     minimax_enhance: bool = True
+    prompt: str = Field(default="", max_length=8000)   # your own wording for this frame; empty = the written prompt
 
 
 class VoiceIn(BaseModel):
@@ -562,7 +563,8 @@ def regenerate_frame(project_id: str, scene_id: str, phase: str, body: Regenerat
                          [f"--scene={scene_id}", "--phase", phase, "--image-quality", body.image_quality,
                           "--frame-engine", "gpt_minimax" if minimax else "gpt",
                           "--minimax-megapixels", str(int(body.minimax_megapixels)),
-                          "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance", "--execute"])
+                          "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance",
+                          *(["--prompt", body.prompt.strip()] if body.prompt.strip() else []), "--execute"])
     except BaseException:
         if kept:
             previous.replace(target)

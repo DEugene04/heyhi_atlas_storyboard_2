@@ -298,7 +298,10 @@ be combined with a `sheet` or a `library`.
   middle or end frame: the edit instruction MiniMax gets, plus the full GPT prompt).
   `POST /projects/{id}/frames/{scene}/{phase}/regenerate` draws that one frame: a start
   frame on GPT, a middle or end frame on MiniMax H3-Image as an edit of the frame before
-  it. The old frame is put back if the new one fails. A frame you uploaded is refused.
+  it. The prompt box under each scene is editable: send your own wording with the `prompt` field
+  (`--prompt` on the command line, with one `--scene` and a `--phase`), and it replaces the written
+  prompt for that one regeneration. The old frame is put back if the new one fails. A frame you
+  uploaded is refused.
   On the command line this is `frames --scene s1 --phase middle --frame-engine gpt_minimax`
   after deleting that PNG. The frames after it are **not** redrawn, so a later frame can
   still refer to the old one: regenerate them too if they should follow it.
