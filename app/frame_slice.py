@@ -127,12 +127,13 @@ def _status(project_id: str, d: Path) -> dict:
             "narration": {p: _exists(h3.narration_path(d, sid, p)) for p in h3.narrated_halves(scene)},
             "sfx": _sfx_plans(d, scene),
         })
-    versions = {f"{sub}/{f.name}": f.stat().st_mtime_ns          # when each picture/clip/video last changed: the page puts it in
-                for sub, pattern in (("images", "*.png"), ("clips", "*.webm"), ("final", "*.mp4"))   # the file's URL, so a changed
-                for f in (d / sub).glob(pattern)}                 # file is fetched again and an unchanged one never is
+    stats = {f"{sub}/{f.name}": f.stat()                         # each picture/clip/video's last change (the page puts it in the
+             for sub, pattern in (("images", "*.png"), ("clips", "*.webm"), ("final", "*.mp4"))   # file's URL, so a changed file is
+             for f in (d / sub).glob(pattern)}                    # fetched again and an unchanged one never is) and its size
     return {
         "project_id": project_id,
-        "mtimes": versions,
+        "mtimes": {rel: st.st_mtime_ns for rel, st in stats.items()},
+        "file_bytes": {rel: st.st_size for rel, st in stats.items()},     # so the page can say what loading a scene's images costs
         "running": _running.get(project_id),
         "sheet": {"configured": "sheet" in data, "exists": _exists(h3.sheet_path(d)),
                   "cost_usd": image_cost.get(h3.sheet_path(d).name)},
@@ -711,7 +712,7 @@ def character_image(char_id: str) -> FileResponse:
     path = _character_library() / entry.image_path
     if not path.is_file():
         raise HTTPException(404, "image missing")
-    return FileResponse(path)
+    return FileResponse(path, headers={"Cache-Control": "private, max-age=86400"})   # library photos hardly ever change
 
 
 @router.get("/voices")
