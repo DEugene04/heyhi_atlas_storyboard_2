@@ -654,7 +654,7 @@ function stage2() {
             h("option", { value: "gpt" }, "GPT image (all frames)"),
             h("option", { value: "gpt_minimax", disabled: !state.caps.minimax_image }, state.caps.minimax_image ? "GPT + MiniMax H3 (middle/end frames)" : "GPT + MiniMax H3 (ComfyUI not reachable)"))),
         h("div", { class: "field" }, h("label", {}, "MiniMax frame size"),
-          h("select", { id: "fsMp" }, ...MINIMAX_SIZES.map(([mp, label]) => h("option", { value: mp }, label)))),
+          h("select", { id: "fsMp" }, ...MINIMAX_SIZES.map(([mp, label]) => h("option", { value: mp, selected: mp === 4 }, label)))),
         h("div", { class: "field" }, h("label", {}, "MiniMax steps (official 6)"), h("input", { id: "fsSteps", type: "number", min: 1, max: 100, value: 6 })),
         h("div", { class: "field" }, h("label", {}, "MiniMax CFG (official 1)"), h("input", { id: "fsCfg", type: "number", min: 0, max: 20, step: 0.1, value: 1 })),
         h("div", { class: "field" }, h("label", {}, "MiniMax seed"), h("input", { id: "fsSeed", type: "number", min: 0, value: 900 })),
@@ -733,7 +733,7 @@ function stage2() {
     }));
 }
 // MiniMax frame sizes at a 16:9 frame (the shape of each edit follows the frame before it)
-const MINIMAX_SIZES = [[1, "1 MP · 1312×736 (default)"], [4, "4 MP · 2848×1600"], [8, "8 MP · 3872×2176"], [16, "16 MP · 5632×3168"], [24, "24 MP · 6656×3744"]];
+const MINIMAX_SIZES = [[1, "1 MP · 1312×736"], [4, "4 MP · 2848×1600 (default)"], [8, "8 MP · 3872×2176"], [16, "16 MP · 5632×3168"], [24, "24 MP · 6656×3744"]];
 // read the MiniMax fields before run() redraws the page: a redraw puts every field back to its default
 const minimaxSettings = () => ({ minimax_megapixels: Number($("#fsMp").value), minimax_steps: Number($("#fsSteps").value),
   minimax_cfg: Number($("#fsCfg").value), minimax_seed: Number($("#fsSeed").value), minimax_enhance: $("#fsEnhance").checked });

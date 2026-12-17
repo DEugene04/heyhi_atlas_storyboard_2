@@ -568,7 +568,7 @@ class MinimaxFrames:
         print(f"Saved {target}")
 
 
-def make_minimax_frames(megapixels: float = 1, seed: int = 900, enhance: bool = True, steps: int | None = None,
+def make_minimax_frames(megapixels: float = 4, seed: int = 900, enhance: bool = True, steps: int | None = None,
                         cfg: float | None = None) -> MinimaxFrames:
     """steps / cfg left out: the model's official 6 steps at CFG 1.0 (h3_image_studio.config)."""
     sys.path.insert(0, str(ROOT))
@@ -1531,7 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frame-engine", choices=FRAME_ENGINES, default="gpt",
                         help="gpt: every frame on the OpenAI image API; gpt_minimax: start frames on OpenAI, "
                              "middle and end frames (edits) on MiniMax H3-Image in ComfyUI (H3_COMFY_URL)")
-    parser.add_argument("--minimax-megapixels", type=float, default=1, choices=(1, 4, 8, 16, 24),
+    parser.add_argument("--minimax-megapixels", type=float, default=4, choices=(1, 4, 8, 16, 24),
                         help="Size of a MiniMax frame, in megapixels, at the shape of the frame it edits")
     parser.add_argument("--minimax-steps", type=int, help="MiniMax sampling steps (default: the official 6)")
     parser.add_argument("--minimax-cfg", type=float, help="MiniMax CFG scale (default: the official 1.0)")

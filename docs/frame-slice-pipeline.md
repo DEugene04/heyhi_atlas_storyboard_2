@@ -279,7 +279,7 @@ be combined with a `sheet` or a `library`.
   - `gpt`: every frame on OpenAI `gpt-image-2`.
   - `gpt_minimax`: sheet and start frames on OpenAI; **middle and end** (the edits) on
     MiniMax H3-Image through ComfyUI. Needs `H3_COMFY_URL` reachable. `minimax_megapixels`
-    1/4/8/16/24 and `minimax_enhance` (MiniMax's prompt writer looks at the frame and
+    1/4/8/16/24 (default 4) and `minimax_enhance` (MiniMax's prompt writer looks at the frame and
     rewrites the edit prompt).
 - **Library characters.** Real photographs from the character library are copied into
   the project (`characters/`) on save and attached to the start frame of every shot
