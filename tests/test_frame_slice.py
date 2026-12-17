@@ -528,3 +528,20 @@ def test_edit_start_frame_puts_the_presenter_bubble_back_after_the_edit(tmp_path
     base = dict(image_model="m", image_size="s", image_quality="low", style_reference=None, execute=True, workers=1)
     h3.generate_frames(SimpleNamespace(**base, phase="start", prompt="Move the title.", edit_from=old), data, [scene], tmp_path, client=object())
     assert pasted == [("anchor_start.png", f"{scene['id']}_start.png")] and "do not touch it" in prompts[0]
+
+
+def test_files_are_revalidated_not_redownloaded_and_status_versions_every_file(client, tmp_path):
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    start = frame_slice.h3.frame_path(tmp_path / pid, sid, "start")
+    start.parent.mkdir(parents=True, exist_ok=True)
+    start.write_bytes(_png())
+    rel = f"images/{start.name}"
+    v1 = client.get(f"/frame-slice/projects/{pid}").json()["status"]["mtimes"][rel]
+    first = client.get(f"/frame-slice/files/{pid}/{rel}")
+    assert first.status_code == 200 and first.headers["cache-control"] == "no-cache" and first.headers["etag"]
+    again = client.get(f"/frame-slice/files/{pid}/{rel}", headers={"If-None-Match": first.headers["etag"]})
+    assert again.status_code == 304 and not again.content               # unchanged: no image bytes sent
+    import os, time
+    os.utime(start, ns=(time.time_ns() + 10**9, time.time_ns() + 10**9))
+    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["mtimes"][rel] != v1   # changed: a new URL

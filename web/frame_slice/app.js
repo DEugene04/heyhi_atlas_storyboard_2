@@ -15,7 +15,7 @@ const FIELDS = [["title", "Title (review label only)", 1], ["start", "Start fram
   ["end", "End frame", 3], ["motion_a", "Motion: start → middle", 2], ["motion_b", "Motion: middle → end", 2]];
 
 const state = { frameEdits: {}, runSpent: 0, aiSpent: [], frameDrafts: {}, id: null, manifest: null, status: null, caps: null, defaults: null,
-  draft: null, draftFor: null, step: 1, working: false, bust: Date.now(), log: "",
+  draft: null, draftFor: null, step: 1, working: false, log: "",
   ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated",
     file: null, text: "", focus: "", outline: null } };
 
@@ -89,7 +89,10 @@ async function run(title, text, fn) {
   catch (e) { notice(`${title} failed${e.status ? ` (${e.status})` : ""}:\n${e.message}`, true); }
   finally { state.working = false; $("#busy").classList.add("hidden"); await refresh(); }
 }
-const media = rel => `/frame-slice/files/${state.id}/${rel}?t=${state.bust}`;
+// A file's URL carries the time it last changed (from the project status), so the browser keeps what it already has
+// across reloads and fetches only the frames and clips that really changed. (A fresh ?t=Date.now() on every load
+// made it download every image again.)
+const media = rel => `/frame-slice/files/${state.id}/${rel}?v=${state.status?.mtimes?.[rel] ?? 0}`;
 
 // Live progress while a long stage blocks the request: poll the project status
 // (it is derived from the files on disk) and show done/total with a time estimate.
@@ -135,7 +138,7 @@ function restoreBrief(m) {
     language: m.language || "English", format: m.format || "narrated" });
 }
 function setProject(id) {
-  state.id = id; state.manifest = state.status = null; state.log = ""; state.bust = Date.now();
+  state.id = id; state.manifest = state.status = null; state.log = "";
   state.draftFor = null;                      // the draft now comes from this project
   try { id ? localStorage.setItem("atlas_frame_slice", id) : localStorage.removeItem("atlas_frame_slice"); } catch { /* blocked */ }
   if (id) refresh().then(() => go(2)); else renderAll();
@@ -601,7 +604,7 @@ function stage2() {
       const stop = execute ? await trackProgress("frames", "frames ready") : () => {};
       try {
       const out = await post(`/projects/${state.id}/frames`, { execute, ...form });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
       } finally { stop(); }
     });
   };
@@ -613,12 +616,12 @@ function stage2() {
     if (execute && !await confirmAction(replace ? "Replace the style sheet with a new one?\nThis is one paid image call." : "Generate the style sheet with the OpenAI image API?\nThis is one paid image call.", "Generate")) return;
     return run(execute ? "Generating style sheet" : "Planning style sheet", "One image call…", async () => {
       const out = await post(`/projects/${state.id}/sheet`, { execute, replace, image_quality });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
     });
   };
   const sheetPanel = !sh.configured ? null : h("div", { class: "panel" }, h("h3", {}, "Style sheet"),
     h("p", { class: "muted" }, "One reference page with the palette, characters and props. Review it: every scene's start frame is generated from it, so fix the sheet before generating frames."),
-    sh.exists ? h("a", { href: media("images/style_sheet.png"), target: "_blank" }, h("img", { src: media("images/style_sheet.png"), alt: "style sheet", style: "width:100%;border-radius:12px;border:1px solid var(--line)" }))
+    sh.exists ? h("a", { href: media("images/style_sheet.png"), target: "_blank" }, h("img", { src: media("images/style_sheet.png"), alt: "style sheet", loading: "lazy", decoding: "async", style: "width:100%;border-radius:12px;border:1px solid var(--line)" }))
       : h("div", { class: "empty-state" }, "Not generated yet"),
     h("div", { class: "approval-bar" },
       h("div", { class: "field", style: "max-width:160px" }, h("label", {}, "Quality"),
@@ -665,7 +668,7 @@ function stage2() {
       return h("div", { class: "panel" },
         h("h3", {}, `${sc.id} — ${sc.title || ""}`),
         h("div", { class: "frames3", style: `grid-template-columns:repeat(${phases.length},1fr)` }, ...phases.map(p => h("figure", {},
-          st.frames[p] ? h("a", { href: media(`images/${sc.id}_${p}.png`), target: "_blank" }, h("img", { src: media(`images/${sc.id}_${p}.png`), alt: `${sc.id} ${p}` }))
+          st.frames[p] ? h("a", { href: media(`images/${sc.id}_${p}.png`), target: "_blank" }, h("img", { src: media(`images/${sc.id}_${p}.png`), alt: `${sc.id} ${p}`, loading: "lazy", decoding: "async" }))
             : h("div", { class: "missing" }, st.upload.includes(p) ? "Waiting for your upload" : "Not generated"),
           h("figcaption", { class: "fig-cap" }, h("span", {}, PHASE_LABEL[p], st.upload.includes(p) ? " · yours" : ""),
             !st.upload.includes(p) && h("button", { class: "button small", disabled: state.working || !state.caps.image_api_key || (p !== "start" && !state.caps.minimax_image),
@@ -678,6 +681,7 @@ function stage2() {
             h("label", { class: `button small${state.working ? " disabled" : ""}` }, st.frames[p] ? "Replace" : "Upload",
               h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", style: "display:none", disabled: state.working,
                 onchange: e => e.target.files[0] && uploadFrame(sc.id, p, e.target.files[0]) })))))),
+        h("div", { class: "actions" }, sceneRenderButton(sc, st)),
         // what each generated frame is told, editable: the start frame's GPT prompt, and for a middle/end frame the
         // prompt MiniMax is really given (written by its prompt writer from the frame before; empty until then)
         ...phases.filter(p => !st.upload.includes(p)).map(p => {
@@ -732,7 +736,7 @@ function regenerateFrame(sid, phase, exists) {
     + (exists ? "The current frame is replaced (kept if this fails). " : "") + "The frames after it and any rendered clips are not touched, so render again if they should follow.", "Regenerate")
     .then(ok => ok && run("Regenerating frame", `${sid} ${phase}…`, async () => {
       const out = await post(`/projects/${state.id}/frames/${sid}/${phase}/regenerate`, body);
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
     }));
 }
 // Edit image (start frame): GPT gets the current start frame as its reference and only the change you wrote
@@ -748,7 +752,7 @@ function editFrame(sid) {
     + "The frames after it and any rendered clips are not touched, so render again if they should follow. This is one paid image call.", "Edit")
     .then(ok => ok && run("Editing frame", `${sid} start…`, async () => {
       const out = await post(`/projects/${state.id}/frames/${sid}/start/edit`, { instruction, image_quality: quality });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
     }));
 }
 function writePrompt(sid, phase) {
@@ -762,12 +766,32 @@ function uploadFrame(sid, phase, file) {
     const fd = new FormData();
     fd.append("file", file);
     const out = await api(`/projects/${state.id}/frames/${sid}/${phase}`, { method: "POST", body: fd });
-    state.bust = Date.now();
+   
     notice(`Saved ${out.saved} (${out.size[0]}x${out.size[1]}).`);
   });
 }
 
 // ------------------------------------------------------------------ step 3: render
+// The render settings live in state, so a scene can be rendered from the Frames step with the same resolution, steps and seed
+const renderCfg = () => state.renderCfg ??= { resolution: state.defaults.script_defaults.resolution, steps: state.defaults.script_defaults.steps, seed: 900 };
+// Render one scene only (both its clips); clips it already has are replaced, because you are reworking it
+function renderScene(sid) {
+  const st = state.status.scenes.find(x => x.id === sid), have = Object.values(st.clips).filter(Boolean).length, cfg = { ...renderCfg() };
+  return confirmAction(`Render ${sid} with MiniMax H3 on the GPU box?\n${have ? `Its ${have} existing clip(s) are replaced; the voice, narration and sound effects made from them must be made again. ` : ""}Other scenes are not touched. This takes minutes per clip.`, "Render")
+    .then(ok => ok && run("Rendering " + sid, "This is the slow step: minutes per clip.", async () => {
+      const stop = await trackProgress("clips", "clips rendered");
+      try {
+        const out = await post(`/projects/${state.id}/render`, { execute: true, scene: [sid], replace: have > 0, ...cfg });
+        state.log = out.log;
+      } finally { stop(); }
+    }));
+}
+const sceneRenderButton = (sc, st) => {
+  const framesReady = Object.values(st.frames).every(Boolean);
+  return h("button", { class: "button primary", disabled: state.working || !framesReady || !state.caps.gpu_render,
+    title: !framesReady ? "This scene needs all its frames first" : !state.caps.gpu_render ? "No reachable MiniMax server" : "Render only this scene's clips",
+    onclick: () => renderScene(sc.id) }, Object.values(st.clips).some(Boolean) ? "Re-render this scene" : "Render this scene");
+};
 function stage3() {
   const root = $("#stage3");
   if (!state.id || !state.manifest) { swap(root, head(3, "Render", ""), needProject()); return; }
@@ -781,7 +805,7 @@ function stage3() {
       const stop = execute ? await trackProgress("clips", "clips rendered") : () => {};
       try {
       const out = await post(`/projects/${state.id}/render`, { execute, ...form });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
       } finally { stop(); }
     });
   };
@@ -796,9 +820,9 @@ function stage3() {
         h("div", { class: "field" }, h("label", {}, "Seconds per clip"), h("input", { type: "number", value: clipSeconds(state.manifest), disabled: true,
           title: "Set in step 1 (Seconds per clip). Clips already rendered keep their length until you replace them." })),
         h("div", { class: "field" }, h("label", {}, "Resolution"),
-          h("select", { id: "rRes" }, ...["480P", "768P"].map(r => h("option", { value: r, selected: r === state.defaults.script_defaults.resolution }, r)))),
-        h("div", { class: "field" }, h("label", {}, "Sampling steps"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, value: state.defaults.script_defaults.steps })),
-        h("div", { class: "field" }, h("label", {}, "Seed"), h("input", { id: "rSeed", type: "number", value: 900 })),
+          h("select", { id: "rRes", onchange: e => { renderCfg().resolution = e.target.value; } }, ...["480P", "768P"].map(r => h("option", { value: r, selected: r === renderCfg().resolution }, r)))),
+        h("div", { class: "field" }, h("label", {}, "Sampling steps"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, value: renderCfg().steps, onchange: e => { renderCfg().steps = Number(e.target.value); } })),
+        h("div", { class: "field" }, h("label", {}, "Seed"), h("input", { id: "rSeed", type: "number", value: renderCfg().seed, onchange: e => { renderCfg().seed = Number(e.target.value); } })),
         h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "rReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
           "Replace existing clips of the selected scenes (use this to re-render after changing a prompt; applies only when you render, not on preview)"))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Preview prints the exact GPU commands. Rendering spends GPU time, not credits."),
@@ -806,6 +830,7 @@ function stage3() {
           h("button", { class: "button secondary", disabled: state.working || !ready, onclick: () => doRender(false) }, "Preview commands"),
           h("button", { class: "button primary", disabled: state.working || !ready || !state.caps.gpu_render, onclick: () => doRender(true) }, "Render on GPU"))), logBox()),
     ...state.manifest.scenes.map((sc, i) => h("div", { class: "panel" }, h("h3", {}, sc.id),
+      h("div", { class: "actions" }, sceneRenderButton(sc, state.status.scenes[i])),
       h("div", { class: "clips2" }, ...Object.keys(state.status.scenes[i].clips).map(p => state.status.scenes[i].clips[p]
         ? h("video", { controls: true, preload: "metadata", src: media(`clips/${sc.id}_${p}.webm`) })
         : h("div", { class: "missing frames3", style: "display:block" }, h("div", { class: "missing" }, `Clip ${p.toUpperCase()} not rendered`)))))));
@@ -832,7 +857,7 @@ function stage4() {
     if ($("#aMusic").files[0]) fd.append("music", $("#aMusic").files[0]);
     return run(execute ? "Assembling" : "Planning assembly", "Trimming and joining clips with ffmpeg…", async () => {
       const out = await api(`/projects/${state.id}/assemble`, { method: "POST", body: fd });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
     });
   };
   const s = state.status;
@@ -840,7 +865,7 @@ function stage4() {
     if (execute && !await confirmAction(`Convert ${s.voices_total - s.voices_done} speaking clip(s) into their characters' voices with ElevenLabs?\nThis spends credits. Clips that already have a voice are kept.`, "Convert")) return;
     return run(execute ? "Converting voices" : "Planning voices", "H3's audio is converted clip by clip…", async () => {
       const out = await post(`/projects/${state.id}/voice`, { execute });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
     });
   };
   const doNarrate = async execute => {
@@ -850,7 +875,7 @@ function stage4() {
       : `Narrate ${s.narration_total - s.narration_done} line(s) with ElevenLabs?\nThis spends credits. Lines that already have narration are kept.`, "Narrate")) return;
     return run(execute ? "Generating narration" : "Planning narration", "One take per narrated half-scene…", async () => {
       const out = await post(`/projects/${state.id}/narrate`, { execute, replace: redo });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
     });
   };
   const doSfx = async execute => {
@@ -861,7 +886,7 @@ function stage4() {
       : `Decide and make sound effects for ${s.sfx_total} clip(s)?\n${unwatched} not watched yet: the OpenAI vision model looks at each (a few cents each), then the sounds are made on this machine's GPU (free). Clips already watched keep their decision.`, "Make effects")) return;
     return run(execute ? "Watching the clips and making sound effects" : "Planning sound effects", "One look per clip, then the sounds…", async () => {
       const out = await post(`/projects/${state.id}/sfx`, { execute, replace: redo });
-      state.log = out.log; state.bust = Date.now();
+      state.log = out.log;
     });
   };
   const planText = p => p === null ? "not watched yet" : !p.ambience && !p.effects.length ? "silent"
@@ -919,7 +944,7 @@ function stage4() {
           h("button", { class: "button secondary", disabled: state.working, onclick: () => doAssemble(false) }, "Preview command"),
           h("button", { class: "button primary", disabled: state.working || s.clips_done < s.scenes.length || !state.caps.ffmpeg, onclick: () => doAssemble(true) }, "Assemble video"))), logBox()),
     s.final && h("div", { class: "panel" }, h("h3", {}, "Final video"),
-      h("video", { class: "player", controls: true, src: media("final/video.mp4") }),
+      h("video", { class: "player", controls: true, preload: "metadata", src: media("final/video.mp4") }),
       h("p", {}, h("a", { href: media("final/video.mp4"), download: "frame_slice.mp4" }, "Download"))));
 }
 
