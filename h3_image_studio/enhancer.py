@@ -32,18 +32,19 @@ def _detailed(mode: str, style: str) -> bool:
 
 
 def task_template(mode: str, style: str) -> str:
-    """The task prompt of a mode. The text-to-image templates carry a {subject_rules} marker, filled from
-    subject_tags.txt (every character / object defined once as <Subject N>, then referred to only by its tag);
-    edit already has its own <Subject N> convention and swap is the LoRA's short format, so they have none."""
+    """The task prompt of a mode, with the tag rules filled in at its {tag_rules} marker: every character, object and
+    background is defined once as <Subject N> / <Object N> / <Background N> and afterwards referred to only by its tag.
+    Text to image gets the generation rules (tag_rules.txt), edit gets the matching addendum to its own <Subject N>
+    convention (edit_tag_kinds.txt). Swap is the LoRA's short training format and has no tags."""
     if mode == SWAP:
         return _read("swap_task.txt")
     if _detailed(mode, style):
-        template = _read("t2i_detailed_task.txt")
+        template, rules = _read("t2i_detailed_task.txt"), "tag_rules.txt"
     elif mode == TEXT_TO_IMAGE:
-        template = _read("t2i_task.txt")
+        template, rules = _read("t2i_task.txt"), "tag_rules.txt"
     else:
-        return _read("edit_task.txt")
-    return template.replace("{subject_rules}", _read("subject_tags.txt").strip())
+        template, rules = _read("edit_task.txt"), "edit_tag_kinds.txt"
+    return template.replace("{tag_rules}", _read(rules).strip())
 
 
 def system_prompt(mode: str, style: str) -> str:

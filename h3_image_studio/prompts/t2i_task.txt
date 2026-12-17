@@ -208,7 +208,7 @@ technical assets; layout-rich pages or boards for design communication; believab
 environment, lighting, lens, and depth for photographs. Replace abstract mood and
 generic adjectives with specific visible cues.
 
-{subject_rules}
+{tag_rules}
 
 Final self-check: every input requirement is visible; every major slot has real
 content; required text/formulas/values are exact; labels attach to correct

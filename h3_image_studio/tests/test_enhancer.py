@@ -58,23 +58,34 @@ def test_unusable_answer_is_empty():
     assert e.read_answer("<think>never finished", e.EDIT, e.OFFICIAL) == ("", "")
 
 
-def test_text_to_image_templates_carry_the_subject_tag_rules():
-    rule = "Subject tags (mandatory"
+def test_text_to_image_templates_carry_the_tag_rules():
     for style in e.STYLES:
         template = e.task_template(e.TEXT_TO_IMAGE, style)
-        assert rule in template and "{subject_rules}" not in template
-        assert "never name an entity again" in template and "{input text}" in template
-    assert "[Subjects]" in e.task_template(e.TEXT_TO_IMAGE, e.DETAILED)
+        assert "Tags (mandatory" in template and "{tag_rules}" not in template and "{input text}" in template
+        for tag in ("<Subject N>", "<Object N>", "<Background N>"):
+            assert tag in template
+        assert "never name an entity again" in template
+    assert "[Tags]" in e.task_template(e.TEXT_TO_IMAGE, e.DETAILED)
 
 
-def test_edit_and_swap_templates_do_not_get_the_text_to_image_rules():
-    assert "Subject tags (mandatory" not in e.task_template(e.EDIT, e.OFFICIAL)
-    assert "Subject tags (mandatory" not in e.task_template(e.SWAP, e.OFFICIAL)
+def test_edit_template_gets_the_three_tag_kinds_and_swap_stays_as_trained():
+    template = e.task_template(e.EDIT, e.OFFICIAL)
+    assert "Tag kinds (mandatory" in template and "{tag_rules}" not in template and "{input text}" in template
+    for tag in ("<Subject N>", "<Object N>", "<Background N>"):
+        assert tag in template
+    assert template.index("## Output contract") < template.index("Tag kinds (mandatory") < template.index("User input:")
+    assert "Tag" not in e.task_template(e.SWAP, e.OFFICIAL)
+
+
+def test_every_template_marker_is_filled():
+    for mode in e.MODES:
+        for style in e.STYLES:
+            assert "{tag_rules}" not in e.task_template(mode, style)
 
 
 def test_detailed_answer_with_subject_tags_is_kept_whole():
-    raw = ("A bright office photograph in landscape format.\n[Subjects]\nThe man at the desk is <Subject 1>. "
-           "The closed laptop in front of him is <Subject 2>.\n[Action]\n<Subject 1> opens <Subject 2>.\n"
+    raw = ("A bright office photograph in landscape format.\n[Tags]\nThe man at the desk is <Subject 1>. "
+           "The closed laptop in front of him is <Object 1>.\n[Action]\n<Subject 1> opens <Object 1>.\n"
            "ASPECT_RATIO: 3:2")
     caption, ratio = e.read_answer(raw, e.TEXT_TO_IMAGE, e.DETAILED)
-    assert ratio == "3:2" and "<Subject 1> opens <Subject 2>." in caption
+    assert ratio == "3:2" and "<Subject 1> opens <Object 1>." in caption
