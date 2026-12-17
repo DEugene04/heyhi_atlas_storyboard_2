@@ -515,6 +515,8 @@ def edit_prompt(data: dict, scene: dict, instruction: str) -> str:
     art = look["art_rules_no_presenter"] if pasted_presenter(data, scene) else look["art_rules"]
     keep = (" Every person keeps exactly the face, skin, hair, build and clothes they have in Image 1."
             if people and not pasted_presenter(data, scene) else "")
+    if pasted_presenter(data, scene):
+        keep += " The round presenter bubble in the bottom-right corner stays exactly as it is: do not touch it."
     return ("Image 1 is the approved frame and the edit target. Change ONLY what is asked below; everything else stays "
             f"exactly as in Image 1: the same composition, characters, background and style.{keep}{look['edit_keep']} "
             f"Style: {data['style'].strip()}\nRequested change: {instruction.strip()}\n{art}")
@@ -670,6 +672,8 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
         written = getattr(args, "prompt", None)       # your own wording for the one frame --phase names
         if getattr(args, "edit_from", None):          # change the picture you have instead of drawing a new one
             call_image_api(client, args, edit_prompt(data, scene, written), [args.edit_from], target, out)
+            if pasted_presenter(data, scene):         # the bubble is code's, not the model's: put the first slide's back
+                paste_presenter_bubble(frame_path(out, anchor_scene(data)["id"], "start"), target)
             continue
         if minimax is not None and phase in MINIMAX_PHASES:
             source = frame_path(out, sid, "start" if phase == "middle" else "middle")
