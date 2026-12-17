@@ -510,3 +510,21 @@ def test_frames_stage_edits_the_attached_picture_with_only_the_change(tmp_path, 
     assert calls[0][1] == [old] and "Requested change: Make the jacket blue." in calls[0][0] and "Image 1" in calls[0][0]
     with pytest.raises(ValueError, match="edits one start frame"):
         h3.generate_frames(SimpleNamespace(**{**base, "phase": "middle"}, prompt="x", edit_from=old), data, [scene], tmp_path, client=object())
+
+
+def test_edit_start_frame_puts_the_presenter_bubble_back_after_the_edit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from bench import h3_three_frame_pipeline as h3
+    data = h3.load_manifest(frame_slice.EXAMPLE_MANIFEST)
+    data = {**data, "look": "slides", "library": {"Ava": "x"}, "scenes": [{**data["scenes"][0], "id": "anchor"}, *data["scenes"][1:]]}
+    scene = data["scenes"][1]
+    old = tmp_path / "old.png"
+    old.write_bytes(b"old")
+    h3.frame_path(tmp_path, "anchor", "start").parent.mkdir(parents=True, exist_ok=True)
+    h3.frame_path(tmp_path, "anchor", "start").write_bytes(b"anchor")
+    prompts, pasted = [], []
+    monkeypatch.setattr(h3, "call_image_api", lambda client, args, prompt, refs, target, out: prompts.append(prompt))
+    monkeypatch.setattr(h3, "paste_presenter_bubble", lambda src, target: pasted.append((src.name, target.name)))
+    base = dict(image_model="m", image_size="s", image_quality="low", style_reference=None, execute=True, workers=1)
+    h3.generate_frames(SimpleNamespace(**base, phase="start", prompt="Move the title.", edit_from=old), data, [scene], tmp_path, client=object())
+    assert pasted == [("anchor_start.png", f"{scene['id']}_start.png")] and "do not touch it" in prompts[0]
