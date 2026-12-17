@@ -1,6 +1,6 @@
 """Generate reviewable start/middle/end art, then render two H3 FL2VA clips per scene.
 
-See docs/h3-three-frame-pipeline.md. No paid API or GPU call happens without --execute.
+See docs/frame-slice-pipeline.md. No paid API or GPU call happens without --execute.
 """
 
 from __future__ import annotations

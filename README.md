@@ -6,9 +6,20 @@ Feed it a `.txt` and a config; it writes a script, generates characters'
 backgrounds and reference frames, produces video clips, replaces the voices with
 consistent ones, adds music and subtitles, and renders an MP4.
 
-**Stack:** FastAPI · Gemini 2.5 Flash (script) · Gemini 2.5 Flash Image (assets) ·
-Veo 3.1 Fast/Lite (video) · ElevenLabs speech-to-speech (voice, default) or Azure
-TTS · Google Lyria 3 Clip (music) · ffmpeg (render)
+**Studio stack:** FastAPI · Gemini 2.5 Flash (script) · OpenAI gpt-image-2 (assets) ·
+MiniMax H3 on the company GPU (video, default) or Veo 3.1 Fast/Lite · ElevenLabs
+speech-to-speech (voice, default) or Azure TTS · Google Lyria 3 Clip (music) · ffmpeg
+(render)
+
+## The three pipelines
+
+One FastAPI app serves three separate workflows. `GET /` lets you pick.
+
+| Pipeline | URL | Input | Start with |
+|---|---|---|---|
+| **Studio** (default, the first one) | `/studio/`, API `/pipeline/*` | a `.txt` plus a config; an LLM director writes a blueprint | **[docs/studio-pipeline.md](docs/studio-pipeline.md)** |
+| **PDF review** (presentation) | `/pdf-review/` | a PDF deck, reviewed slide by slide | [docs/pdf-review-pipeline.md](docs/pdf-review-pipeline.md) |
+| **Frame slice** | `/frame-slice/` | a storyboard of start, middle and end frames, or a brief or document an LLM turns into one | [docs/frame-slice-pipeline.md](docs/frame-slice-pipeline.md) |
 
 ---
 
@@ -16,10 +27,11 @@ TTS · Google Lyria 3 Clip (music) · ffmpeg (render)
 
 | | |
 |---|---|
-| **[Architecture](docs/architecture.md)** | How the eight layers fit together, module map, where every external call happens. **Start here.** |
+| **[Studio pipeline](docs/studio-pipeline.md)** | One-page handover for the default pipeline: flow, code map, choices that surprise, known gaps. |
+| **[Architecture](docs/architecture.md)** | How the studio's eight layers fit together, module map, where every external call happens. **Start here.** |
 | **[blueprint.json schema](docs/blueprint-schema.md)** | Schema v3 field reference, the `reference_from` routing grammar, and how `blueprint_type` / `style_type` change generation. |
 | **[Setup and running](docs/setup-and-run.md)** | Dependencies, environment, asset libraries, an end-to-end walkthrough, troubleshooting. |
-| **[MiniMax three-frame storyboard](docs/h3-three-frame-pipeline.md)** | Generate and review start/middle/end frames, render two FL2VA clips per scene, then assemble a video. |
+| **[Frame slice pipeline](docs/frame-slice-pipeline.md)** | Generate and review start/middle/end frames, render two FL2VA clips per scene, then assemble a video. |
 | **[Extension points](docs/extending.md)** | Adding a blueprint type, a style type, a provider; changing the character pipeline. |
 | **[Open questions](docs/open-questions.md)** | 28 numbered items — every bug, limitation and deliberate trade-off, each with an outcome and the reason for it. Nothing is currently undecided. **Read before changing anything**, and add to it rather than fixing something quietly. |
 | **[Deployment](docs/deployment.md)** | What has to change before real users can rely on this: persistence, long-running jobs, auth. Plus the prep for the IT conversation. |
@@ -54,23 +66,30 @@ in a conda environment) documented in
 
 ### PDF review prototype
 
-Open `http://localhost:8000/pdf-review/` for the review-first PDF workflow. It
+Open `http://localhost:8000/pdf-review/` for the PDF-to-video workflow. It
 accepts a public or presigned S3/CloudFront URL (and a local PDF during
 development), renders and extracts the slides, then guides a reviewer through:
 
-1. source-slide selection;
-2. a free local draft or one explicit OpenAI script call;
-3. scene timing and presenter direction;
-4. one OpenAI call to shortlist the best visual slides, followed by human approval;
-5. manual or OpenAI-suggested crop coordinates with locally rendered previews;
-6. a locked Seedance 2.0 / 480p preflight manifest.
+1. source import and slide selection;
+2. an OpenAI script draft, one section (and so one scene) per slide, with
+   per-section regeneration;
+3. scene timing, derived from each narration;
+4. the slide figure to show per scene, read from the PDF's own coordinates
+   (OpenAI only chooses between several candidates);
+5. an AI presenter (gpt-image-2), a generated or library background, a start
+   frame built from them with a green panel, and one ElevenLabs voice;
+6. a preflight review, then one MiniMax H3 clip per scene on the company GPU
+   (slide composited onto the green panel, voice converted and trimmed);
+7. optional Lyria background music, then a local ffmpeg render of `final.mp4`
+   with transitions and subtitles.
 
-The prototype cannot submit a video-generation task. Its final button is
-intentionally disabled, so using the UI cannot spend Kie video credits.
+Every paid step (OpenAI, GPU, ElevenLabs, Lyria) runs only when the reviewer
+clicks its button. Projects are stored under `_storage/pdf_review/` and can be
+reopened after a restart. Details: [docs/pdf-review-pipeline.md](docs/pdf-review-pipeline.md).
 
-Set `OPENAI_API_KEY` in `.env` for script synthesis, visual-slide selection,
-and crop analysis. The default model is `gpt-5.4-mini`; override it with
-`OPENAI_PDF_MODEL` if needed.
+Set `OPENAI_API_KEY` in `.env` for the script, crop choice and image
+generation. The default model is `gpt-5.4-mini`; override it with
+`OPENAI_PDF_MODEL` if needed. Video generation needs `MINIMAX_H3_URL`.
 
 Full walkthrough with curl: [setup-and-run.md](docs/setup-and-run.md#5-running-it).
 
