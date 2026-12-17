@@ -272,7 +272,7 @@ class SheetIn(BaseModel):
 
 class MinimaxSettings(BaseModel):
     """How a middle/end frame is drawn on MiniMax H3-Image. The defaults are the model's official recipe at 1 MP."""
-    minimax_megapixels: Literal[1, 4, 8, 16, 24] = 1
+    minimax_megapixels: Literal[1, 4, 8, 16, 24] = 4
     minimax_steps: int = Field(default=h3_image_config.DEFAULT_STEPS, ge=1, le=100)
     minimax_cfg: float = Field(default=h3_image_config.DEFAULT_CFG, ge=0, le=20)
     minimax_seed: int = Field(default=900, ge=0, lt=2 ** 32)
