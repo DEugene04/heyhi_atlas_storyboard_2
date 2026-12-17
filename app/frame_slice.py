@@ -41,8 +41,8 @@ from pathlib import Path
 from typing import Literal
 
 import requests
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from app.clients import sfx_stable_audio_client
@@ -127,8 +127,12 @@ def _status(project_id: str, d: Path) -> dict:
             "narration": {p: _exists(h3.narration_path(d, sid, p)) for p in h3.narrated_halves(scene)},
             "sfx": _sfx_plans(d, scene),
         })
+    versions = {f"{sub}/{f.name}": f.stat().st_mtime_ns          # when each picture/clip/video last changed: the page puts it in
+                for sub, pattern in (("images", "*.png"), ("clips", "*.webm"), ("final", "*.mp4"))   # the file's URL, so a changed
+                for f in (d / sub).glob(pattern)}                 # file is fetched again and an unchanged one never is
     return {
         "project_id": project_id,
+        "mtimes": versions,
         "running": _running.get(project_id),
         "sheet": {"configured": "sheet" in data, "exists": _exists(h3.sheet_path(d)),
                   "cost_usd": image_cost.get(h3.sheet_path(d).name)},
@@ -839,7 +843,7 @@ def run_assemble(
 
 
 @router.get("/files/{project_id}/{relative_path:path}")
-def project_file(project_id: str, relative_path: str) -> FileResponse:
+def project_file(project_id: str, relative_path: str, request: Request) -> Response:
     d = _project_dir(project_id)
     target = (d / relative_path).resolve()
     try:
@@ -850,4 +854,11 @@ def project_file(project_id: str, relative_path: str) -> FileResponse:
         raise HTTPException(404, "file type not served")
     if not target.is_file():
         raise HTTPException(404, "file not found")
-    return FileResponse(target)
+    # no-cache = the browser may keep the file but asks first (If-None-Match), and an unchanged file answers 304 with
+    # no body. Frames, clips and the final video change under the same name, so a plain max-age would show stale ones.
+    stat = target.stat()
+    etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+    headers = {"Cache-Control": "no-cache", "ETag": etag}
+    if etag in {t.strip() for t in request.headers.get("if-none-match", "").split(",")}:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(target, headers=headers)
