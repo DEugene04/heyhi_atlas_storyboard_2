@@ -27,7 +27,8 @@ class FakeOpenAI:
 
     def _create(self, **kw):
         self.calls.append({**kw, "messages": list(kw["messages"])})   # snapshot: the caller keeps appending
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.replies.pop(0)))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.replies.pop(0)))],
+                               usage=SimpleNamespace(prompt_tokens=1000, completion_tokens=200))
 
 
 @pytest.fixture
@@ -535,3 +536,20 @@ def test_lines_are_held_to_the_shorter_budget_of_a_shorter_clip(api):
     # the same nine words are fine in the default 5 s clip
     use({"shots": [{"id": "scene1_shot1", "first": nine, "second": "Starting early gives your money much more time to grow."}]})
     assert c.post("/frame-slice/ai/lines", json={**body, "clip_seconds": 5}).status_code == 200
+
+
+def test_every_ai_stage_reports_what_it_cost_retries_included(api):
+    c, use = api
+    use(_chapters(1, 2), _chapters(2, 2))             # first answer is unusable, so the second call is paid too
+    body = {**BRIEF, "scenes": 2, "shots_per_scene": 2}
+    out = c.post("/frame-slice/ai/script", json=body).json()
+    assert out["usage"] == {"stage": "script", "model": ai.MODEL, "calls": 2, "input_tokens": 2000,
+                            "output_tokens": 400, "cost_usd": 0.022}
+
+
+def test_unpriced_model_still_reports_tokens(api, monkeypatch):
+    c, use = api
+    monkeypatch.setattr(ai, "MODEL", "some-new-model")
+    use(_chapters(2, 2))
+    usage = c.post("/frame-slice/ai/script", json={**BRIEF, "scenes": 2, "shots_per_scene": 2}).json()["usage"]
+    assert usage["cost_usd"] is None and usage["input_tokens"] == 1000

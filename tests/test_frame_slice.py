@@ -426,3 +426,15 @@ def test_frames_stage_uses_your_prompt_for_the_one_frame_it_names(tmp_path):
     assert calls == ["My own edit."] and not h3.frame_path(tmp_path, scene["id"], "end").exists()
     with pytest.raises(ValueError, match="one --scene and a --phase"):
         h3.generate_frames(SimpleNamespace(**base, phase=None, prompt="x"), data, [scene], tmp_path, client=object())
+
+
+def test_ai_usage_is_priced_by_the_server_and_shown_in_the_project_status(client):
+    pid = _create(client)
+    assert client.get(f"/frame-slice/projects/{pid}").json()["status"]["ai_cost_usd"] == 0
+    r = client.post(f"/frame-slice/projects/{pid}/ai-usage", json={"usage": [
+        {"stage": "script", "model": "gpt-5.5", "input_tokens": 1000, "output_tokens": 200, "cost_usd": 0},
+        {"stage": "lines", "model": "gpt-5.5", "input_tokens": 2000, "output_tokens": 0}]})
+    st = r.json()["status"]
+    assert st["ai_cost_by_stage"] == {"script": 0.011, "lines": 0.01} and st["ai_cost_usd"] == 0.021
+    bad = {"stage": "nope", "model": "gpt-5.5", "input_tokens": 1, "output_tokens": 1}
+    assert client.post(f"/frame-slice/projects/{pid}/ai-usage", json={"usage": [bad]}).status_code == 422

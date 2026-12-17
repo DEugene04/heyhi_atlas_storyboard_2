@@ -139,25 +139,25 @@ def _outline_schema() -> dict:
                    left_out=ai._arr(ai._STR))
 
 
-def _digest(label: str, text: str, focus: str) -> str:
+def _digest(label: str, text: str, focus: str, spend: ai.Spend) -> str:
     user = (f"Focus: {focus}\n\n" if focus else "") + f"Section ({label}):\n{text}"
 
     def check(data: dict) -> dict:
         if not data.get("digest", "").strip():
             raise ValueError("the digest is empty")
         return data
-    return ai._generate(DIGEST_SYSTEM, user, "digest", ai._obj(digest=ai._STR), check)["digest"].strip()
+    return ai._generate(DIGEST_SYSTEM, user, "digest", ai._obj(digest=ai._STR), check, spend=spend)["digest"].strip()
 
 
 def plan_outline(blocks: list[tuple[str, str]], *, focus: str, scenes: int, shots_per_scene: int,
-                 clip_seconds: int, language: str, audience: str) -> dict:
+                 clip_seconds: int, language: str, audience: str, spend: ai.Spend) -> dict:
     full = "\n\n".join(f"[{lbl}]\n{t}" for lbl, t in blocks)
     seconds = 2 * clip_seconds * shots_per_scene
     condensed = len(full) > DIRECT_CHARS
     if condensed:
         sections = _sections(blocks)
         with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
-            digests = list(pool.map(lambda s: _digest(s[0], s[1], focus), sections))
+            digests = list(pool.map(lambda s: _digest(s[0], s[1], focus, spend), sections))
         material = ("The document was too long to read at once: these are digests of its sections, in order.\n\n"
                     + "\n\n".join(f"Section ({lbl}):\n{d}" for (lbl, _), d in zip(sections, digests)))
     else:
@@ -198,7 +198,7 @@ def plan_outline(blocks: list[tuple[str, str]], *, focus: str, scenes: int, shot
                              for c in chapters],
                 "left_out": [x.strip() for x in data.get("left_out", []) if x.strip()]}
 
-    out = ai._generate(OUTLINE_SYSTEM, user, "chapter_plan", _outline_schema(), check, attempts=3)
+    out = ai._generate(OUTLINE_SYSTEM, user, "chapter_plan", _outline_schema(), check, attempts=3, spend=spend)
     out["info"] = {"characters": len(full), "sections": len(blocks), "condensed": condensed,
                    "scenes": scenes, "shots_per_scene": shots_per_scene}
     return out
@@ -227,5 +227,7 @@ def write_outline(
         raise HTTPException(422, "give a document (PDF, TXT or MD) or paste its text")
     if sum(len(t) for _, t in blocks) < MIN_SOURCE_CHARS:
         raise HTTPException(422, "the document has almost no text (a scanned PDF has none: paste the text instead)")
-    return plan_outline(blocks, focus=focus.strip(), scenes=scenes, shots_per_scene=shots_per_scene,
-                        clip_seconds=clip_seconds, language=language.strip(), audience=audience.strip())
+    spend = ai.Spend("outline")
+    out = plan_outline(blocks, focus=focus.strip(), scenes=scenes, shots_per_scene=shots_per_scene,
+                       clip_seconds=clip_seconds, language=language.strip(), audience=audience.strip(), spend=spend)
+    return spend.attach(out)

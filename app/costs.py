@@ -40,6 +40,12 @@ PRICING: dict[str, dict[str, tuple[str, float]]] = {
         "token_in":  ("token_in",  2.50 / 1_000_000),
         "token_out": ("token_out", 10.00 / 1_000_000),
     },
+    # frame slice's AI writing stages (script, style sheet, frame prompts, lines, document outline); reasoning
+    # tokens are billed as output tokens and are already inside the output count.
+    "gpt-5.5": {
+        "token_in":  ("token_in",   5.00 / 1_000_000),
+        "token_out": ("token_out", 30.00 / 1_000_000),
+    },
     # --- L4 images ---------------------------------------------------------
     # gpt-image-2 is token-billed with three rates: text prompt in, reference
     # images in, image out. Standard tier, from the OpenAI pricing page.

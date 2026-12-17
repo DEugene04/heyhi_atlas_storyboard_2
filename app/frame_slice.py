@@ -111,6 +111,7 @@ def _sfx_plans(d: Path, scene: dict) -> dict:
 def _status(project_id: str, d: Path) -> dict:
     data = _manifest(d)
     image_cost = costs.cost_by_asset(d, "L4")        # USD per image file, from the frames/sheet stages
+    ai_cost = costs.cost_by_asset(d, "L2")           # USD per AI writing stage (script, style, frames, lines, outline)
     scenes = []
     for scene in data["scenes"]:
         sid = scene["id"]
@@ -131,6 +132,8 @@ def _status(project_id: str, d: Path) -> dict:
         "sheet": {"configured": "sheet" in data, "exists": _exists(h3.sheet_path(d)),
                   "cost_usd": image_cost.get(h3.sheet_path(d).name)},
         "image_cost_usd": round(sum(image_cost.values()), 6),
+        "ai_cost_usd": round(sum(ai_cost.values()), 6),                 # the AI writing stages, by stage below
+        "ai_cost_by_stage": ai_cost,
         "scenes": scenes,
         "frames_done": sum(all(s["frames"].values()) for s in scenes),
         "clips_done": sum(all(s["clips"].values()) for s in scenes),
@@ -279,6 +282,18 @@ class RegenerateFrameIn(BaseModel):
     prompt: str = Field(default="", max_length=8000)   # your own wording for this frame (for a MiniMax frame its finished prompt, used as it is); empty = the written prompt
 
 
+class AiUsageIn(BaseModel):
+    """What the AI writing stages used while this storyboard was a draft (they run before it is saved)."""
+    stage: str = Field(pattern="^(script|style|frames|lines|outline)$")
+    model: str = Field(max_length=60)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+
+class AiUsageListIn(BaseModel):
+    usage: list[AiUsageIn] = Field(max_length=200)
+
+
 class VoiceIn(BaseModel):
     execute: bool = False
     scene: list[str] = []
@@ -402,6 +417,16 @@ def update_project(project_id: str, body: ProjectIn) -> dict:
         raise HTTPException(409, f"'{_running[project_id]}' is running for this project")
     _write_manifest(d, body)
     return {"manifest": _manifest(d), "status": _status(project_id, d)}
+
+
+@router.post("/projects/{project_id}/ai-usage")
+def record_ai_usage(project_id: str, body: AiUsageListIn) -> dict:
+    """Write the tokens the AI stages used into this project's cost log. Priced here, not by the page."""
+    d = _project_dir(project_id)
+    for u in body.usage:
+        costs.record_tokens(d, layer="L2", provider="openai", model=u.model,
+                            usage={"input_tokens": u.input_tokens, "output_tokens": u.output_tokens}, asset=u.stage)
+    return {"status": _status(project_id, d)}
 
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
