@@ -188,6 +188,8 @@ Before answering, verify:
 - target_aspect_ratio copies any concrete user selection exactly; in adaptive mode, it preserves the main reference ratio when no canvas-shape change is required and reflects any requested expansion or cropping; expanded_caption and its preservation relationships agree with the final canvas;
 - the final answer is a valid JSON object containing only the two string fields target_aspect_ratio and expanded_caption.
 
+{tag_rules}
+
 Output only the required two-field JSON object.
 User input: {input text}
 output_text:

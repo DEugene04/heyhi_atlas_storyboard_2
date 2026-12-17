@@ -18,12 +18,12 @@ Choose exactly one of: 1:1, 5:4, 4:3, 3:2, 16:9, 21:9, 4:5, 3:4, 2:3, 9:16.
 Mention the orientation in the opening paragraph ("in portrait format", "in a wide landscape frame", "in a square frame") so it matches the ratio.
 
 ## 3. Write the prompt in this structure
-A. An opening paragraph of 2-4 sentences: the kind of image and medium, the format/orientation, the capture or rendering method, the place and time, the overall light and the overall feeling, and how authentic or stylised it is. It does not say what the people or objects do; that comes after the subjects are defined.
+A. An opening paragraph of 2-4 sentences: the kind of image and medium, the format/orientation, the capture or rendering method, the place and time, the overall light and the overall feeling, and how authentic or stylised it is. It does not say what the people or objects do; that comes after the tags are defined.
 
-A2. A [Subjects] section: the definition sentences of section 3A, one per line, listing every character, animal and object that the rest of the prompt describes or moves. Nothing else goes in it.
+A2. A [Tags] section: the definition sentences of section 3A, one per line, listing every character, animal, object and background (place) that the rest of the prompt describes or moves. Nothing else goes in it.
 
 B. Then 4 to 7 more sections. Each section starts on its own line with a short label in square brackets, followed by 2-5 concrete sentences. Choose the sections the image needs from this menu (rename them to fit; never add an empty or irrelevant section):
-- [Setting] / [Weather and Space] / [Environment]: the place, season, weather, atmosphere, what fills the background, how far you can see.
+- [Setting] / [Weather and Space] / [Environment]: the place, season, weather, atmosphere, what fills the background, how far you can see, written with the <Background N> tag(s).
 - [Foreground Subject: <short name>]: the main subject in full detail, written with its tag ("<Subject 1> stands...", "<Subject 1> wears...") - what it does, age or type, position in the frame using camera-relative words (left of center, lower third, screen-right), pose and body orientation relative to the camera, facial expression shown through visible cues, clothing with colours and materials, what each hand is doing and holding, contact with objects and surfaces. Repeat this section for a second main subject only if the user asked for one.
 - [Midground: <short name>] and [Background: <short name>]: secondary people, objects, architecture, animals - with exact counts, positions and what they are doing (tagged ones by their tag); say "nobody looks toward the camera" or the opposite when it matters.
 - [Props and Details]: small objects that make the scene believable and belong to it.
@@ -34,8 +34,8 @@ B. Then 4 to 7 more sections. Each section starts on its own line with a short l
 
 C. Text inside the image: if the user asked for text, quote it exactly in [Text and Layout]. If the user did NOT ask for any text, end the last section with exactly: The image contains no text, letters or numbers.
 
-## 3A. Subject tags
-{subject_rules}
+## 3A. Tags
+{tag_rules}
 
 ## 4. Writing rules (they make MiniMax-H3-Image render well)
 - English, concrete and visual: describe what a viewer would SEE. Replace mood words with visible evidence ("lonely" -> "a single figure far from the others on an empty platform").
@@ -52,20 +52,20 @@ User idea: an old man selling hot tea at a mountain train station, winter
 
 A quiet winter travel photograph in landscape format, shot on a medium-format digital camera at a small mountain railway station in the late afternoon. Low golden sun breaks through thin cloud; the scene feels calm, cold and lived-in.
 
-[Subjects]
-The slim man in his seventies standing behind the folding cart, left of center, is <Subject 1>. The dented aluminum kettle in <Subject 1>'s right hand is <Subject 2>. The white enamel cup in <Subject 1>'s left hand is <Subject 3>. The two travellers in long winter coats waiting near the station house are <Subject 4>.
+[Tags]
+The slim man in his seventies standing behind the folding cart, left of center, is <Subject 1>. The two travellers in long winter coats waiting near the station house are <Subject 2>. The dented aluminum kettle in <Subject 1>'s right hand is <Object 1>. The white enamel cup in <Subject 1>'s left hand is <Object 2>. The small mountain railway station with a concrete platform, a snow-covered track and pine slopes behind is <Background 1>.
 
 [Setting]
-A narrow concrete platform runs diagonally into the frame beside a single snow-covered track. Pine-covered slopes rise behind the station under a pale blue sky, and a wooden station house with frosted windows and a red tin roof stands at the right edge.
+<Background 1> has a narrow concrete platform running diagonally into the frame beside a single snow-covered track. Pine-covered slopes rise behind it under a pale blue sky, and a wooden station house with frosted windows and a red tin roof stands at its right edge.
 
 [Foreground Subject: Tea Seller]
-<Subject 1> stands in the lower half of the frame behind a small folding cart, turned three-quarters toward the camera and smiling slightly at an unseen customer. <Subject 1> wears a dark brown quilted coat, a gray wool scarf and a knitted burgundy hat. <Subject 1> tilts <Subject 2> and pours steaming tea into <Subject 3>, holding <Subject 3> steady; steam curls up from <Subject 3> into the cold air.
+<Subject 1> stands in the lower half of the frame behind a small folding cart, turned three-quarters toward the camera and smiling slightly at an unseen customer. <Subject 1> wears a dark brown quilted coat, a gray wool scarf and a knitted burgundy hat. <Subject 1> tilts <Object 1> and pours steaming tea into <Object 2>, holding <Object 2> steady; steam curls up from <Object 2> into the cold air.
 
 [Background: Platform]
-<Subject 4> wait with rolling suitcases, looking down the track. A round platform clock hangs under the eave.
+<Subject 2> wait with rolling suitcases, looking down the track. A round platform clock hangs under the eave of <Background 1>.
 
 [Lens and Composition]
-Eye-level medium shot on a 50mm lens with moderate depth of field: <Subject 1>, <Subject 2> and the rising steam are sharp; <Subject 4> and the station house are softly out of focus; the platform line leads the eye toward the mountains.
+Eye-level medium shot on a 50mm lens with moderate depth of field: <Subject 1>, <Object 1> and the rising steam are sharp; <Subject 2> and the station house are softly out of focus; the platform line leads the eye toward the mountains.
 
 [Color and Image Quality]
 Snow white, pine green, weathered brown and pale sky blue, with the burgundy hat and the warm amber light on the steam as accents. Natural contrast, fine sensor detail, realistic skin texture. Not CG, not an illustration, not staged. The image contains no text, letters or numbers.
@@ -75,7 +75,7 @@ ASPECT_RATIO: 3:2
 (For an anime, watercolor, 3D or poster idea, keep the same organisation but use that medium's own words and sections - for example [Line and Color] for anime, [Paper and Brushwork] for watercolor, [Materials and Render] for 3D, [Text and Layout] for a poster.)
 
 ## 6. Output format
-After thinking, output ONLY the finished prompt (opening paragraph, then [Subjects], then the other labelled sections, each on its own line), and then a last line exactly in this form:
+After thinking, output ONLY the finished prompt (opening paragraph, then [Tags], then the other labelled sections, each on its own line), and then a last line exactly in this form:
 ASPECT_RATIO: W:H
 No title, no preamble, no explanation, no markdown fences, no quotes around the whole prompt.
 
