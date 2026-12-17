@@ -629,9 +629,10 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             continue
         if phase in uploaded(scene):
             raise FileNotFoundError(f"{sid} {phase} is marked as yours but is missing: upload it to {target}")
+        written = getattr(args, "prompt", None)       # your own wording for the one frame --phase names
         if minimax is not None and phase in MINIMAX_PHASES:
             previous = "start" if phase == "middle" else "middle"
-            minimax.draw(edit_instruction(data, scene, phase), frame_path(out, sid, previous), target)
+            minimax.draw(written or edit_instruction(data, scene, phase), frame_path(out, sid, previous), target)
             continue
         references = (
             ([sheet_path(out)] if "sheet" in data else [args.style_reference] if args.style_reference else [])
@@ -640,7 +641,7 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             [frame_path(out, sid, "start")] if phase == "middle" else
             [frame_path(out, sid, "middle")]
         )
-        call_image_api(client, args, image_prompt(data, scene, phase), references, target, out)
+        call_image_api(client, args, written or image_prompt(data, scene, phase), references, target, out)
         if phase == "start" and pasted_presenter(data, scene):
             paste_presenter_bubble(frame_path(out, anchor_scene(data)["id"], "start"), target)
 
@@ -648,6 +649,8 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
 def generate_frames(args: argparse.Namespace, data: dict, scenes: list[dict], out: Path, client=None,
                     minimax: MinimaxFrames | None = None) -> None:
     sheet = "sheet" in data
+    if getattr(args, "prompt", None) and not (getattr(args, "phase", None) and len(scenes) == 1):
+        raise ValueError("--prompt replaces the prompt of one frame: give it one --scene and a --phase")
     if sheet and args.style_reference:
         raise ValueError("--style-reference cannot be combined with a manifest 'sheet'")
     if args.style_reference and not args.style_reference.is_file():
@@ -1464,6 +1467,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image-quality", choices=("low", "medium", "high"), default="medium")
     parser.add_argument("--phase", choices=PHASES,
                         help="frames: generate only this frame of the selected scenes (the others are left as they are)")
+    parser.add_argument("--prompt", help="frames: use this text instead of the written prompt for the frame --phase names "
+                                         "(one --scene): the GPT prompt, or the edit instruction for a MiniMax frame")
     parser.add_argument("--style-reference", type=Path)
     parser.add_argument("--frame-engine", choices=FRAME_ENGINES, default="gpt",
                         help="gpt: every frame on the OpenAI image API; gpt_minimax: start frames on OpenAI, "

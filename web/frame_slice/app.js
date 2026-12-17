@@ -14,7 +14,7 @@ const STEPS = [
 const FIELDS = [["title", "Title (review label only)", 1], ["start", "Start frame", 3], ["middle", "Middle frame", 3],
   ["end", "End frame", 3], ["motion_a", "Motion: start → middle", 2], ["motion_b", "Motion: middle → end", 2]];
 
-const state = { id: null, manifest: null, status: null, caps: null, defaults: null,
+const state = { frameDrafts: {}, id: null, manifest: null, status: null, caps: null, defaults: null,
   draft: null, draftFor: null, step: 1, working: false, bust: Date.now(), log: "",
   ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated",
     file: null, text: "", focus: "", outline: null } };
@@ -634,18 +634,22 @@ function stage2() {
             h("label", { class: `button small${state.working ? " disabled" : ""}` }, st.frames[p] ? "Replace" : "Upload",
               h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", style: "display:none", disabled: state.working,
                 onchange: e => e.target.files[0] && uploadFrame(sc.id, p, e.target.files[0]) })))))),
-        // what each generated frame is told: the start frame's GPT prompt; a middle/end frame's edit instruction
+        // what each generated frame is told, editable: the start frame's GPT prompt, a middle/end frame's edit instruction
         ...phases.filter(p => !st.upload.includes(p)).map(p => {
           const fp = state.framePrompts?.[sc.id]?.[p];
           if (!fp) return null;
-          const edit = p !== "start";
+          const edit = p !== "start", written = edit ? fp.edit : fp.prompt, key = draftKey(sc.id, p);
+          const box = h("textarea", { rows: edit ? 5 : 9, spellcheck: "false", disabled: !!fp.error,
+            oninput: e => { state.frameDrafts[key] = e.target.value; reset.disabled = e.target.value === written; } }, state.frameDrafts[key] ?? written);
+          const reset = h("button", { class: "button small", disabled: (state.frameDrafts[key] ?? written) === written,
+            onclick: () => { delete state.frameDrafts[key]; box.value = written; reset.disabled = true; } }, "Reset to the written prompt");
           return h("details", { class: "motion" },
-            h("summary", {}, h("b", {}, `${PHASE_LABEL[p]} frame prompt`), edit ? " — edit of the frame before it" : " — GPT"),
+            h("summary", {}, h("b", {}, `${PHASE_LABEL[p]} frame prompt`), edit ? " — edit of the frame before it (MiniMax)" : " — GPT"),
             fp.error ? h("pre", { class: "log" }, `Cannot be built: ${fp.error}`) : h("div", {},
-              edit && h("p", { class: "muted" }, "Edit instruction (sent to MiniMax; with its prompt writer on, MiniMax rewrites it after looking at the frame):"),
-              h("pre", { class: "log" }, edit ? fp.edit : fp.prompt),
-              edit && h("p", { class: "muted" }, "Full GPT prompt (used when the frame engine is GPT):"),
-              edit && h("pre", { class: "log" }, fp.prompt)));
+              h("p", { class: "muted" }, edit ? "Edit instruction. Change it, then press Regenerate on the frame above; MiniMax's prompt writer (if on) rewrites it after looking at the frame."
+                : "GPT prompt. Change it, then press Regenerate on the frame above. The numbered “Image n” lines point at the attached pictures: keep them."),
+              box, h("div", { class: "actions" }, reset),
+              edit && h("details", {}, h("summary", { class: "muted" }, "Full GPT prompt (used when the frame engine is GPT)"), h("pre", { class: "log" }, fp.prompt))));
         }),
         // the prompt the server will really send to H3 (built by the render's own function), dialogue included
         ...Object.keys(st.clips).map(k => {
@@ -657,9 +661,12 @@ function stage2() {
         }));
     }));
 }
+const draftKey = (sid, phase) => `${state.id}/${sid}/${phase}`;
 function regenerateFrame(sid, phase, exists) {
   const mini = phase !== "start";
-  const body = { image_quality: $("#fsQuality").value, minimax_enhance: $("#fsEnhance").checked };   // read before run() redraws the page
+  const fp = state.framePrompts?.[sid]?.[phase], draft = state.frameDrafts[draftKey(sid, phase)];
+  const body = { image_quality: $("#fsQuality").value, minimax_enhance: $("#fsEnhance").checked,
+    prompt: draft != null && draft !== (mini ? fp?.edit : fp?.prompt) ? draft : "" };   // read before run() redraws the page
   return confirmAction(`${exists ? "Draw" : "Generate"} the ${phase} frame of ${sid} ${exists ? "again " : ""}with ${mini ? "MiniMax H3-Image, as an edit of the frame before it" : "GPT image"}?\n`
     + (exists ? "The current frame is replaced (kept if this fails). " : "") + "The frames after it and any rendered clips are not touched, so render again if they should follow.", "Regenerate")
     .then(ok => ok && run("Regenerating frame", `${sid} ${phase}…`, async () => {
