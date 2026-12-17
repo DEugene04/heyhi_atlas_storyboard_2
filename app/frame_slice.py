@@ -293,6 +293,11 @@ class RegenerateFrameIn(MinimaxSettings):
     prompt: str = Field(default="", max_length=8000)   # your own wording for this frame (for a MiniMax frame its finished prompt, used as it is); empty = the written prompt
 
 
+class EditFrameIn(BaseModel):
+    image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
+    instruction: str = Field(min_length=1, max_length=4000)   # what to change in the current start frame
+
+
 class AiUsageIn(BaseModel):
     """What the AI writing stages used while this storyboard was a draft (they run before it is saved)."""
     stage: str = Field(pattern="^(script|style|frames|lines|outline)$")
@@ -622,22 +627,49 @@ def regenerate_frame(project_id: str, scene_id: str, phase: str, body: Regenerat
     if minimax:
         _require(caps["minimax_image"], f"MiniMax H3-Image: ComfyUI is not reachable at {h3_image_config.COMFY_URL} "
                                         "(set H3_COMFY_URL and restart)")
-    target = h3.frame_path(d, scene_id, phase)
+    out = _redraw(project_id, d, h3.frame_path(d, scene_id, phase), lambda _old: _run_stage(
+        project_id, d, "frames",
+        [f"--scene={scene_id}", "--phase", phase, "--image-quality", body.image_quality,
+         "--frame-engine", "gpt_minimax" if minimax else "gpt", *body.stage_args(),
+         *(["--prompt", body.prompt.strip()] if body.prompt.strip() else []), "--execute"]))
+    return {**out, "status": _status(project_id, d)}
+
+
+def _redraw(project_id: str, d: Path, target: Path, draw) -> dict:
+    """Move the current frame aside, let `draw(old frame or None)` make the new one, and put the old one back if it fails."""
     previous = target.with_name(target.name + ".prev")
     kept = target.is_file()
     if kept:
         target.replace(previous)
     try:
-        out = _run_stage(project_id, d, "frames",
-                         [f"--scene={scene_id}", "--phase", phase, "--image-quality", body.image_quality,
-                          "--frame-engine", "gpt_minimax" if minimax else "gpt",
-                          *body.stage_args(),
-                          *(["--prompt", body.prompt.strip()] if body.prompt.strip() else []), "--execute"])
+        out = draw(previous if kept else None)
     except BaseException:
         if kept:
             previous.replace(target)
         raise
     previous.unlink(missing_ok=True)
+    return out
+
+
+@router.post("/projects/{project_id}/frames/{scene_id}/start/edit")
+def edit_start_frame(project_id: str, scene_id: str, body: EditFrameIn) -> dict:
+    """Change the current start frame instead of drawing a new one: GPT gets that picture as its reference and only
+    the change you describe. (A middle or end frame already is an edit of the frame before it: use Regenerate.)"""
+    d = _project_dir(project_id)
+    scene = next((sc for sc in _manifest(d)["scenes"] if sc["id"] == scene_id), None)
+    if scene is None:
+        raise HTTPException(404, f"unknown scene '{scene_id}'")
+    if "start" in h3.uploaded(scene):
+        raise HTTPException(422, f"the start frame of '{scene_id}' is your own image: upload a new one instead")
+    if not h3.frame_path(d, scene_id, "start").is_file():
+        raise HTTPException(409, f"'{scene_id}' has no start frame to edit yet: generate it first")
+    if project_id in _running:
+        raise HTTPException(409, f"'{_running[project_id]}' is running for this project")
+    _require(_capabilities()["image_api_key"], "no OpenAI key: set HEYHI_OPENAI_API_KEY or OPENAI_API_KEY (environment or repo .env)")
+    out = _redraw(project_id, d, h3.frame_path(d, scene_id, "start"), lambda old: _run_stage(
+        project_id, d, "frames",
+        [f"--scene={scene_id}", "--phase", "start", "--image-quality", body.image_quality, "--edit-from", str(old),
+         "--prompt", body.instruction.strip(), "--execute"]))
     return {**out, "status": _status(project_id, d)}
 
 

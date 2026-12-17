@@ -14,7 +14,7 @@ const STEPS = [
 const FIELDS = [["title", "Title (review label only)", 1], ["start", "Start frame", 3], ["middle", "Middle frame", 3],
   ["end", "End frame", 3], ["motion_a", "Motion: start → middle", 2], ["motion_b", "Motion: middle → end", 2]];
 
-const state = { runSpent: 0, aiSpent: [], frameDrafts: {}, id: null, manifest: null, status: null, caps: null, defaults: null,
+const state = { frameEdits: {}, runSpent: 0, aiSpent: [], frameDrafts: {}, id: null, manifest: null, status: null, caps: null, defaults: null,
   draft: null, draftFor: null, step: 1, working: false, bust: Date.now(), log: "",
   ai: { brief: "", audience: "", language: "English", visual_style: "", scenes: 5, shots_per_scene: 3, format: "narrated",
     file: null, text: "", focus: "", outline: null } };
@@ -671,6 +671,10 @@ function stage2() {
             !st.upload.includes(p) && h("button", { class: "button small", disabled: state.working || !state.caps.image_api_key || (p !== "start" && !state.caps.minimax_image),
               title: p === "start" ? "Draw this frame again with GPT" : state.caps.minimax_image ? "Draw this frame again with MiniMax H3-Image, as an edit of the frame before it" : "MiniMax H3-Image: ComfyUI is not reachable",
               onclick: () => regenerateFrame(sc.id, p, st.frames[p]) }, st.frames[p] ? "Regenerate" : "Generate"),
+            // a start frame can also be changed in place: GPT gets the current picture and only the change you describe
+            p === "start" && st.frames.start && !st.upload.includes("start") && h("button", { class: "button small", disabled: state.working || !state.caps.image_api_key,
+              title: "Change this picture with GPT: it is attached as the reference and only your change is applied (Regenerate starts something new)",
+              onclick: () => editFrame(sc.id) }, "Edit image"),
             h("label", { class: `button small${state.working ? " disabled" : ""}` }, st.frames[p] ? "Replace" : "Upload",
               h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", style: "display:none", disabled: state.working,
                 onchange: e => e.target.files[0] && uploadFrame(sc.id, p, e.target.files[0]) })))))),
@@ -690,12 +694,15 @@ function stage2() {
             disabled: state.working || !state.caps.minimax_image || !st.frames[before],
             title: !st.frames[before] ? `The ${before} frame does not exist yet: the prompt is written by looking at it` : "Look at the frame before it and write the prompt MiniMax would get (draws nothing)",
             onclick: () => writePrompt(sc.id, p) }, written ? "Write it again" : "Write it now");
-          return h("details", { class: "motion", open: edit && !!written },
+          const change = edit ? null : h("div", { class: "field" }, h("label", {}, "Edit this image: what should change? (press Edit image on the frame above)"),
+            h("textarea", { id: `fsEdit_${sc.id}`, rows: 2, spellcheck: "false", placeholder: "e.g. make the jacket blue and remove the plant",
+              oninput: e => { state.frameEdits[key] = e.target.value; } }, state.frameEdits[key] ?? ""));
+          return h("details", { class: "motion", id: `fsDetails_${sc.id}_${p}`, open: edit && !!written },
             h("summary", {}, h("b", {}, edit ? `Prompt sent to MiniMax — ${PHASE_LABEL[p].toLowerCase()}` : `${PHASE_LABEL[p]} frame prompt`), edit ? " — an edit of the frame before it" : " — GPT"),
             fp.error ? h("pre", { class: "log" }, `Cannot be built: ${fp.error}`) : h("div", {},
               h("p", { class: "muted" }, edit ? "Exactly what MiniMax is given, with every character, object and background tagged. Change it and press Regenerate on the frame above: what is in this box is sent as it is. Empty: it is written from the frame before when the frame is generated."
                 : "GPT prompt. Change it, then press Regenerate on the frame above. The numbered “Image n” lines point at the attached pictures: keep them."),
-              box, h("div", { class: "actions" }, write, reset),
+              box, h("div", { class: "actions" }, write, reset), change,
               edit && h("details", {}, h("summary", { class: "muted" }, "Instruction the prompt writer starts from, and the GPT prompt (used when the frame engine is GPT)"),
                 h("pre", { class: "log" }, `${fp.edit}\n\n— GPT prompt —\n${fp.prompt}`))));
         }),
@@ -725,6 +732,22 @@ function regenerateFrame(sid, phase, exists) {
     + (exists ? "The current frame is replaced (kept if this fails). " : "") + "The frames after it and any rendered clips are not touched, so render again if they should follow.", "Regenerate")
     .then(ok => ok && run("Regenerating frame", `${sid} ${phase}…`, async () => {
       const out = await post(`/projects/${state.id}/frames/${sid}/${phase}/regenerate`, body);
+      state.log = out.log; state.bust = Date.now();
+    }));
+}
+// Edit image (start frame): GPT gets the current start frame as its reference and only the change you wrote
+function editFrame(sid) {
+  const key = draftKey(sid, "start"), instruction = (state.frameEdits[key] || "").trim(), quality = $("#fsQuality").value;   // read before run() redraws
+  if (!instruction) {
+    const box = document.getElementById(`fsEdit_${sid}`);
+    if (box) { document.getElementById(`fsDetails_${sid}_start`).open = true; box.focus(); }
+    notice("Write what should change in the “Edit this image” box under the scene, then press Edit image again.", true);
+    return;
+  }
+  return confirmAction(`Edit the start frame of ${sid} with GPT image?\nThe current picture is the reference and only your change is applied; it is replaced (kept if this fails). `
+    + "The frames after it and any rendered clips are not touched, so render again if they should follow. This is one paid image call.", "Edit")
+    .then(ok => ok && run("Editing frame", `${sid} start…`, async () => {
+      const out = await post(`/projects/${state.id}/frames/${sid}/start/edit`, { instruction, image_quality: quality });
       state.log = out.log; state.bust = Date.now();
     }));
 }

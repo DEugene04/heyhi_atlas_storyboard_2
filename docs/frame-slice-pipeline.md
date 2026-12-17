@@ -305,6 +305,13 @@ be combined with a `sheet` or a `library`.
   On the command line this is `frames --scene s1 --phase middle --frame-engine gpt_minimax`
   after deleting that PNG. The frames after it are **not** redrawn, so a later frame can
   still refer to the old one: regenerate them too if they should follow it.
+- **Editing a start frame.** Beside Regenerate, a start frame has **Edit image**: it changes the
+  picture you have instead of starting something new. GPT gets the current start frame as its
+  reference (Image 1) and only the change you wrote in the "Edit this image" box under the scene.
+  `POST /projects/{id}/frames/{scene}/start/edit` with `{"instruction": "..."}`; on the command line
+  `frames --scene s1 --phase start --edit-from <current png> --prompt "<the change>" --execute`.
+  Like Regenerate, the old frame is put back if it fails. Middle and end frames are already edits of
+  the frame before them, so they only have Regenerate.
 - **Failures.** If one shot fails, the other shots' paid frames are kept and a rerun
   resumes.
 - **Review.** `review` writes `review.html`, a gallery of all frames and motions.
