@@ -833,7 +833,7 @@ function stage3() {
         h("div", { class: "field" }, h("label", {}, "Seconds per clip"), h("input", { type: "number", value: clipSeconds(state.manifest), disabled: true,
           title: "Set in step 1 (Seconds per clip). Clips already rendered keep their length until you replace them." })),
         h("div", { class: "field" }, h("label", {}, "Resolution"),
-          h("select", { id: "rRes", onchange: e => { renderCfg().resolution = e.target.value; } }, ...["480P", "768P"].map(r => h("option", { value: r, selected: r === renderCfg().resolution }, r)))),
+          h("select", { id: "rRes", onchange: e => { renderCfg().resolution = e.target.value; } }, ...["480P", "768P", "1080P"].map(r => h("option", { value: r, selected: r === renderCfg().resolution }, r)))),
         h("div", { class: "field" }, h("label", {}, "Sampling steps"), h("input", { id: "rSteps", type: "number", min: 1, max: 50, value: renderCfg().steps, onchange: e => { renderCfg().steps = Number(e.target.value); } })),
         h("div", { class: "field" }, h("label", {}, "Seed"), h("input", { id: "rSeed", type: "number", value: renderCfg().seed, onchange: e => { renderCfg().seed = Number(e.target.value); } })),
         h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "rReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
@@ -865,7 +865,7 @@ function stage4() {
     if (music === null || sfx === null) return;
     const fd = new FormData();
     fd.append("execute", execute); fd.append("replace", $("#aReplace").checked);
-    fd.append("music_volume", music); fd.append("sfx_volume", sfx); fd.append("subtitles", $("#aSubs").value);
+    fd.append("music_volume", music); fd.append("sfx_volume", sfx); fd.append("subtitles", $("#aSubs").value); fd.append("output_resolution", $("#aOut").value);
     if ($("#aVoice").files[0]) fd.append("voice", $("#aVoice").files[0]);
     if ($("#aMusic").files[0]) fd.append("music", $("#aMusic").files[0]);
     return run(execute ? "Assembling" : "Planning assembly", "Trimming and joining clips with ffmpeg…", async () => {
@@ -950,6 +950,8 @@ function stage4() {
       h("div", { class: "field" }, h("label", {}, `Sound effects volume (0–1)${s.sfx_sounds ? "" : " — no effects yet"}`), h("input", { id: "aSfxVol", type: "number", min: 0, max: 1, step: 0.05, value: 0.2 })),
       h("div", { class: "field" }, h("label", {}, "Subtitles (each spoken line, timed to its audio)"),
         h("select", { id: "aSubs" }, h("option", { value: "boxed" }, "Rounded box (same as the studio)"), h("option", { value: "ass" }, "Rounded box, one ASS file (needs libass)"), h("option", { value: "none" }, "None"))),
+      h("div", { class: "field" }, h("label", {}, "Final video size"),
+        h("select", { id: "aOut" }, h("option", { value: "720P" }, "720p · 1280×720"), h("option", { value: "1080P" }, "1080p · 1920×1080"))),
       h("div", { class: "field" }, h("label", {}, "Existing final video"),
         h("label", { class: "muted" }, h("input", { id: "aReplace", type: "checkbox", style: "width:auto;margin-right:8px" }), "Replace it (the script refuses to overwrite)"))),
       h("div", { class: "approval-bar" }, h("span", { class: "cost-hint" }, "Free, local ffmpeg."),

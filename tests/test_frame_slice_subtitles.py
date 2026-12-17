@@ -51,7 +51,7 @@ def _clip(path: Path) -> Path:
 
 def _args(**kw):
     return Namespace(**{**dict(execute=False, seconds=5.0, clip_seconds=5.0, voice=None, music=None, music_volume=0.1,
-                               sfx_volume=0.2, subtitles="boxed"), **kw})
+                               sfx_volume=0.2, subtitles="boxed", output_resolution="720P"), **kw})
 
 
 # ------------------------------------------------------------------ when a caption shows
@@ -193,3 +193,24 @@ def test_the_api_passes_the_subtitle_method_on_and_refuses_an_unknown_one(client
     assert client.post(f"/frame-slice/projects/{pid}/assemble").status_code == 200
     assert seen[0][seen[0].index("--subtitles") + 1] == "none" and seen[1][seen[1].index("--subtitles") + 1] == "boxed"
     assert client.post(f"/frame-slice/projects/{pid}/assemble", data={"subtitles": "fancy"}).status_code == 400
+
+
+def test_the_api_passes_the_final_video_size_on_and_refuses_an_unknown_one(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda pid, d, stage, args: seen.append(args) or {"log": "ok"})
+    pid = _project(client)
+    assert client.post(f"/frame-slice/projects/{pid}/assemble").status_code == 200
+    assert client.post(f"/frame-slice/projects/{pid}/assemble", data={"output_resolution": "1080P"}).status_code == 200
+    assert seen[0][seen[0].index("--output-resolution") + 1] == "720P"
+    assert seen[1][seen[1].index("--output-resolution") + 1] == "1080P"
+    assert client.post(f"/frame-slice/projects/{pid}/assemble", data={"output_resolution": "4K"}).status_code == 400
+
+
+@needs_ffmpeg
+def test_the_final_video_has_the_size_that_was_asked_for(tmp_path):
+    d = _data()
+    _rendered(tmp_path, d)
+    h3.assemble_video(_args(execute=True, subtitles="none", output_resolution="1080P"), d, tmp_path)
+    size = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                           "-of", "csv=p=0", str(tmp_path / "final" / "video.mp4")], capture_output=True, text=True, check=True).stdout
+    assert size.strip() == "1920,1080"

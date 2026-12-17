@@ -478,7 +478,7 @@ from presenter motion, and how the sounds come out. Check `sfx_motion` and the p
 ## 9. Assemble
 
 `assemble` is local ffmpeg (install it so `ffmpeg` is on the PATH). For each half: trim
-to `clip_seconds`, 24 fps, scale to 1280x720, then concatenate. The video model's own
+to `clip_seconds`, 24 fps, scale to the final size (`--output-resolution`: 720P = 1280x720 by default, or 1080P = 1920x1080), then concatenate. The video model's own
 audio is dropped. Audio, all placed at each half's start:
 
 | Layer         | Source                                                                                 | Level                                                                                                                           |

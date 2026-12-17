@@ -1353,6 +1353,8 @@ def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Pat
             print(f"Saved {target}", flush=True)
 
 
+# Size of the final video: every clip is scaled to it, whatever resolution it was rendered at.
+OUTPUT_SIZES = {"720P": (1280, 720), "1080P": (1920, 1080)}
 SUBTITLE_METHODS = ("boxed", "ass", "libass", "drawtext", "auto", "none")   # the renderer's burn methods, or no captions
 
 
@@ -1421,8 +1423,9 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
     placed_sfx = [(i, sfx_path(out, scene["id"], phase))
                   for i, (scene, phase) in enumerate((sc, ph) for sc in data["scenes"] for ph, _, _ in scene_halves(sc))
                   if _rendered(sfx_path(out, scene["id"], phase))]
+    width, height = OUTPUT_SIZES[args.output_resolution]
     filters = [f"[{i}:v]trim=duration={args.clip_seconds},setpts=PTS-STARTPTS,"
-               f"fps=24,scale=1280:720:flags=lanczos,format=yuv420p[v{i}]"
+               f"fps=24,scale={width}:{height}:flags=lanczos,format=yuv420p[v{i}]"
                for i in range(len(clips))]
     filters.append("".join(f"[v{i}]" for i in range(len(clips))) +
                    f"concat=n={len(clips)}:v=1:a=0[vout]")
@@ -1562,6 +1565,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--subtitles", choices=SUBTITLE_METHODS, default="boxed",
                         help="Burn each spoken line in as a subtitle with this renderer method (boxed is the studio's "
                              "rounded box); none leaves the video without")
+    parser.add_argument("--output-resolution", choices=tuple(OUTPUT_SIZES), default="720P",
+                        help="Size of the final video: 720P is 1280x720, 1080P is 1920x1080")
     parser.add_argument("--sfx-steps", type=int, default=DEFAULT_SFX_STEPS,
                         help="Stable Audio Open sampling steps for the sound effects")
     args = parser.parse_args(argv)
