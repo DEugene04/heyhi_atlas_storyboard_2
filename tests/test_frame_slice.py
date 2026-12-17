@@ -438,3 +438,22 @@ def test_ai_usage_is_priced_by_the_server_and_shown_in_the_project_status(client
     assert st["ai_cost_by_stage"] == {"script": 0.011, "lines": 0.01} and st["ai_cost_usd"] == 0.021
     bad = {"stage": "nope", "model": "gpt-5.5", "input_tokens": 1, "output_tokens": 1}
     assert client.post(f"/frame-slice/projects/{pid}/ai-usage", json={"usage": [bad]}).status_code == 422
+
+
+def test_minimax_settings_are_validated_and_reach_the_stage(client, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": True})
+    seen = []
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda pid_, d, stage, args: seen.append(args) or {"stage": stage, "log": ""})
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    urls = [f"/frame-slice/projects/{pid}/frames", f"/frame-slice/projects/{pid}/frames/{sid}/middle/regenerate"]
+    for url in urls:
+        for bad in ({"minimax_megapixels": 2}, {"minimax_steps": 0}, {"minimax_cfg": 25}, {"minimax_seed": -1}):
+            assert client.post(url, json=bad).status_code == 422, (url, bad)
+        r = client.post(url, json={"minimax_megapixels": 4, "minimax_steps": 8, "minimax_cfg": 1.5, "minimax_seed": 42})
+        assert r.status_code == 200, r.text
+    for args in seen:
+        flag = lambda name: args[args.index(name) + 1]
+        assert (flag("--minimax-megapixels"), flag("--minimax-steps"), flag("--minimax-cfg"), flag("--minimax-seed")) == ("4", "8", "1.5", "42")
+    client.post(urls[0], json={})
+    assert seen[-1][seen[-1].index("--minimax-steps") + 1] == "6" and seen[-1][seen[-1].index("--minimax-cfg") + 1] == "1.0"   # the official recipe

@@ -530,8 +530,9 @@ class MinimaxFrames:
     """Draws a frame as an edit of the frame before it on MiniMax H3-Image (h3_image_studio, on a ComfyUI server).
     The prompt it is given is written first (`write_prompt`) so it can be shown, kept and changed, then used as it is."""
 
-    def __init__(self, engine, megapixels: float, seed: int, enhance: bool):
+    def __init__(self, engine, megapixels: float, seed: int, enhance: bool, steps: int, cfg: float):
         self.engine, self.megapixels, self.seed, self.enhance = engine, megapixels, seed, enhance
+        self.steps, self.cfg = steps, cfg
 
     @staticmethod
     def _source(source: Path, target: Path) -> bytes:
@@ -548,11 +549,14 @@ class MinimaxFrames:
     def draw(self, prompt: str, source: Path, target: Path) -> None:
         picture = self._source(source, target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(self.engine.edit(picture, prompt, megapixels=self.megapixels, seed=self.seed))
+        target.write_bytes(self.engine.edit(picture, prompt, megapixels=self.megapixels, seed=self.seed,
+                                            steps=self.steps, cfg=self.cfg))
         print(f"Saved {target}")
 
 
-def make_minimax_frames(megapixels: float, seed: int, enhance: bool) -> MinimaxFrames:
+def make_minimax_frames(megapixels: float = 1, seed: int = 900, enhance: bool = True, steps: int | None = None,
+                        cfg: float | None = None) -> MinimaxFrames:
+    """steps / cfg left out: the model's official 6 steps at CFG 1.0 (h3_image_studio.config)."""
     sys.path.insert(0, str(ROOT))
     from h3_image_studio import config
     from h3_image_studio.comfy import ComfyClient
@@ -560,7 +564,8 @@ def make_minimax_frames(megapixels: float, seed: int, enhance: bool) -> MinimaxF
     comfy = ComfyClient(config.COMFY_URL)
     if not comfy.is_up():
         raise RuntimeError(f"MiniMax H3-Image: ComfyUI is not reachable at {config.COMFY_URL} (set H3_COMFY_URL)")
-    return MinimaxFrames(Engine(comfy), megapixels, seed, enhance)
+    return MinimaxFrames(Engine(comfy), megapixels, seed, enhance,
+                         config.DEFAULT_STEPS if steps is None else steps, config.DEFAULT_CFG if cfg is None else cfg)
 
 
 def edit_instruction(data: dict, scene: dict, phase: str) -> str:
@@ -1501,6 +1506,9 @@ def main(argv: list[str] | None = None) -> int:
                              "middle and end frames (edits) on MiniMax H3-Image in ComfyUI (H3_COMFY_URL)")
     parser.add_argument("--minimax-megapixels", type=float, default=1, choices=(1, 4, 8, 16, 24),
                         help="Size of a MiniMax frame, in megapixels, at the shape of the frame it edits")
+    parser.add_argument("--minimax-steps", type=int, help="MiniMax sampling steps (default: the official 6)")
+    parser.add_argument("--minimax-cfg", type=float, help="MiniMax CFG scale (default: the official 1.0)")
+    parser.add_argument("--minimax-seed", type=int, default=900, help="Seed of every MiniMax frame")
     parser.add_argument("--minimax-enhance", action=argparse.BooleanOptionalAction, default=True,
                         help="Let MiniMax's prompt writer look at the frame and write the edit prompt")
     parser.add_argument("--workers", type=int, default=4,
@@ -1541,7 +1549,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.stage == "sheet":
             generate_sheet(args, data, out)
         elif args.stage == "frames":
-            minimax = make_minimax_frames(args.minimax_megapixels, args.seed, args.minimax_enhance) if args.frame_engine == "gpt_minimax" and args.execute else None
+            minimax = make_minimax_frames(args.minimax_megapixels, args.minimax_seed, args.minimax_enhance, args.minimax_steps, args.minimax_cfg) if args.frame_engine == "gpt_minimax" and args.execute else None
             generate_frames(args, data, scenes, out, minimax=minimax)
         elif args.stage == "review":
             review_frames(data, out)

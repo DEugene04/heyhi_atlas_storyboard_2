@@ -38,6 +38,7 @@ import sys
 import threading
 import uuid
 from pathlib import Path
+from typing import Literal
 
 import requests
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
@@ -264,21 +265,31 @@ class SheetIn(BaseModel):
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
 
 
-class FramesIn(BaseModel):
+class MinimaxSettings(BaseModel):
+    """How a middle/end frame is drawn on MiniMax H3-Image. The defaults are the model's official recipe at 1 MP."""
+    minimax_megapixels: Literal[1, 4, 8, 16, 24] = 1
+    minimax_steps: int = Field(default=h3_image_config.DEFAULT_STEPS, ge=1, le=100)
+    minimax_cfg: float = Field(default=h3_image_config.DEFAULT_CFG, ge=0, le=20)
+    minimax_seed: int = Field(default=900, ge=0, lt=2 ** 32)
+    minimax_enhance: bool = True     # MiniMax's prompt writer looks at the frame and writes the edit prompt
+
+    def stage_args(self) -> list[str]:
+        return ["--minimax-megapixels", str(self.minimax_megapixels), "--minimax-steps", str(self.minimax_steps),
+                "--minimax-cfg", str(self.minimax_cfg), "--minimax-seed", str(self.minimax_seed),
+                "--minimax-enhance" if self.minimax_enhance else "--no-minimax-enhance"]
+
+
+class FramesIn(MinimaxSettings):
     execute: bool = False
     scene: list[str] = []
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
     workers: int = Field(default=4, ge=1, le=8)    # scenes generated at the same time
     replace: bool = False            # delete the selected scenes' existing frames first
     frame_engine: str = Field(default="gpt", pattern="^(gpt|gpt_minimax)$")   # gpt_minimax: middle/end frames on MiniMax H3-Image
-    minimax_megapixels: float = Field(default=1, ge=1, le=24)
-    minimax_enhance: bool = True     # MiniMax's prompt writer looks at the frame and writes the edit prompt
 
 
-class RegenerateFrameIn(BaseModel):
+class RegenerateFrameIn(MinimaxSettings):
     image_quality: str = Field(default="medium", pattern="^(low|medium|high)$")
-    minimax_megapixels: float = Field(default=1, ge=1, le=24)
-    minimax_enhance: bool = True
     prompt: str = Field(default="", max_length=8000)   # your own wording for this frame (for a MiniMax frame its finished prompt, used as it is); empty = the written prompt
 
 
@@ -555,9 +566,7 @@ def run_frames(project_id: str, body: FramesIn) -> dict:
     out = _run_stage(project_id, d, "frames",
                      [*_scene_args(body.scene), "--image-quality", body.image_quality,
                       "--workers", str(body.workers), "--frame-engine", body.frame_engine,
-                      "--minimax-megapixels", str(int(body.minimax_megapixels)),
-                      "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance",
-                      *(["--execute"] if body.execute else [])])
+                      *body.stage_args(), *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 
 
@@ -582,7 +591,7 @@ def write_minimax_prompt(project_id: str, scene_id: str, phase: str) -> dict:
             raise HTTPException(409, f"'{_running[project_id]}' is running for this project")
         _running[project_id] = "minimax-prompt"
     try:
-        writer = h3.make_minimax_frames(1, 0, True)
+        writer = h3.make_minimax_frames()
         prompt = writer.write_prompt(h3.edit_instruction(data, scene, phase), source, h3.frame_path(d, scene_id, phase))
         path = h3.minimax_prompt_path(d, scene_id, phase)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -622,8 +631,7 @@ def regenerate_frame(project_id: str, scene_id: str, phase: str, body: Regenerat
         out = _run_stage(project_id, d, "frames",
                          [f"--scene={scene_id}", "--phase", phase, "--image-quality", body.image_quality,
                           "--frame-engine", "gpt_minimax" if minimax else "gpt",
-                          "--minimax-megapixels", str(int(body.minimax_megapixels)),
-                          "--minimax-enhance" if body.minimax_enhance else "--no-minimax-enhance",
+                          *body.stage_args(),
                           *(["--prompt", body.prompt.strip()] if body.prompt.strip() else []), "--execute"])
     except BaseException:
         if kept:

@@ -592,7 +592,7 @@ function stage2() {
   const doFrames = async execute => {
     // read the form before run() redraws the page: a redraw puts every field back to its default
     const form = { replace: $("#fsReplace").checked, scene: sceneArg("#fsScene"), image_quality: $("#fsQuality").value, workers: Number($("#fsWorkers").value),
-      frame_engine: $("#fsEngine").value, minimax_enhance: $("#fsEnhance").checked };
+      frame_engine: $("#fsEngine").value, ...minimaxSettings() };
     const replace = form.replace;
     if (execute && !await confirmAction(replace
       ? `Delete the selected scenes' existing frames and generate them all again with ${engineName(form.frame_engine)}?\nThis spends credits. Clips already rendered stay as they are, so render them again with “replace” too.`
@@ -643,8 +643,13 @@ function stage2() {
           h("select", { id: "fsEngine" },
             h("option", { value: "gpt" }, "GPT image (all frames)"),
             h("option", { value: "gpt_minimax", disabled: !state.caps.minimax_image }, state.caps.minimax_image ? "GPT + MiniMax H3 (middle/end frames)" : "GPT + MiniMax H3 (ComfyUI not reachable)"))),
+        h("div", { class: "field" }, h("label", {}, "MiniMax frame size"),
+          h("select", { id: "fsMp" }, ...MINIMAX_SIZES.map(([mp, label]) => h("option", { value: mp }, label)))),
+        h("div", { class: "field" }, h("label", {}, "MiniMax steps (official 6)"), h("input", { id: "fsSteps", type: "number", min: 1, max: 100, value: 6 })),
+        h("div", { class: "field" }, h("label", {}, "MiniMax CFG (official 1)"), h("input", { id: "fsCfg", type: "number", min: 0, max: 20, step: 0.1, value: 1 })),
+        h("div", { class: "field" }, h("label", {}, "MiniMax seed"), h("input", { id: "fsSeed", type: "number", min: 0, value: 900 })),
         h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "fsEnhance", type: "checkbox", checked: true, style: "width:auto;margin-right:8px" }),
-          "MiniMax only: let its prompt writer look at the frame and write the edit prompt (slower; unticked sends the plain instruction)")),
+          "MiniMax only: let its prompt writer look at the frame and write the edit prompt (slower; unticked sends the plain instruction). These MiniMax settings apply to “Generate frames” and to every Regenerate button below. The model is distilled for 6 steps at CFG 1; sizes above 1 MP are not checked for noise on edits yet.")),
         h("div", { class: "field" }, h("label", {}, "Scenes at the same time (1–8)"),
           h("input", { id: "fsWorkers", type: "number", min: 1, max: 8, value: 4 })),
         h("div", { class: "field span-2" }, h("label", { class: "muted" }, h("input", { id: "fsReplace", type: "checkbox", style: "width:auto;margin-right:8px" }),
@@ -704,12 +709,17 @@ function stage2() {
         }));
     }));
 }
+// MiniMax frame sizes at a 16:9 frame (the shape of each edit follows the frame before it)
+const MINIMAX_SIZES = [[1, "1 MP · 1312×736 (default)"], [4, "4 MP · 2848×1600"], [8, "8 MP · 3872×2176"], [16, "16 MP · 5632×3168"], [24, "24 MP · 6656×3744"]];
+// read the MiniMax fields before run() redraws the page: a redraw puts every field back to its default
+const minimaxSettings = () => ({ minimax_megapixels: Number($("#fsMp").value), minimax_steps: Number($("#fsSteps").value),
+  minimax_cfg: Number($("#fsCfg").value), minimax_seed: Number($("#fsSeed").value), minimax_enhance: $("#fsEnhance").checked });
 const draftKey = (sid, phase) => `${state.id}/${sid}/${phase}`;
 function regenerateFrame(sid, phase, exists) {
   const mini = phase !== "start";
   const fp = state.framePrompts?.[sid]?.[phase], draft = state.frameDrafts[draftKey(sid, phase)];
   const shown = draft ?? (mini ? fp?.minimax ?? "" : fp?.prompt);                   // what the box holds: the MiniMax prompt is sent as it is
-  const body = { image_quality: $("#fsQuality").value, minimax_enhance: $("#fsEnhance").checked,
+  const body = { image_quality: $("#fsQuality").value, ...minimaxSettings(),
     prompt: mini ? (shown || "") : (draft != null && draft !== fp?.prompt ? draft : "") };   // read before run() redraws the page
   return confirmAction(`${exists ? "Draw" : "Generate"} the ${phase} frame of ${sid} ${exists ? "again " : ""}with ${mini ? "MiniMax H3-Image, as an edit of the frame before it" : "GPT image"}?\n`
     + (exists ? "The current frame is replaced (kept if this fails). " : "") + "The frames after it and any rendered clips are not touched, so render again if they should follow.", "Regenerate")

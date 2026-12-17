@@ -17,7 +17,7 @@ from PIL import Image
 
 from . import config, enhancer, sizes
 from .comfy import ComfyClient, ComfyError
-from .engine import Engine, RequestError, check_mode, decode
+from .engine import Engine, RequestError, check_mode, check_settings, decode
 
 PREVIEW_SIDE = 2048                   # what the page shows; the full-size PNG is a download
 
@@ -39,12 +39,7 @@ class Studio:
               seed: int | None, pictures: list[bytes]) -> dict:
         """Validates, then renders in a background thread. Returns the job (poll it with `job`)."""
         mode, prompt = check_mode(mode, prompt, len(pictures))
-        if megapixels not in sizes.MEGAPIXELS:
-            raise RequestError(f"megapixels must be one of {sizes.MEGAPIXELS}")
-        if not 1 <= steps <= 100:
-            raise RequestError("steps must be between 1 and 100")
-        if not 0 <= cfg <= 20:
-            raise RequestError("cfg must be between 0 and 20")
+        check_settings(megapixels, steps, cfg)
         if mode == enhancer.TEXT_TO_IMAGE and aspect_ratio not in sizes.RATIOS:
             raise RequestError(f"aspect_ratio must be one of {list(sizes.RATIOS)}")
         decoded = [decode(d, i) for i, d in
