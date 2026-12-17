@@ -92,6 +92,11 @@ async function run(title, text, fn) {
 // A file's URL carries the time it last changed (from the project status), so the browser keeps what it already has
 // across reloads and fetches only the frames and clips that really changed. (A fresh ?t=Date.now() on every load
 // made it download every image again.)
+// Images are fetched only for the scenes you open (Load images), never all at once: a project has three full-size
+// frames per scene. Kept in memory only, so a reload starts with nothing loaded.
+const loadedScenes = () => state.loaded ??= new Set();
+const showImages = (...ids) => ids.forEach(id => loadedScenes().add(id));
+const megabytes = rels => { const b = rels.reduce((n, r) => n + (state.status?.file_bytes?.[r] || 0), 0); return b ? ` (${(b / 1048576).toFixed(1)} MB)` : ""; };
 const media = rel => `/frame-slice/files/${state.id}/${rel}?v=${state.status?.mtimes?.[rel] ?? 0}`;
 
 // Live progress while a long stage blocks the request: poll the project status
@@ -138,7 +143,7 @@ function restoreBrief(m) {
     language: m.language || "English", format: m.format || "narrated" });
 }
 function setProject(id) {
-  state.id = id; state.manifest = state.status = null; state.log = "";
+  state.id = id; state.manifest = state.status = null; state.log = ""; state.loaded = new Set(); state.showSheet = false;
   state.draftFor = null;                      // the draft now comes from this project
   try { id ? localStorage.setItem("atlas_frame_slice", id) : localStorage.removeItem("atlas_frame_slice"); } catch { /* blocked */ }
   if (id) refresh().then(() => go(2)); else renderAll();
@@ -621,7 +626,9 @@ function stage2() {
   };
   const sheetPanel = !sh.configured ? null : h("div", { class: "panel" }, h("h3", {}, "Style sheet"),
     h("p", { class: "muted" }, "One reference page with the palette, characters and props. Review it: every scene's start frame is generated from it, so fix the sheet before generating frames."),
-    sh.exists ? h("a", { href: media("images/style_sheet.png"), target: "_blank" }, h("img", { src: media("images/style_sheet.png"), alt: "style sheet", loading: "lazy", decoding: "async", style: "width:100%;border-radius:12px;border:1px solid var(--line)" }))
+    sh.exists ? (state.showSheet
+        ? h("a", { href: media("images/style_sheet.png"), target: "_blank" }, h("img", { src: media("images/style_sheet.png"), alt: "style sheet", style: "width:100%;border-radius:12px;border:1px solid var(--line)" }))
+        : h("div", { class: "empty-state" }, "Style sheet not loaded ", h("button", { class: "button small", onclick: () => { state.showSheet = true; renderAll(); } }, `Show it${megabytes(["images/style_sheet.png"])}`)))
       : h("div", { class: "empty-state" }, "Not generated yet"),
     h("div", { class: "approval-bar" },
       h("div", { class: "field", style: "max-width:160px" }, h("label", {}, "Quality"),
@@ -665,10 +672,15 @@ function stage2() {
     ...state.manifest.scenes.map((sc, i) => {
       const st = state.status.scenes[i];
       const phases = Object.keys(st.frames);
+      const shown = loadedScenes().has(sc.id), rels = phases.filter(p => st.frames[p]).map(p => `images/${sc.id}_${p}.png`);
       return h("div", { class: "panel" },
         h("h3", {}, `${sc.id} — ${sc.title || ""}`),
+        rels.length > 0 && h("div", { class: "actions" }, shown
+          ? h("button", { class: "button small", onclick: () => { loadedScenes().delete(sc.id); renderAll(); } }, "Hide images")
+          : h("button", { class: "button small primary", onclick: () => { showImages(sc.id); renderAll(); } }, `Load images${megabytes(rels)}`)),
         h("div", { class: "frames3", style: `grid-template-columns:repeat(${phases.length},1fr)` }, ...phases.map(p => h("figure", {},
-          st.frames[p] ? h("a", { href: media(`images/${sc.id}_${p}.png`), target: "_blank" }, h("img", { src: media(`images/${sc.id}_${p}.png`), alt: `${sc.id} ${p}`, loading: "lazy", decoding: "async" }))
+          st.frames[p] ? (shown ? h("a", { href: media(`images/${sc.id}_${p}.png`), target: "_blank" }, h("img", { src: media(`images/${sc.id}_${p}.png`), alt: `${sc.id} ${p}`, decoding: "async" }))
+              : h("div", { class: "missing" }, "Image not loaded"))
             : h("div", { class: "missing" }, st.upload.includes(p) ? "Waiting for your upload" : "Not generated"),
           h("figcaption", { class: "fig-cap" }, h("span", {}, PHASE_LABEL[p], st.upload.includes(p) ? " · yours" : ""),
             !st.upload.includes(p) && h("button", { class: "button small", disabled: state.working || !state.caps.image_api_key || (p !== "start" && !state.caps.minimax_image),
@@ -734,10 +746,10 @@ function regenerateFrame(sid, phase, exists) {
     prompt: mini ? (shown || "") : (draft != null && draft !== fp?.prompt ? draft : "") };   // read before run() redraws the page
   return confirmAction(`${exists ? "Draw" : "Generate"} the ${phase} frame of ${sid} ${exists ? "again " : ""}with ${mini ? "MiniMax H3-Image, as an edit of the frame before it" : "GPT image"}?\n`
     + (exists ? "The current frame is replaced (kept if this fails). " : "") + "The frames after it and any rendered clips are not touched, so render again if they should follow.", "Regenerate")
-    .then(ok => ok && run("Regenerating frame", `${sid} ${phase}…`, async () => {
+    .then(ok => ok && (showImages(sid), run("Regenerating frame", `${sid} ${phase}…`, async () => {
       const out = await post(`/projects/${state.id}/frames/${sid}/${phase}/regenerate`, body);
       state.log = out.log;
-    }));
+    })));
 }
 // Edit image (start frame): GPT gets the current start frame as its reference and only the change you wrote
 function editFrame(sid) {
@@ -750,10 +762,10 @@ function editFrame(sid) {
   }
   return confirmAction(`Edit the start frame of ${sid} with GPT image?\nThe current picture is the reference and only your change is applied; it is replaced (kept if this fails). `
     + "The frames after it and any rendered clips are not touched, so render again if they should follow. This is one paid image call.", "Edit")
-    .then(ok => ok && run("Editing frame", `${sid} start…`, async () => {
+    .then(ok => ok && (showImages(sid), run("Editing frame", `${sid} start…`, async () => {
       const out = await post(`/projects/${state.id}/frames/${sid}/start/edit`, { instruction, image_quality: quality });
       state.log = out.log;
-    }));
+    })));
 }
 function writePrompt(sid, phase) {
   delete state.frameDrafts[draftKey(sid, phase)];
@@ -762,6 +774,7 @@ function writePrompt(sid, phase) {
   });
 }
 function uploadFrame(sid, phase, file) {
+  showImages(sid);
   return run("Uploading", `${sid} ${phase}…`, async () => {
     const fd = new FormData();
     fd.append("file", file);
@@ -790,7 +803,7 @@ const sceneRenderButton = (sc, st) => {
   const framesReady = Object.values(st.frames).every(Boolean);
   return h("button", { class: "button primary", disabled: state.working || !framesReady || !state.caps.gpu_render,
     title: !framesReady ? "This scene needs all its frames first" : !state.caps.gpu_render ? "No reachable MiniMax server" : "Render only this scene's clips",
-    onclick: () => renderScene(sc.id) }, Object.values(st.clips).some(Boolean) ? "Re-render this scene" : "Render this scene");
+    onclick: () => renderScene(sc.id) }, Object.values(st.clips).some(Boolean) ? "Re-render this scene's clips (GPU)" : "Render this scene's clips (GPU)");
 };
 function stage3() {
   const root = $("#stage3");
@@ -832,7 +845,7 @@ function stage3() {
     ...state.manifest.scenes.map((sc, i) => h("div", { class: "panel" }, h("h3", {}, sc.id),
       h("div", { class: "actions" }, sceneRenderButton(sc, state.status.scenes[i])),
       h("div", { class: "clips2" }, ...Object.keys(state.status.scenes[i].clips).map(p => state.status.scenes[i].clips[p]
-        ? h("video", { controls: true, preload: "metadata", src: media(`clips/${sc.id}_${p}.webm`) })
+        ? h("video", { controls: true, preload: "none", src: media(`clips/${sc.id}_${p}.webm`) })
         : h("div", { class: "missing frames3", style: "display:block" }, h("div", { class: "missing" }, `Clip ${p.toUpperCase()} not rendered`)))))));
 }
 
@@ -944,7 +957,7 @@ function stage4() {
           h("button", { class: "button secondary", disabled: state.working, onclick: () => doAssemble(false) }, "Preview command"),
           h("button", { class: "button primary", disabled: state.working || s.clips_done < s.scenes.length || !state.caps.ffmpeg, onclick: () => doAssemble(true) }, "Assemble video"))), logBox()),
     s.final && h("div", { class: "panel" }, h("h3", {}, "Final video"),
-      h("video", { class: "player", controls: true, preload: "metadata", src: media("final/video.mp4") }),
+      h("video", { class: "player", controls: true, preload: "none", src: media("final/video.mp4") }),
       h("p", {}, h("a", { href: media("final/video.mp4"), download: "frame_slice.mp4" }, "Download"))));
 }
 
