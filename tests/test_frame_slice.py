@@ -325,6 +325,30 @@ def test_project_lists_the_prompt_of_every_generated_frame(client):
     assert "edit" not in row["start"] and row["start"]["prompt"]
     assert row["middle"]["edit"] and row["end"]["edit"]          # what MiniMax is told
     assert row["middle"]["prompt"] != row["middle"]["edit"]      # the full GPT prompt is shown apart
+    assert row["middle"]["minimax"] is None and "minimax" not in row["start"]   # nothing written for MiniMax yet
+
+
+def test_the_prompt_minimax_was_given_is_listed_and_can_be_written_before_drawing(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: {"image_api_key": True, "minimax_image": True})
+    pid = _create(client)
+    sid = _first_scene(client, pid)
+    url = f"/frame-slice/projects/{pid}/frames/{sid}/middle/minimax-prompt"
+    assert client.post(url, json={}).status_code == 409                          # the start frame it is written from is missing
+    (tmp_path / pid / "images").mkdir(exist_ok=True)
+    (tmp_path / pid / "images" / f"{sid}_start.png").write_bytes(_png())
+    seen = []
+
+    class Writer:
+        def write_prompt(self, instruction, source, target):
+            seen.append((instruction, source.name))
+            return "Edit <Picture 1>: <Subject 1> waves."
+    monkeypatch.setattr(frame_slice.h3, "make_minimax_frames", lambda *a: Writer())
+    r = client.post(url, json={})
+    assert r.status_code == 200 and r.json()["prompt"] == "Edit <Picture 1>: <Subject 1> waves."
+    assert seen[0][1] == f"{sid}_start.png" and "Keep everything else" in seen[0][0]
+    row = client.get(f"/frame-slice/projects/{pid}").json()["frame_prompts"][sid]
+    assert row["middle"]["minimax"] == "Edit <Picture 1>: <Subject 1> waves." and row["end"]["minimax"] is None
+    assert client.post(url.replace("middle", "start"), json={}).status_code == 422   # a GPT frame has none
 
 
 def test_regenerate_frame_picks_the_engine_by_phase_and_draws_only_that_frame(client, monkeypatch):

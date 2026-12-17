@@ -634,22 +634,30 @@ function stage2() {
             h("label", { class: `button small${state.working ? " disabled" : ""}` }, st.frames[p] ? "Replace" : "Upload",
               h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", style: "display:none", disabled: state.working,
                 onchange: e => e.target.files[0] && uploadFrame(sc.id, p, e.target.files[0]) })))))),
-        // what each generated frame is told, editable: the start frame's GPT prompt, a middle/end frame's edit instruction
+        // what each generated frame is told, editable: the start frame's GPT prompt, and for a middle/end frame the
+        // prompt MiniMax is really given (written by its prompt writer from the frame before; empty until then)
         ...phases.filter(p => !st.upload.includes(p)).map(p => {
           const fp = state.framePrompts?.[sc.id]?.[p];
           if (!fp) return null;
-          const edit = p !== "start", written = edit ? fp.edit : fp.prompt, key = draftKey(sc.id, p);
-          const box = h("textarea", { rows: edit ? 5 : 9, spellcheck: "false", disabled: !!fp.error,
+          const edit = p !== "start", written = edit ? (fp.minimax ?? "") : fp.prompt, key = draftKey(sc.id, p);
+          const before = p === "middle" ? "start" : "middle";
+          const box = h("textarea", { rows: edit ? 12 : 9, spellcheck: "false", disabled: !!fp.error,
+            placeholder: edit ? "Not written yet. MiniMax's prompt writer writes it from the frame before when this frame is generated; press “Write it now” to read it first." : "",
             oninput: e => { state.frameDrafts[key] = e.target.value; reset.disabled = e.target.value === written; } }, state.frameDrafts[key] ?? written);
           const reset = h("button", { class: "button small", disabled: (state.frameDrafts[key] ?? written) === written,
-            onclick: () => { delete state.frameDrafts[key]; box.value = written; reset.disabled = true; } }, "Reset to the written prompt");
-          return h("details", { class: "motion" },
-            h("summary", {}, h("b", {}, `${PHASE_LABEL[p]} frame prompt`), edit ? " — edit of the frame before it (MiniMax)" : " — GPT"),
+            onclick: () => { delete state.frameDrafts[key]; box.value = written; reset.disabled = true; } }, edit ? "Reset to the last prompt" : "Reset to the written prompt");
+          const write = edit && h("button", { class: "button small",
+            disabled: state.working || !state.caps.minimax_image || !st.frames[before],
+            title: !st.frames[before] ? `The ${before} frame does not exist yet: the prompt is written by looking at it` : "Look at the frame before it and write the prompt MiniMax would get (draws nothing)",
+            onclick: () => writePrompt(sc.id, p) }, written ? "Write it again" : "Write it now");
+          return h("details", { class: "motion", open: edit && !!written },
+            h("summary", {}, h("b", {}, edit ? `Prompt sent to MiniMax — ${PHASE_LABEL[p].toLowerCase()}` : `${PHASE_LABEL[p]} frame prompt`), edit ? " — an edit of the frame before it" : " — GPT"),
             fp.error ? h("pre", { class: "log" }, `Cannot be built: ${fp.error}`) : h("div", {},
-              h("p", { class: "muted" }, edit ? "Edit instruction. Change it, then press Regenerate on the frame above; MiniMax's prompt writer (if on) rewrites it after looking at the frame."
+              h("p", { class: "muted" }, edit ? "Exactly what MiniMax is given, with every character, object and background tagged. Change it and press Regenerate on the frame above: what is in this box is sent as it is. Empty: it is written from the frame before when the frame is generated."
                 : "GPT prompt. Change it, then press Regenerate on the frame above. The numbered “Image n” lines point at the attached pictures: keep them."),
-              box, h("div", { class: "actions" }, reset),
-              edit && h("details", {}, h("summary", { class: "muted" }, "Full GPT prompt (used when the frame engine is GPT)"), h("pre", { class: "log" }, fp.prompt))));
+              box, h("div", { class: "actions" }, write, reset),
+              edit && h("details", {}, h("summary", { class: "muted" }, "Instruction the prompt writer starts from, and the GPT prompt (used when the frame engine is GPT)"),
+                h("pre", { class: "log" }, `${fp.edit}\n\n— GPT prompt —\n${fp.prompt}`))));
         }),
         // the prompt the server will really send to H3 (built by the render's own function), dialogue included
         ...Object.keys(st.clips).map(k => {
@@ -665,14 +673,21 @@ const draftKey = (sid, phase) => `${state.id}/${sid}/${phase}`;
 function regenerateFrame(sid, phase, exists) {
   const mini = phase !== "start";
   const fp = state.framePrompts?.[sid]?.[phase], draft = state.frameDrafts[draftKey(sid, phase)];
+  const shown = draft ?? (mini ? fp?.minimax ?? "" : fp?.prompt);                   // what the box holds: the MiniMax prompt is sent as it is
   const body = { image_quality: $("#fsQuality").value, minimax_enhance: $("#fsEnhance").checked,
-    prompt: draft != null && draft !== (mini ? fp?.edit : fp?.prompt) ? draft : "" };   // read before run() redraws the page
+    prompt: mini ? (shown || "") : (draft != null && draft !== fp?.prompt ? draft : "") };   // read before run() redraws the page
   return confirmAction(`${exists ? "Draw" : "Generate"} the ${phase} frame of ${sid} ${exists ? "again " : ""}with ${mini ? "MiniMax H3-Image, as an edit of the frame before it" : "GPT image"}?\n`
     + (exists ? "The current frame is replaced (kept if this fails). " : "") + "The frames after it and any rendered clips are not touched, so render again if they should follow.", "Regenerate")
     .then(ok => ok && run("Regenerating frame", `${sid} ${phase}…`, async () => {
       const out = await post(`/projects/${state.id}/frames/${sid}/${phase}/regenerate`, body);
       state.log = out.log; state.bust = Date.now();
     }));
+}
+function writePrompt(sid, phase) {
+  delete state.frameDrafts[draftKey(sid, phase)];
+  return run("Writing the MiniMax prompt", `${sid} ${phase}: the prompt writer is looking at the frame before it…`, async () => {
+    await post(`/projects/${state.id}/frames/${sid}/${phase}/minimax-prompt`, {});
+  });
 }
 function uploadFrame(sid, phase, file) {
   return run("Uploading", `${sid} ${phase}…`, async () => {

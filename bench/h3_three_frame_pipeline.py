@@ -516,22 +516,43 @@ MINIMAX_KEEP = ("Keep everything else exactly the same: the same characters, fac
                 "background and composition.")
 
 
+def minimax_prompt_path(out: Path, sid: str, phase: str) -> Path:
+    return out / "minimax_prompts" / f"{sid}_{phase}.txt"
+
+
+def saved_minimax_prompt(out: Path, sid: str, phase: str) -> str | None:
+    """The prompt MiniMax was last given for this frame (or the one written for it to see), if there is one."""
+    path = minimax_prompt_path(out, sid, phase)
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
 class MinimaxFrames:
-    """Draws a frame as an edit of the frame before it on MiniMax H3-Image (h3_image_studio, on a ComfyUI server)."""
+    """Draws a frame as an edit of the frame before it on MiniMax H3-Image (h3_image_studio, on a ComfyUI server).
+    The prompt it is given is written first (`write_prompt`) so it can be shown, kept and changed, then used as it is."""
 
     def __init__(self, engine, megapixels: float, seed: int, enhance: bool):
         self.engine, self.megapixels, self.seed, self.enhance = engine, megapixels, seed, enhance
 
-    def draw(self, instruction: str, source: Path, target: Path) -> None:
+    @staticmethod
+    def _source(source: Path, target: Path) -> bytes:
         if not source.is_file():
             raise FileNotFoundError(f"Missing reference image for {target.name}: {source}")
+        return source.read_bytes()
+
+    def write_prompt(self, instruction: str, source: Path, target: Path) -> str:
+        """What MiniMax will be given: the prompt writer's rewrite of `instruction` after looking at `source`
+        (every character, object and background tagged), or `instruction` itself when the writer is off."""
+        picture = self._source(source, target)
+        return self.engine.edit_prompt(picture, instruction) if self.enhance else instruction
+
+    def draw(self, prompt: str, source: Path, target: Path) -> None:
+        picture = self._source(source, target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(self.engine.edit(source.read_bytes(), instruction, megapixels=self.megapixels,
-                                            seed=self.seed, enhance=self.enhance))
+        target.write_bytes(self.engine.edit(picture, prompt, megapixels=self.megapixels, seed=self.seed))
         print(f"Saved {target}")
 
 
-def make_minimax_frames(args: argparse.Namespace) -> MinimaxFrames:
+def make_minimax_frames(megapixels: float, seed: int, enhance: bool) -> MinimaxFrames:
     sys.path.insert(0, str(ROOT))
     from h3_image_studio import config
     from h3_image_studio.comfy import ComfyClient
@@ -539,7 +560,7 @@ def make_minimax_frames(args: argparse.Namespace) -> MinimaxFrames:
     comfy = ComfyClient(config.COMFY_URL)
     if not comfy.is_up():
         raise RuntimeError(f"MiniMax H3-Image: ComfyUI is not reachable at {config.COMFY_URL} (set H3_COMFY_URL)")
-    return MinimaxFrames(Engine(comfy), args.minimax_megapixels, args.seed, args.minimax_enhance)
+    return MinimaxFrames(Engine(comfy), megapixels, seed, enhance)
 
 
 def edit_instruction(data: dict, scene: dict, phase: str) -> str:
@@ -631,8 +652,13 @@ def generate_scene_frames(client, args: argparse.Namespace, data: dict, scene: d
             raise FileNotFoundError(f"{sid} {phase} is marked as yours but is missing: upload it to {target}")
         written = getattr(args, "prompt", None)       # your own wording for the one frame --phase names
         if minimax is not None and phase in MINIMAX_PHASES:
-            previous = "start" if phase == "middle" else "middle"
-            minimax.draw(written or edit_instruction(data, scene, phase), frame_path(out, sid, previous), target)
+            source = frame_path(out, sid, "start" if phase == "middle" else "middle")
+            # your wording for a MiniMax frame is its finished prompt: it is used as it is, not written again
+            prompt = written or minimax.write_prompt(edit_instruction(data, scene, phase), source, target)
+            minimax.draw(prompt, source, target)
+            path = minimax_prompt_path(out, sid, phase)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(prompt, encoding="utf-8")
             continue
         references = (
             ([sheet_path(out)] if "sheet" in data else [args.style_reference] if args.style_reference else [])
@@ -1468,7 +1494,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--phase", choices=PHASES,
                         help="frames: generate only this frame of the selected scenes (the others are left as they are)")
     parser.add_argument("--prompt", help="frames: use this text instead of the written prompt for the frame --phase names "
-                                         "(one --scene): the GPT prompt, or the edit instruction for a MiniMax frame")
+                                         "(one --scene): the GPT prompt, or the finished prompt for a MiniMax frame (used as it is, not written again)")
     parser.add_argument("--style-reference", type=Path)
     parser.add_argument("--frame-engine", choices=FRAME_ENGINES, default="gpt",
                         help="gpt: every frame on the OpenAI image API; gpt_minimax: start frames on OpenAI, "
@@ -1515,7 +1541,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.stage == "sheet":
             generate_sheet(args, data, out)
         elif args.stage == "frames":
-            minimax = make_minimax_frames(args) if args.frame_engine == "gpt_minimax" and args.execute else None
+            minimax = make_minimax_frames(args.minimax_megapixels, args.seed, args.minimax_enhance) if args.frame_engine == "gpt_minimax" and args.execute else None
             generate_frames(args, data, scenes, out, minimax=minimax)
         elif args.stage == "review":
             review_frames(data, out)
