@@ -1,4 +1,9 @@
-# Setup and running the pipeline
+# Studio pipeline: setup and running
+
+Setup, environment and a worked example for the **studio** pipeline (`/pipeline/*`, UI at
+`/studio/`). The other two pipelines have their own guides: [PDF review](pdf-review-pipeline.md)
+and [Frame slice](frame-slice-pipeline.md). Commands assume you are in the repo's root
+folder.
 
 ---
 
@@ -107,13 +112,10 @@ What's in it, and why:
 | `python-multipart`               | **not imported directly** — FastAPI requires it for `Form()`/`UploadFile` in `/pipeline/upload`. Missing it fails at request time, not import time.                                                                                                                                  |
 | `pydantic>=2.7`                  | v2 only (`model_validate`, `model_dump`, `ConfigDict`)                                                                                                                                                                                                                               |
 | `python-dotenv`                  | `app/config.py` loads `.env` at import                                                                                                                                                                                                                                               |
-| `google-genai`                   | Gemini image, Veo, Lyria **and** diarization                                                                                                                                                                                                                               |
-| `openai`                         | the director (GPT-4o, structured outputs), PDF review script synthesis, visual-slide selection, and vision-based crop-coordinate suggestions                                                                                                                                                                                     |
+| `google-genai`                   | Lyria and diarization |
+| `openai`                         | the director (GPT-4o, structured outputs) and image generation                                                                                                                                                                                     |
 | `elevenlabs`                     | speech-to-speech + the paginated voice list                                                                                                                                                                                                                                          |
-| `azure-cognitiveservices-speech` | only for `tts_provider="azure"`                                                                                                                                                                                                                                                      |
-| `requests`                       | Kie video requests and downloading S3/CloudFront PDFs for review                                                                                                                                                                                                                      |
 | `Pillow`                         | `boxed` subtitles and cartoon-title glyph metrics                                                                                                                                                                                                                                    |
-| `PyMuPDF`                        | PDF text extraction, slide rendering, and local source-image cropping                                                                                                                                                                                                                 |
 | `faster-whisper`                 | **optional.** Only for `diarizer="whisper"` and `bench/diarize_local.py`. Commented out in `requirements.txt`: the import is inside `diarize()`, so the pipeline runs fine without it, and installing it pulls in ctranslate2 + av + onnxruntime and downloads a model on first use. |
 
 ### Running the tests
@@ -123,9 +125,9 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest
 ```
 
-276 tests, about a quarter of a second, **no network, no API keys, no ffmpeg, no
+The suite (647 tests at last count), **no network, no API keys, no ffmpeg, no
 credits**. Safe to run on every save — that's the point. It covers the pipeline's
-decision-making logic: blueprint validation, placeholder resolution, Veo routing,
+decision-making logic: blueprint validation, placeholder resolution, scene routing,
 audio alignment, subtitle timing, cost recording, resume semantics, and whether
 request flags actually reach the clients they configure.
 
@@ -151,12 +153,10 @@ renderer, and every client — see
 
 ### Version-sensitive notes
 
-- **`google-genai`** is the sharp one. Three surfaces here are version-dependent and
-  the code says so in comments: Veo model ids (`veo-3.1-fast-generate-preview`,
-  `veo-3.1-lite-generate-preview`), the `generate_videos` / `operations.get`
-  shape, and how an image comes back from `generate_content`
-  (`part.inline_data.data`). If a live run fails with an attribute error inside a
-  client, this is why. Pin whatever version you verify against.
+- **`google-genai`** is version-dependent where it is used (Lyria music and the
+  diarizer); the code says so in comments. If a live run fails with an attribute
+  error inside one of those clients, this is why. Pin whatever version you verify
+  against.
 - **`elevenlabs`** — the client is accessed via `voices.search(...)` and
   `speech_to_speech.convert(...)`. `_get()` in the STS client deliberately handles
   both object and dict responses because the SDK has changed shape across versions.
@@ -173,29 +173,22 @@ renderer, and every client — see
 Copy `.env` and fill it in. **Never commit it** — it's already in `.gitignore`.
 
 ```bash
-# Required for images, Veo, Lyria and diarization
+# Required for Lyria music and diarization
 HEYHI_GEMINI_API_KEY=
 
-# Required for the director (GPT-4o) and for PDF review
+# Required for the director (GPT-4o) and for image generation
 OPENAI_API_KEY=
 
 # Required for the default audio path
 HEYHI_ELEVENLABS_API_KEY=
 
-# Required only for tts_provider=azure
-HEYHI_AZURE_SPEECH_KEY=
-HEYHI_AZURE_SPEECH_REGION=
-
-# Video (default provider minimax_h3): base URL of the company GPU server running
+# Video (MiniMax H3): base URL of the company GPU server running
 # sd-server with the H3 Ref2VA model. No API key; reachable over Tailscale.
 MINIMAX_H3_URL=http://100.104.69.66:8001
 # Optional: a second server with the FL2VA model for first-frame scenes
 # MINIMAX_H3_FL2VA_URL=
 # Optional tuning: ATLAS_H3_RESOLUTION (480P), ATLAS_H3_STEPS (8),
 # ATLAS_H3_COMPRESSION (50), ATLAS_H3_TIMEOUT_S (1800)
-
-# Required only for PDF-review character images (kie.ai Nano Banana)
-KIE_API_KEY=
 
 ```
 
@@ -213,16 +206,12 @@ not as a crash at boot — clients are built lazily behind seams for that reason
 | `ATLAS_AUDIO_LIB`       | `<storage_root>/../audio_library`     | Audio library               |
 | `ATLAS_TRANSITIONS_DIR` | `asset/transitions`                   | Transition overlays         |
 | `ATLAS_IMAGE_BACKOFF`   | 2.0                                   | Image-gen retry backoff (s) |
-| `ATLAS_VEO_BACKOFF`     | 2.0                                   | Veo retry backoff (s)       |
-| `ATLAS_VEO_POLL_S`      | 10.0                                  | Veo poll interval (s)       |
 | `ATLAS_LYRIA_BACKOFF`   | 2.0                                   | Lyria retry backoff (s)     |
-| `OPENAI_PDF_MODEL`      | `gpt-5.4-mini`                        | PDF review AI model         |
 
-The legacy `HEYHI_OPENAI_API_KEY` name is still unused. The PDF review workflow
-uses the standard `OPENAI_API_KEY` name instead. `HEYHI_DEEPSEEK_API_KEY`, the
-credential-based S3 group and `HEYHI_DIRECTOR_PROVIDER` /
-`HEYHI_DIRECTOR_MODEL` also remain unused. PDF review can download a public or
-presigned S3 URL, but all run artifacts are still stored locally.
+`HEYHI_OPENAI_API_KEY` is an alternative name that Frame slice reads; the studio
+uses `OPENAI_API_KEY`. `HEYHI_DEEPSEEK_API_KEY`, the credential-based S3 group and
+`HEYHI_DIRECTOR_PROVIDER` / `HEYHI_DIRECTOR_MODEL` are unused. All run artifacts are
+stored locally. PDF-review variables are in [pdf-review-pipeline.md §7](pdf-review-pipeline.md).
 
 ### Working directory matters
 
@@ -281,8 +270,8 @@ wav — authored entries survive even when their sample hasn't been generated ye
 
 // audio_library
 { "audio_id": "en_us_female_warm",
-  "voice_name": "en-US-JennyNeural",          // Azure short name
-  "voice_id_elevenlabs": "cgSgspJ2msm6clMCkdW9",   // optional; null = Azure-only
+  "voice_name": "Jenny",                       // required by the index schema; not used for ElevenLabs voices
+  "voice_id_elevenlabs": "cgSgspJ2msm6clMCkdW9",   // the ElevenLabs voice used for this entry
   "language": "en-US",                         // BCP-47, validated
   "sample_path": "en_us_female_warm.wav" }
 ```
@@ -290,10 +279,8 @@ wav — authored entries survive even when their sample hasn't been generated ye
 Both ids must be `snake_case` (`^[a-z][a-z0-9_]*$`). Paths are **relative to the
 library root** so the tree can move without rewrites.
 
-Note the two ID namespaces. `voice_name` is Azure's, `voice_id_elevenlabs` is
-ElevenLabs'. `audio_providers` picks the right column via `provider.voice_field`. An
-entry with no `voice_id_elevenlabs` is rejected at `/pipeline/scenes` with
-`tts_provider=elevenlabs` — before any spend.
+`voice_id_elevenlabs` is the ElevenLabs voice the pipeline uses. An entry without one
+is rejected at `/pipeline/scenes` before any spend.
 
 `asset/transitions/index.json` is authored by hand, not scanned. A listed file that
 doesn't exist raises `RenderError`; a missing index is fine (transitions skipped).
@@ -312,15 +299,14 @@ Interactive docs at `http://localhost:8000/docs`. Liveness at `/health`.
 
 | URL | What |
 | --- | --- |
-| `/` | Mode picker: **Default** (text source, `/pipeline/*` API) or **Presentation** (PDF deck) |
-| `/studio/` | Default-pipeline UI: config, director, cast, assets, scenes, music, render, with a live cost panel |
-| `/pdf-review/` | Presentation (PDF) prototype |
+| `/` | Mode picker for the three pipelines (see the [README](../README.md#the-three-pipelines)) |
+| `/studio/` | Studio UI: config, director, cast, assets, scenes, music, render, with a live cost panel |
 
 Studio keeps no state of its own beyond the last `run_id` in `localStorage`. Every
 screen is rebuilt from `GET /pipeline/status`, so refreshing the page, or opening
 an older run from the picker, lands on the right step. Paid buttons only ever run
 from a click, and *Regenerate* asks for confirmation first. Studio always selects
-voices from ElevenLabs (`voice_source=elevenlabs`, `tts_provider=elevenlabs`).
+voices from ElevenLabs (`voice_source=elevenlabs`).
 
 Read-only endpoints the UI uses (free, no network except `/pipeline/audios`):
 
@@ -361,7 +347,7 @@ echo "run_id = $RUN"
 curl -s -X POST $BASE/pipeline/upload \
   -F "run_id=$RUN" -F "file=@bench/sources/hr_policies.txt"
 
-# ── L2  💸 1 Gemini call per attempt ──────────────────────────────
+# ── L2  💸 1 director call per attempt ─────────────────────────────
 curl -s -X POST $BASE/pipeline/direct \
   -H 'Content-Type: application/json' \
   -d "{\"run_id\":\"$RUN\",\"max_retries\":2}"
@@ -373,7 +359,7 @@ spends real money on whatever the blueprint says.
 ```bash
 python3 -m json.tool _storage/atlas_storyboard/$RUN/blueprint.json | less
 
-# Free dry run: exactly what each scene would send to Veo
+# Free dry run: exactly what each scene would send to the video model
 python -m bench.inspect_veo_payloads --run _storage/atlas_storyboard/$RUN
 ```
 
@@ -406,16 +392,12 @@ curl -s -X POST $BASE/pipeline/assets \
 
 **Look at the PNGs before continuing** — `backgrounds/` and `start_frame/`. This is
 where character likeness drift shows up, and it's much cheaper to catch here than
-after nine Veo calls.
+after nine video clips.
 
 ```bash
-# ── L5 + L6  💸 the expensive one: 1 Veo call per scene ───────────
+# ── L5 + L6  💸 the slow one: 1 video clip per scene (MiniMax H3) ──
 curl -s -X POST $BASE/pipeline/scenes \
-  -H 'Content-Type: application/json' -d "{
-    \"run_id\": \"$RUN\",
-    \"tts_provider\": \"elevenlabs\",
-    \"video_provider\": \"gemini\"
-  }"
+  -H 'Content-Type: application/json' -d "{\"run_id\":\"$RUN\"}"
 
 # ── L7  💸 1 Lyria call ───────────────────────────────────────────
 curl -s -X POST $BASE/pipeline/music \
@@ -434,9 +416,10 @@ The flags that matter when you're debugging:
 
 ```bash
 # Re-run ONLY the audio layer from the preserved pristine clips.
-# No Veo call, no video spend. Requires a prior full run (veo_raw/ must exist).
+# No video generation. Requires a prior full run (veo_raw/, the folder of pristine
+# clips, must exist; the folder name is historical).
 curl -X POST $BASE/pipeline/scenes -H 'Content-Type: application/json' \
-  -d "{\"run_id\":\"$RUN\",\"tts_only\":true,\"tts_provider\":\"elevenlabs\"}"
+  -d "{\"run_id\":\"$RUN\",\"tts_only\":true}"
 
 # Re-render. Free, always safe.
 curl -X POST $BASE/pipeline/render -H 'Content-Type: application/json' \
@@ -447,7 +430,7 @@ curl -X POST $BASE/pipeline/assets -H 'Content-Type: application/json' \
   -d "{\"run_id\":\"$RUN\",\"force\":true}"
 
 # PICK UP A STAGE THAT DIED PART WAY. Keeps everything already on disk and
-# generates only what is missing — the clips in veo_raw/ are already paid for.
+# generates only what is missing — the clips already in veo_raw/ are kept.
 # This is the one to reach for after a 502 mid-run.
 curl -X POST $BASE/pipeline/scenes -H 'Content-Type: application/json' \
   -d "{\"run_id\":\"$RUN\",\"resume\":true}"
@@ -475,7 +458,7 @@ than a guess:
 | neither         | `409` if the stage already has output  | the safe default          |
 | `resume=true`   | keep what exists, generate the rest    | a stage crashed part way  |
 | `force=true`    | throw it all away and regenerate       | you edited the blueprint  |
-| `tts_only=true` | replay L6 over `veo_raw/`, no Veo call | tuning voice or subtitles |
+| `tts_only=true` | replay L6 over `veo_raw/`, no video call | tuning voice or subtitles |
 
 **One scene at a time.** `POST /pipeline/scenes` with `"scene_id": "<id>"` generates
 (or, if it already exists, regenerates) just that scene — video, then voice for a
@@ -496,10 +479,8 @@ so after editing a blueprint the flag you want is `force`.
 The response reports `reused` — how many artifacts were skipped. If you resume
 and `reused` is 0, nothing was on disk to keep and you just paid for the lot.
 
-A rough sense of where the money goes on a 9-scene run: ~$4.20 of Veo against ~6
-image calls, 9 STS calls, 9 diarization calls and 1 Lyria call — cents, all told.
-**Video dominates by an order of magnitude**, which is exactly why `veo_raw/`,
-`tts_only` and `resume` exist.
+Video generation is the slowest stage by far (GPU time on the company server), which is
+exactly why `veo_raw/`, `tts_only` and `resume` exist.
 
 Rates live in one table, `app/costs.PRICING`, transcribed from
 [cost.md](../cost.md) with a `PRICING_LAST_CHECKED` stamp. `GET /pipeline/cost`
@@ -519,7 +500,7 @@ python -m app.pipeline.image_gen --run _storage/atlas_storyboard/$RUN \
 # L3 patch only
 python -m app.pipeline.patch_blueprint --run _storage/atlas_storyboard/$RUN
 
-# Veo payload inspection — no network, no credits
+# Video request inspection — no network, no credits
 python -m bench.inspect_veo_payloads --run _storage/atlas_storyboard/$RUN
 
 # Diarization accuracy, free and local
@@ -541,12 +522,12 @@ python -m bench.diarize_local --video path/to/clip.mp4 --expected "the exact wor
 | `422 force and resume are mutually exclusive`             | Pick one. `resume` after a crash, `force` after a blueprint edit.                                                            |
 | `409 run /pipeline/select first`                          | L4/L5 need the resolved blueprint, not just the director's.                                                                  |
 | `422 {"errors": [...]}`                                   | Selection or voice resolution problem. The list is specific.                                                                 |
-| `VeoRouteError: incoherent task/model`                    | Blueprint edited by hand; `task`/`model` no longer match `reference_from`.                                                   |
-| `Veo returned no video (filtered/blocked)`                | Safety filter. Usually a prompt Veo read as depicting a real person or restricted content.                                   |
+| `VeoRouteError: incoherent task/model`                    | Blueprint edited by hand; `task`/`model` no longer match `reference_from`. (The class name is historical.)                   |
+| `video model returned no video`                           | The video server rejected or failed the clip. Check the server and the prompt.                                               |
 | Subtitles are blank boxes                                 | Language needs a script font that isn't installed. Check `font_warning` on the render response.                              |
 | `RenderError: title font not found`                       | Cartoon style, and the server wasn't started from the repo root.                                                             |
 | Transitions missing, no error                             | Same cause, quiet failure. Set `ATLAS_TRANSITIONS_DIR` absolute.                                                             |
 | `'ffmpeg' not found on PATH`                              | Install ffmpeg.                                                                                                              |
 | `TypeError: unsupported operand type(s) for \|` at import | Python < 3.11.                                                                                                               |
 | Voice changes between scenes                              | Two `audio_id`s for one `char_id` — should have been caught; check `selections.json`.                                        |
-| A visible jump at a scene cut                             | The `scene:<prev>` continuity chain. Check `scenes/_lastframe_<prev>.png` — that's the exact frame Veo was seeded with.      |
+| A visible jump at a scene cut                             | The `scene:<prev>` continuity chain. Check `scenes/_lastframe_<prev>.png` — that's the exact frame the video model was seeded with.      |

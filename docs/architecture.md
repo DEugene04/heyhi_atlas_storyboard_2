@@ -2,8 +2,14 @@
 
 How a training document becomes a video, and which file does what.
 
-> Written from the code in `new_code_v2` as of 2026-07-30. Where something is an
+> Describes the **studio pipeline**: the default `/pipeline/*` API and its `/studio/` UI.
+> Written from the code in `new_code_v2`, re-checked 2026-12-16. Where something is an
 > inference rather than something the code states, it says **Assumption**.
+>
+> The repo holds two other pipelines that share some of this code: **PDF review**
+> (`/pdf-review/`, `app/pdf_review.py`) and **Frame slice** (`/frame-slice/`,
+> `app/frame_slice*.py`, `bench/h3_three_frame_pipeline.py`). They are not described
+> here; see the [README](../README.md#the-three-pipelines) for how the three relate.
 
 ---
 
@@ -95,7 +101,8 @@ validator, not the layers downstream.
 ## 2. Module map
 
 ```
-main.py                          the 12 endpoints; precondition checks; error mapping
+main.py                          the /pipeline/* endpoints (17: 8 POST stages, 9 GET
+                                 reads) and the router wiring; precondition checks; error mapping
 app/
   config.py                      DirectorConfig knobs + the ONLY Gemini key read
   schemas.py                     blueprint v3 models AND the HTTP request models
@@ -148,15 +155,19 @@ network.
 | --------------------------- | ----------------------------------------------------- | ----------------------------------------------- |
 | Gemini 2.5 Flash (director) | `director.GeminiDirector.complete`                    | 1 call per attempt, up to `max_retries + 1`     |
 | OpenAI gpt-image-2          | `image_gen.OpenAIImageClient.generate`                | 1 per background + 1 per start frame (+ retries) |
-| Veo 3.1 Fast / Lite         | `video_veo_client.GeminiVeoClient.generate`           | 1 per scene                                     |
+| MiniMax H3 on the company GPU (**default** `video_provider`) | `video_minimax_h3_client.MinimaxH3SceneClient` | 1 per scene; no per-call fee, GPU time on our box |
+| Veo 3.1 Fast / Lite (`video_provider=gemini`) | `video_veo_client.GeminiVeoClient.generate` | 1 per scene                          |
 | ElevenLabs STS              | `sts_elevenlabs_client.ElevenLabsSTSClient.convert`   | 1 per speaking scene                            |
 | Azure TTS                   | `tts_azure_client.AzureTTSClient.tts`                 | 1 **per phrase** per speaking scene             |
 | Gemini 2.5 Flash (diarize)  | `external_tts.GeminiDiarizer.diarize`                 | 1 per speaking scene, **on both audio paths**   |
 | Google Lyria 3 Clip         | `music_lyria_client.GeminiLyriaClient.generate_music` | 1 per run                                       |
 
-Veo spend is recorded in `cost_log.jsonl`. Nothing else is. `/pipeline/scenes`
-returns the sum of that file, so the reported `total_cost_usd` is **video only** —
-it excludes image, TTS, diarization and music.
+Every layer above records its spend to `cost_log.jsonl` through `app/costs.py`
+(L2 director tokens, L4 image tokens, L5 Veo, L6 ElevenLabs / Azure / diarizer tokens,
+L7 Lyria). `/pipeline/scenes` returns the sum of the **whole file**, so
+`total_cost_usd` is the run's total so far, not video only; `GET /pipeline/cost`
+gives the breakdown by layer and model. Check its `unpriced` list before trusting a
+total: usage with no rate in `PRICING` is an undercount.
 
 ---
 
@@ -262,6 +273,12 @@ is verified.
 
 `POST /pipeline/scenes` runs both layers in one loop, alternating per scene.
 
+> **Which video model runs.** `video_provider` defaults to `minimax_h3` (the company
+> GPU, `MINIMAX_H3_URL`); `gemini` selects Veo. The routing table below and the
+> "Veo" wording in this section describe the task shape (every scene is an
+> image-to-video seeded from one image); both providers implement it. Env knobs for H3
+> are in the header of `app/clients/video_minimax_h3_client.py`.
+
 **Routing** is derived entirely from the `reference_from` prefix
 (`director.ROUTE_BY_PREFIX`), and `scene_gen.route()` re-checks it at generation
 time — the last gate before a billable call:
@@ -295,6 +312,10 @@ during it; seeding from the untrimmed frame would start the next scene from a
 moment the viewer never sees, and the cut would jump. So the order is strictly
 generate → scene layer → generate, and scenes layer must finish writing `scenes/<id>.mp4` before the
 next iteration starts.
+
+**B-Roll is silent.** After a B-Roll clip is saved, `strip_audio` removes the model's
+audio from `veo_raw/<id>.mp4` itself, so every later copy (resume, re-render) is
+silent too and Veo's ambience never clashes with the background music.
 
 **`veo_raw/` exists to make L6 re-runnable.** Every clip is saved pristine before
 anything touches it, so `tts_only=true` replays the whole audio layer with zero
@@ -381,8 +402,10 @@ mark a boundary. Which overlay is picked is seeded from a SHA-256 of `source.txt
 so the same input file always produces the same picks.
 
 **Subtitles** — `build_srt` converts per-scene L6 timings onto the merged timeline
-using **probed** durations (not blueprint lengths), floors every cue at 500ms, and
-clamps overlaps so two captions are never on screen at once. Four burn methods;
+using **probed** durations (not blueprint lengths), floors every cue at 500ms
+(`fit_cue`), merges cues too close to read separately and clamps overlaps so two
+captions are never on screen at once (`write_srt`). `fit_cue` and `write_srt` are
+shared with the Frame slice pipeline, so a change to caption timing affects both. Four burn methods;
 default `boxed` renders each cue to a transparent PNG with Pillow because neither
 libass nor drawtext can draw rounded corners.
 
