@@ -102,9 +102,10 @@ const media = rel => `/frame-slice/files/${state.id}/${rel}?v=${state.status?.mt
 // Live progress while a long stage blocks the request: poll the project status
 // (it is derived from the files on disk) and show done/total with a time estimate.
 const fmtDur = sec => { sec = Math.round(sec); return sec >= 3600 ? `${Math.floor(sec / 3600)}h ${String(Math.floor(sec % 3600 / 60)).padStart(2, "0")}m` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`; };
-async function trackProgress(kind, label) {
+// `only`: the scene ids being worked on (empty or left out: all of them), so the count is theirs, not the whole project's
+async function trackProgress(kind, label, only = []) {
   const count = st => {
-    const items = st.scenes.flatMap(sc => Object.values(sc[kind]));
+    const items = st.scenes.filter(sc => !only.length || only.includes(sc.id)).flatMap(sc => Object.values(sc[kind]));
     return { done: items.filter(Boolean).length, total: items.length };
   };
   const began = Date.now();
@@ -606,7 +607,7 @@ function stage2() {
       ? `Delete the selected scenes' existing frames and generate them all again with ${engineName(form.frame_engine)}?\nThis spends credits. Clips already rendered stay as they are, so render them again with “replace” too.`
       : `Generate ${missing} missing frame(s) with ${engineName(form.frame_engine)}?\nThis spends credits. Existing frames are kept.`, replace ? "Replace" : "Generate")) return;
     return run(execute ? "Generating frames" : "Planning frames", "Each frame is one image call; start → middle → end run in order…", async () => {
-      const stop = execute ? await trackProgress("frames", "frames ready") : () => {};
+      const stop = execute ? await trackProgress("frames", "frames ready", form.scene) : () => {};
       try {
       const out = await post(`/projects/${state.id}/frames`, { execute, ...form });
       state.log = out.log;
@@ -792,7 +793,7 @@ function renderScene(sid) {
   const st = state.status.scenes.find(x => x.id === sid), have = Object.values(st.clips).filter(Boolean).length, cfg = { ...renderCfg() };
   return confirmAction(`Render ${sid} with MiniMax H3 on the GPU box?\n${have ? `Its ${have} existing clip(s) are replaced; the voice, narration and sound effects made from them must be made again. ` : ""}Other scenes are not touched. This takes minutes per clip.`, "Render")
     .then(ok => ok && run("Rendering " + sid, "This is the slow step: minutes per clip.", async () => {
-      const stop = await trackProgress("clips", "clips rendered");
+      const stop = await trackProgress("clips", "clips rendered", [sid]);
       try {
         const out = await post(`/projects/${state.id}/render`, { execute: true, scene: [sid], replace: have > 0, ...cfg });
         state.log = out.log;
@@ -815,7 +816,7 @@ function stage3() {
       steps: Number($("#rSteps").value), seed: Number($("#rSeed").value) };
     if (execute && !await confirmAction("Render with MiniMax H3 on the GPU box?\nOne render per clip; finished clips are kept and skipped unless you ticked replace.", "Render")) return;
     return run(execute ? "Rendering clips" : "Planning render", execute ? "This is the slow step: minutes per clip." : "Building the command list…", async () => {
-      const stop = execute ? await trackProgress("clips", "clips rendered") : () => {};
+      const stop = execute ? await trackProgress("clips", "clips rendered", form.scene) : () => {};
       try {
       const out = await post(`/projects/${state.id}/render`, { execute, ...form });
       state.log = out.log;
