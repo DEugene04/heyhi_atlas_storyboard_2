@@ -59,6 +59,15 @@ def check_mode(mode: str, prompt: str, uploaded: int, style: str = enhancer.OFFI
     return mode, prompt
 
 
+def check_settings(megapixels: float, steps: int, cfg: float) -> None:
+    if megapixels not in sizes.MEGAPIXELS:
+        raise RequestError(f"megapixels must be one of {sizes.MEGAPIXELS}")
+    if not 1 <= steps <= 100:
+        raise RequestError("steps must be between 1 and 100")
+    if not 0 <= cfg <= 20:
+        raise RequestError("cfg must be between 0 and 20")
+
+
 class Engine:
     def __init__(self, comfy: ComfyClient):
         self.comfy = comfy
@@ -111,8 +120,7 @@ class Engine:
              steps: int = config.DEFAULT_STEPS, cfg: float = config.DEFAULT_CFG) -> bytes:
         """`picture` edited with exactly `prompt`, at its own shape scaled to `megapixels`."""
         mode, prompt = check_mode(enhancer.EDIT, prompt, 1)
-        if megapixels not in sizes.MEGAPIXELS:
-            raise RequestError(f"megapixels must be one of {sizes.MEGAPIXELS}")
+        check_settings(megapixels, steps, cfg)
         image = decode(picture, 1)
         width, height = sizes.fit_size(image.width, image.height, megapixels)
         return self.render(mode=mode, prompt=prompt, width=width, height=height, steps=steps, cfg=cfg,

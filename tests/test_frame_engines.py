@@ -19,14 +19,14 @@ class FakeEngine:
         self.written.append((picture, instruction))
         return f"WRITTEN({instruction})"
 
-    def edit(self, picture, prompt, *, megapixels, seed):
-        self.drawn.append((picture, prompt, megapixels, seed))
+    def edit(self, picture, prompt, *, megapixels, seed, steps, cfg):
+        self.drawn.append((picture, prompt, megapixels, seed, steps, cfg))
         return b"minimax:" + prompt.encode()
 
 
 def _minimax(**kw):
     engine = FakeEngine()
-    return h3.MinimaxFrames(engine, **{"megapixels": 1, "seed": 5, "enhance": True, **kw}), engine
+    return h3.MinimaxFrames(engine, **{"megapixels": 1, "seed": 5, "enhance": True, "steps": 6, "cfg": 1.0, **kw}), engine
 
 
 def test_default_engine_draws_every_frame_on_gpt(tmp_path):
@@ -102,3 +102,10 @@ def test_the_cli_takes_the_engine_and_defaults_to_gpt():
     assert h3.FRAME_ENGINES == ("gpt", "gpt_minimax")
     with pytest.raises(SystemExit):
         h3.main([*parser_args, "--frame-engine", "dall-e"])
+
+
+def test_the_settings_reach_every_minimax_draw(tmp_path):
+    data = _manifest(tmp_path, _data(library={}))
+    minimax, engine = _minimax(megapixels=4, seed=77, steps=10, cfg=1.5)
+    h3.generate_frames(_args(), data, data["scenes"], tmp_path, FakeClient(), minimax)
+    assert [d[2:] for d in engine.drawn] == [(4, 77, 10, 1.5)] * 2

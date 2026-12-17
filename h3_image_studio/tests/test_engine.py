@@ -40,3 +40,14 @@ def test_edit_rejects_bad_requests():
         engine.edit(b"not an image", "x")
     with pytest.raises(RequestError):
         engine.edit_prompt(png(), "  ")
+    with pytest.raises(RequestError):
+        engine.edit(png(), "x", steps=0)
+    with pytest.raises(RequestError):
+        engine.edit(png(), "x", cfg=21)
+
+
+def test_edit_uses_the_steps_and_cfg_it_is_given():
+    comfy = FakeComfy()
+    Engine(comfy).edit(png(), "Edit <Picture 1>: x.", steps=12, cfg=2.5, seed=1)
+    sampler = comfy.graphs[0]["sampler"]["inputs"]
+    assert (sampler["steps"], sampler["cfg"]) == (12, 2.5)
