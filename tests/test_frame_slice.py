@@ -380,7 +380,7 @@ def test_regenerate_frame_keeps_the_old_frame_when_the_new_one_fails(client, tmp
         raise HTTPException(422, "boom")
     monkeypatch.setattr(frame_slice, "_run_stage", fail)
     assert client.post(f"/frame-slice/projects/{pid}/frames/{sid}/middle/regenerate", json={}).status_code == 422
-    assert target.read_bytes() == b"old" and not target.with_name(target.name + ".prev").exists()
+    assert target.read_bytes() == b"old" and not target.with_suffix(".prev.png").exists()
 
 
 def test_regenerate_frame_refuses_your_own_upload_and_needs_minimax_for_edits(client, monkeypatch):
@@ -474,7 +474,7 @@ def test_edit_start_frame_attaches_the_current_picture_and_only_your_change(clie
     assert client.post(url, json={"instruction": "  Make the jacket blue.  "}).status_code == 200
     args = seen[0]
     assert args[args.index("--prompt") + 1] == "Make the jacket blue." and args[args.index("--phase") + 1] == "start"
-    assert args[args.index("--edit-from") + 1].endswith(".prev") and "--frame-engine" not in args
+    assert args[args.index("--edit-from") + 1].endswith("_start.prev.png") and "--frame-engine" not in args
 
 
 def test_edit_start_frame_keeps_the_old_picture_when_it_fails(client, tmp_path, monkeypatch):
@@ -490,7 +490,7 @@ def test_edit_start_frame_keeps_the_old_picture_when_it_fails(client, tmp_path, 
         raise HTTPException(422, "boom")
     monkeypatch.setattr(frame_slice, "_run_stage", fail)
     assert client.post(f"/frame-slice/projects/{pid}/frames/{sid}/start/edit", json={"instruction": "x"}).status_code == 422
-    assert start.read_bytes() == b"old" and not start.with_name(start.name + ".prev").exists()
+    assert start.read_bytes() == b"old" and not start.with_suffix(".prev.png").exists()
     pair = client.post("/frame-slice/projects", json=_pair_manifest()).json()["project_id"]
     assert client.post(f"/frame-slice/projects/{pair}/frames/shot01/start/edit", json={"instruction": "x"}).status_code == 422
 

@@ -637,7 +637,7 @@ def regenerate_frame(project_id: str, scene_id: str, phase: str, body: Regenerat
 
 def _redraw(project_id: str, d: Path, target: Path, draw) -> dict:
     """Move the current frame aside, let `draw(old frame or None)` make the new one, and put the old one back if it fails."""
-    previous = target.with_name(target.name + ".prev")
+    previous = target.with_suffix(".prev.png")          # still a .png: it is sent to GPT as the picture to edit
     kept = target.is_file()
     if kept:
         target.replace(previous)
