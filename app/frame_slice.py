@@ -326,6 +326,7 @@ class NarrateIn(VoiceIn):
 
 class SfxIn(VoiceIn):
     replace: bool = False            # delete the selected scenes' sound effects first, to make them again
+    provider: Literal["stable_audio", "elevenlabs"] = "stable_audio"   # who makes the sounds: this GPU (free) or ElevenLabs (paid)
 
 
 class RenderIn(BaseModel):
@@ -767,14 +768,18 @@ def run_sfx(project_id: str, body: SfxIn) -> dict:
     """Stage 'sfx': decides the sound effects from the rendered clips and makes them. A vision model watches each
     rendered clip (a few OpenAI calls, once per clip): software measures when things move in it, and the model says what
     each movement is and what it would sound like (or that it has no sound), plus an ambience for the place; each sound
-    is placed at the start of its measured movement, and only what the model is confident about is kept. Stable
-    Audio Open then makes them on this machine's GPU (free, but it needs the model and a GPU here). Preview lists the
+    is placed at the start of its measured movement, and only what the model is confident about is kept. The
+    sounds are then made by Stable Audio Open on this machine's GPU (free, but it needs the model and a GPU here) or
+    by ElevenLabs (`provider`, paid per sound, no GPU). Preview lists the
     plan without loading anything or calling anything."""
     d = _project_dir(project_id)
     if body.execute:
         _require(_capabilities()["ffmpeg"], "ffmpeg is not installed on this machine")
-        _require(sfx_stable_audio_client.model_ready(),
-                 f"Stable Audio Open is not installed at {sfx_stable_audio_client.model_dir()} (STABLE_AUDIO_OPEN_DIR)")
+        if body.provider == "elevenlabs":
+            _require(_elevenlabs_key_configured(), "no ElevenLabs API key on this machine (HEYHI_ELEVENLABS_API_KEY)")
+        else:
+            _require(sfx_stable_audio_client.model_ready(),
+                     f"Stable Audio Open is not installed at {sfx_stable_audio_client.model_dir()} (STABLE_AUDIO_OPEN_DIR)")
         data = _manifest(d)
         scenes = h3.selected_scenes(data, body.scene) if _valid_scenes(data, body.scene) else []
         if body.replace:                      # only the effects and what was decided about them: frames, clips and voices are untouched
@@ -786,7 +791,7 @@ def run_sfx(project_id: str, body: SfxIn) -> dict:
             _require(_openai_key_configured(), "no OpenAI API key on this machine (HEYHI_OPENAI_API_KEY): needed to watch "
                                                "each clip and decide its sound effects")
     out = _run_stage(project_id, d, "sfx",
-                     [*_scene_args(body.scene), *(["--execute"] if body.execute else [])])
+                     [*_scene_args(body.scene), "--sfx-provider", body.provider, *(["--execute"] if body.execute else [])])
     return {**out, "status": _status(project_id, d)}
 
 

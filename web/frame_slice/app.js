@@ -893,13 +893,19 @@ function stage4() {
     });
   };
   const doSfx = async execute => {
-    const redo = execute && $("#aRedoSfx")?.checked;
+    // read the form before run() redraws the page
+    const redo = execute && $("#aRedoSfx")?.checked, provider = $("#aSfxProvider")?.value || "stable_audio", paid = provider === "elevenlabs";
+    if (execute && (paid ? !state.caps.voice_api_key : !state.caps.sfx_model)) {
+      notice(paid ? "No ElevenLabs key on this machine (HEYHI_ELEVENLABS_API_KEY)." : "Stable Audio Open is not installed on this machine.", true);
+      return;
+    }
     const unwatched = s.sfx_total - s.sfx_watched;
+    const makers = paid ? "ElevenLabs makes each sound (paid, one call per sound)" : "the sounds are made on this machine's GPU (free)";
     if (execute && !await confirmAction(redo
-      ? `Watch all ${s.sfx_total} clip(s) again and make their sound effects again?\nThe OpenAI vision model looks at every clip (a few cents each); the sounds are made on this machine's GPU (free). The current effects are replaced; run Assemble afterwards.`
-      : `Decide and make sound effects for ${s.sfx_total} clip(s)?\n${unwatched} not watched yet: the OpenAI vision model looks at each (a few cents each), then the sounds are made on this machine's GPU (free). Clips already watched keep their decision.`, "Make effects")) return;
+      ? `Watch all ${s.sfx_total} clip(s) again and make their sound effects again?\nThe OpenAI vision model looks at every clip (a few cents each); ${makers}. The current effects are replaced; run Assemble afterwards.`
+      : `Decide and make sound effects for ${s.sfx_total} clip(s)?\n${unwatched} not watched yet: the OpenAI vision model looks at each (a few cents each), then ${makers}. Clips already watched keep their decision.`, "Make effects")) return;
     return run(execute ? "Watching the clips and making sound effects" : "Planning sound effects", "One look per clip, then the sounds…", async () => {
-      const out = await post(`/projects/${state.id}/sfx`, { execute, replace: redo });
+      const out = await post(`/projects/${state.id}/sfx`, { execute, replace: redo, provider });
       state.log = out.log;
     });
   };
@@ -908,7 +914,7 @@ function stage4() {
   const planRows = (s.scenes || []).flatMap((sc, i) => Object.entries(sc.sfx || {}).map(([half, p]) =>
     h("li", {}, `Shot ${i + 1}, half ${half.toUpperCase()}: ${planText(p)}` + (p && p.dropped.length ? ` (left out: ${p.dropped.join("; ")})` : ""))));
   const sfxPanel = s.sfx_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Sound effects"),
-    h("p", { class: "muted" }, "Decided from the finished clips, not from the script: software measures when things move in each rendered clip, then a vision model looks at each movement and says what it is and what it would sound like (or that it makes no sound, like the presenter talking), plus an ambience for the place. Each sound starts exactly when its movement does. Only what it is confident about is kept, so a clip with nothing clear stays silent. The sounds are made with Stable Audio Open on this machine's GPU, laid under the speech and pushed down while anyone speaks. H3's own sound is never used."),
+    h("p", { class: "muted" }, "Decided from the finished clips, not from the script: software measures when things move in each rendered clip, then a vision model looks at each movement and says what it is and what it would sound like (or that it makes no sound, like the presenter talking), plus an ambience for the place. Each sound starts exactly when its movement does. Only what it is confident about is kept, so a clip with nothing clear stays silent. The sounds are made with Stable Audio Open on this machine's GPU (free) or with ElevenLabs (paid), laid under the speech and pushed down while anyone speaks. H3's own sound is never used."),
     h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Clips watched"), h("strong", {}, `${s.sfx_watched} / ${s.sfx_total}`)),
       h("div", {}, h("span", {}, "Sounds placed"), h("strong", {}, String(s.sfx_sounds)))),
     planRows.length > 0 && h("ul", { class: "muted" }, ...planRows),
@@ -917,9 +923,11 @@ function stage4() {
         h("button", { class: "button secondary", disabled: state.working, onclick: () => doSfx(false) }, "Preview plan"),
         h("label", { class: "muted", style: "display:flex;align-items:center;gap:6px" },
           h("input", { type: "checkbox", id: "aRedoSfx", style: "width:auto" }), "Watch and make every effect again"),
-        h("button", { class: "button primary", disabled: state.working || !state.caps.sfx_model || !state.caps.ffmpeg || !state.caps.image_api_key,
-          title: !state.caps.sfx_model ? "Stable Audio Open is not installed on this machine"
-            : !state.caps.image_api_key ? "No OpenAI API key on this machine: needed to watch the clips" : "", onclick: () => doSfx(true) }, "Generate sound effects"))));
+        h("select", { id: "aSfxProvider", title: "Who makes the sounds", onchange: e => { state.sfxProvider = e.target.value; } },
+          h("option", { value: "stable_audio", selected: state.sfxProvider !== "elevenlabs" }, "Stable Audio Open (this GPU, free)"),
+          h("option", { value: "elevenlabs", selected: state.sfxProvider === "elevenlabs" }, "ElevenLabs (paid)")),
+        h("button", { class: "button primary", disabled: state.working || !state.caps.ffmpeg || !state.caps.image_api_key,
+          title: !state.caps.image_api_key ? "No OpenAI API key on this machine: needed to watch the clips" : "", onclick: () => doSfx(true) }, "Generate sound effects"))));
   const narrationPanel = s.narration_total > 0 && h("div", { class: "panel" }, h("h3", {}, "Narration"),
     h("p", { class: "muted" }, "The narrator reads line A and line B of every shot where no character speaks on screen, in the narrator voice chosen in step 1: lively and at a natural pace. Each line starts half a second into its clip and is sped up slightly only if it runs long."),
     h("div", { class: "metric-row" }, h("div", {}, h("span", {}, "Narrated lines generated"), h("strong", {}, `${s.narration_done} / ${s.narration_total}`))),

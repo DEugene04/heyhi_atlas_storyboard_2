@@ -406,7 +406,9 @@ python bench/h3_three_frame_pipeline.py narrate --manifest <manifest> --execute
 
 Decided **after** the clips are rendered, **from** the clips, and the timing is
 measured, never guessed by a model. Effects are a separate track made from text with
-Stable Audio Open on the GPU. In the UI the **Sound effects** panel appears under step 4
+Stable Audio Open on the GPU (free) or with ElevenLabs text-to-sound-effects (paid per
+sound, no GPU; `provider: elevenlabs` in the API, `--sfx-provider elevenlabs` in the script,
+a drop-down in the panel). In the UI the **Sound effects** panel appears under step 4
 once clips exist.
 
 1. **Measure.** [sfx_motion.py](../app/clients/sfx_motion.py) reads each clip at 12 fps and
@@ -425,7 +427,7 @@ once clips exist.
    the script meant to show (as a hint only) and the line spoken over the clip. The
    decision and the measurements are saved in `sfx/<scene>_<half>.plan.json`, so a clip
    is watched once. A slide with no movement is silent without any call.
-3. **Make.** Stable Audio Open makes each sound (an ambience as long as the clip, a
+3. **Make.** Stable Audio Open (or ElevenLabs, [sfx_elevenlabs_client.py](../app/clients/sfx_elevenlabs_client.py): 0.5 to 30 s per call, no seed) makes each sound (an ambience as long as the clip, a
    one-off 2 s then cut to the movement's length) and mixes them into
    `sfx/<scene>_<half>.wav`, exactly `clip_seconds` long: ambience under the whole clip at
    half level, each one-off starting at its movement's start (found by listening for the
