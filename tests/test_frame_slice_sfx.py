@@ -38,7 +38,7 @@ def _data(**kw):
 
 
 def _vargs(**kw):
-    return Namespace(**{**dict(execute=True, clip_seconds=5.0, seed=900, sfx_steps=50), **kw})
+    return Namespace(**{**dict(execute=True, clip_seconds=5.0, seed=900, sfx_steps=50, sfx_provider="stable_audio"), **kw})
 
 
 def _wav(path: Path, seconds: float, frequency=900, channels=2, rate=44100) -> Path:
@@ -691,3 +691,66 @@ def test_an_answer_that_is_not_json_is_an_error(tmp_path, monkeypatch):
     _FakeOpenAI.answer = "not json"
     with pytest.raises(designer.ClipError, match="JSON"):
         designer.OpenAISfxClipClient().watch(*_shown(tmp_path), "realistic", "action", "x", 5.0)
+
+
+# ---------------------------------------------------------------- ElevenLabs as the sound maker
+from app.clients import sfx_elevenlabs_client as eleven_client      # noqa: E402
+
+
+class _FakeEleven:
+    """Stands in for the ElevenLabs SDK: text_to_sound_effects.convert streams mp3 bytes (a real, tiny one)."""
+    def __init__(self, mp3: bytes):
+        self.calls = []
+        self.text_to_sound_effects = self
+        self._mp3 = mp3
+
+    def convert(self, **kw):
+        self.calls.append(kw)
+        return iter([self._mp3[:100], self._mp3[100:]])
+
+
+@needs_ffmpeg
+def test_elevenlabs_client_writes_one_wav_per_job_and_asks_for_the_length(tmp_path):
+    mp3 = tmp_path / "tone.mp3"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(mp3)], check=True)
+    client = eleven_client.ElevenLabsSfxClient(api_key="k")
+    client._client = fake = _FakeEleven(mp3.read_bytes())
+    a, b = tmp_path / "out" / "a.wav", tmp_path / "out" / "b.wav"
+    client.generate([("a pop", a, 1, 2.0), ("a click", b, 2, 5.0)])
+    assert [c["duration_seconds"] for c in fake.calls] == [2.0, 5.0] and fake.calls[0]["text"] == "a pop"
+    rate = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0", str(a)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    assert rate == "44100,2" and b.is_file()
+
+
+def test_elevenlabs_client_refuses_a_length_it_cannot_make_and_a_missing_key(tmp_path, monkeypatch):
+    monkeypatch.delenv("HEYHI_ELEVENLABS_API_KEY", raising=False)
+    with pytest.raises(sfx_client.SfxError, match="not set"):
+        eleven_client.ElevenLabsSfxClient()
+    client = eleven_client.ElevenLabsSfxClient(api_key="k")
+    with pytest.raises(sfx_client.SfxError, match="0.5 to 30"):
+        client.generate([("a pop", tmp_path / "a.wav", 1, 0.2)])
+
+
+def test_the_stage_picks_the_sound_maker_by_provider(monkeypatch):
+    made = []
+    monkeypatch.setattr(sfx_client, "StableAudioSfxClient", lambda steps: made.append(("stable", steps)) or "S")
+    monkeypatch.setattr(eleven_client, "ElevenLabsSfxClient", lambda: made.append(("eleven",)) or "E")
+    assert h3.make_sfx_client("stable_audio", 50) == "S" and h3.make_sfx_client("elevenlabs", 50) == "E"
+    assert made == [("stable", 50), ("eleven",)]
+
+
+def test_the_api_passes_the_sound_provider_on_and_needs_its_key(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr(frame_slice, "_run_stage", lambda pid, d, stage, args: seen.append(args) or {"log": "ok"})
+    caps = {"ffmpeg": True, "image_api_key": True, "sfx_model": False}
+    monkeypatch.setattr(frame_slice, "_capabilities", lambda: caps)
+    monkeypatch.setattr(frame_slice, "_elevenlabs_key_configured", lambda: False)
+    pid = client.post("/frame-slice/projects", json=json.loads(frame_slice.EXAMPLE_MANIFEST.read_text(encoding="utf-8"))).json()["project_id"]
+    assert client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "provider": "elevenlabs"}).status_code == 503
+    monkeypatch.setattr(frame_slice, "_elevenlabs_key_configured", lambda: True)
+    monkeypatch.setattr(frame_slice, "_openai_key_configured", lambda: True)
+    assert client.post(f"/frame-slice/projects/{pid}/sfx", json={"execute": True, "provider": "elevenlabs"}).status_code == 200
+    assert client.post(f"/frame-slice/projects/{pid}/sfx", json={}).status_code == 200
+    assert seen[0][seen[0].index("--sfx-provider") + 1] == "elevenlabs" and seen[1][seen[1].index("--sfx-provider") + 1] == "stable_audio"
+    assert client.post(f"/frame-slice/projects/{pid}/sfx", json={"provider": "suno"}).status_code == 422

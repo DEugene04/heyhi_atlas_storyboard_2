@@ -1181,10 +1181,16 @@ def narrate_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out:
         print(f"Saved {target}{note}", flush=True)
 
 
-def make_sfx_client(steps: int):
+SFX_PROVIDERS = ("stable_audio", "elevenlabs")   # who makes the sounds: Stable Audio Open on this GPU, or ElevenLabs (paid)
+
+
+def make_sfx_client(provider: str, steps: int):
     sys.path.insert(0, str(ROOT))
     from app.clients.sfx_stable_audio_client import SfxError, StableAudioSfxClient
     try:
+        if provider == "elevenlabs":
+            from app.clients.sfx_elevenlabs_client import ElevenLabsSfxClient
+            return ElevenLabsSfxClient()
         return StableAudioSfxClient(steps=steps)
     except SfxError as exc:
         raise RuntimeError(str(exc)) from exc
@@ -1273,7 +1279,8 @@ def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Pat
        measured movement and is as long as the movement; the model never gives a time. Only what it is confident
        about is kept; a clip with nothing trusted stays silent. The decision is saved as
        sfx/<scene>_<half>.plan.json, so a clip is watched once.
-    2. Make. Stable Audio Open (on this machine's GPU, app/clients/sfx_stable_audio_client.py) makes each sound, and
+    2. Make. Stable Audio Open (on this machine's GPU, app/clients/sfx_stable_audio_client.py) or ElevenLabs
+       (app/clients/sfx_elevenlabs_client.py, --sfx-provider) makes each sound, and
        they are mixed into sfx/<scene>_<half>.wav exactly --clip-seconds long: the ambience under the whole clip, each
        one-off starting where its sound begins at the time of its movement. Assemble lays that file over its clip.
 
@@ -1306,7 +1313,7 @@ def sfx_clips(args: argparse.Namespace, data: dict, scenes: list[dict], out: Pat
         print("Nothing to generate: every clip with a sound has its effects already, and the others stay silent.")
         return
     import tempfile
-    sfx = sfx or make_sfx_client(args.sfx_steps)
+    sfx = sfx or make_sfx_client(args.sfx_provider, args.sfx_steps)
     with tempfile.TemporaryDirectory() as tmp:
         parts = []                                   # (scene, phase, "ambience" | "effect", text, at, length)
         for scene, phase, plan in todo:
@@ -1567,6 +1574,8 @@ def main(argv: list[str] | None = None) -> int:
                              "rounded box); none leaves the video without")
     parser.add_argument("--output-resolution", choices=tuple(OUTPUT_SIZES), default="720P",
                         help="Size of the final video: 720P is 1280x720, 1080P is 1920x1080")
+    parser.add_argument("--sfx-provider", choices=SFX_PROVIDERS, default="stable_audio",
+                        help="Who makes the sound effects: Stable Audio Open on this machine's GPU (free) or ElevenLabs (paid)")
     parser.add_argument("--sfx-steps", type=int, default=DEFAULT_SFX_STEPS,
                         help="Stable Audio Open sampling steps for the sound effects")
     args = parser.parse_args(argv)
