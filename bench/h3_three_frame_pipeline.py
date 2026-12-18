@@ -1432,7 +1432,7 @@ def assemble_video(args: argparse.Namespace, data: dict, out: Path) -> None:
                   if _rendered(sfx_path(out, scene["id"], phase))]
     width, height = OUTPUT_SIZES[args.output_resolution]
     filters = [f"[{i}:v]trim=duration={args.clip_seconds},setpts=PTS-STARTPTS,"
-               f"fps=24,scale={width}:{height}:flags=lanczos,format=yuv420p[v{i}]"
+               f"fps=24,scale={width}:{height}:flags=lanczos,setsar=1,format=yuv420p[v{i}]"
                for i in range(len(clips))]
     filters.append("".join(f"[v{i}]" for i in range(len(clips))) +
                    f"concat=n={len(clips)}:v=1:a=0[vout]")

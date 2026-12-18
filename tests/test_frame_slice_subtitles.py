@@ -214,3 +214,21 @@ def test_the_final_video_has_the_size_that_was_asked_for(tmp_path):
     size = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                            "-of", "csv=p=0", str(tmp_path / "final" / "video.mp4")], capture_output=True, text=True, check=True).stdout
     assert size.strip() == "1920,1080"
+
+
+@needs_ffmpeg
+def test_clips_rendered_at_different_resolutions_still_join(tmp_path):
+    """768P and 1080P clips have different shapes (1344x768, 1920x1056): scaled to one size they keep different
+    pixel aspect ratios, which concat refuses, so every clip is given a square pixel."""
+    d = _data()
+    sizes = iter(["1344x768", "1920x1056"])
+    for sc in d["scenes"]:
+        for phase, _, _ in h3.scene_halves(sc):
+            path = h3.clip_path(tmp_path, sc["id"], phase)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            f"color=c=0x335577:size={next(sizes)}:rate=24:duration=5", "-f", "webm", str(path)], check=True)
+    h3.assemble_video(_args(execute=True, subtitles="none", output_resolution="1080P"), d, tmp_path)
+    size = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,sample_aspect_ratio",
+                           "-of", "csv=p=0", str(tmp_path / "final" / "video.mp4")], capture_output=True, text=True, check=True).stdout
+    assert size.strip() == "1920,1080,1:1"
